@@ -1,0 +1,31 @@
+[package]
+name = "redline"
+version = "0.1.0"
+description = "Redline, the mod launcher for The War of the Worlds: Red Horizon"
+authors = ["JoshuaFramptonUnofficial"]
+edition = "2024"
+
+[lib]
+# The `_lib` suffix keeps the library's name different from the binary's,
+# which matters on Windows (https://github.com/rust-lang/cargo/issues/8519).
+name = "redline_lib"
+# Desktop only: the extra library types are for mobile and only slow the build down here.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+ed25519-dalek = "2"
+base64 = "0.22"
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

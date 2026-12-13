@@ -1,0 +1,5 @@
+# Source files are LF on every machine, whatever git's autocrlf setting says.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary

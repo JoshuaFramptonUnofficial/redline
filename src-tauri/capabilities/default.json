@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window. Only Tauri's core permissions: the interface gets no plugin for files, the network, the shell or the updater, and every Redline action is a command of its own (FIRST-BUILD-SPEC F13).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

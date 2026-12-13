@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+/* Plan 1 shows one status line only. The look of the real app is Plan 2
+   (docs/DESIGN-LANGUAGE.md); these two colours only stop a white flash. */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #0b0c0e;
+  color: #f0efeb;
+}
