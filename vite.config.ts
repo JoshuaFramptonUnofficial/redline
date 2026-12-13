@@ -39,7 +39,7 @@ export default defineConfig(() => ({
   // The interface's own tests: pure logic, so no browser is needed.
   test: {
     environment: "node",
-    include: ["src/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "tests/**/*.test.ts"],
     passWithNoTests: true,
   },
 }));

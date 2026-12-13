@@ -1,0 +1,80 @@
+// Types of the signed catalogue the server publishes and the Rust side hands
+// over the bridge after checking its signature. The Rust crate in
+// `src-tauri/src/catalogue` mirrors these types; the two must change together.
+
+export type StatusLevel = "info" | "warning" | "critical";
+
+export interface StatusMessage {
+  level: StatusLevel;
+  message: string;
+  /** RFC 3339 in UTC, or null when the message has no end date. */
+  until: string | null;
+}
+
+export interface NewsPost {
+  id: string;
+  title: string;
+  date: string;
+  picture: string | null;
+  body: string;
+}
+
+export interface GameBuild {
+  build: number;
+  date: string;
+  label: string | null;
+}
+
+export type ListingKind = "mod" | "pack" | "tool";
+
+export type PulledReason = "unsafe" | "removed";
+
+export interface CataloguePart {
+  modId: string;
+  required: boolean;
+}
+
+export interface CatalogueVersion {
+  version: string;
+  gameBuild: number;
+  date: string;
+  notes: string;
+  bundleSha256: string;
+  sizeBytes: number;
+  fileUrl: string;
+  fallbackUrl: string | null;
+  pulled: null | PulledReason;
+  notWorkingOn: number[];
+  /**
+   * Only a tool has it. The catalogue file writes null when its creator named none;
+   * across the bridge the key is then absent, so a tool without it has no `startFile`.
+   */
+  startFile?: string | null;
+}
+
+export interface CatalogueListing {
+  id: string;
+  kind: ListingKind;
+  category: string;
+  title: string;
+  creator: string;
+  description: string;
+  coOwners: string[];
+  screenshots: string[];
+  parts: CataloguePart[];
+  /** Always empty for now; its items are not defined yet. */
+  addons: unknown[];
+  donationLink: string | null;
+  brokenForBuilds: number[];
+  versions: CatalogueVersion[];
+}
+
+export interface Catalogue {
+  schemaVersion: 1;
+  generatedAt: string;
+  number: number;
+  status: StatusMessage[];
+  news: NewsPost[];
+  builds: GameBuild[];
+  listings: CatalogueListing[];
+}

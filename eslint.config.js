@@ -9,7 +9,7 @@ export default defineConfig([
   tseslint.configs.recommended,
   {
     // Files that run in Node rather than in the app's window.
-    files: ["scripts/**/*.{js,mjs}", "vite.config.ts", "eslint.config.js"],
+    files: ["scripts/**/*.{js,mjs}", "tests/**/*.ts", "vite.config.ts", "eslint.config.js"],
     languageOptions: { globals: { ...globals.node } },
   },
   {

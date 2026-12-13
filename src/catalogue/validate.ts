@@ -1,0 +1,167 @@
+// Hand-written validator for the catalogue that crosses the bridge. The
+// interface never trusts that data blindly: anything that does not match
+// `types.ts` is refused with the path of the first problem. Unknown fields
+// are accepted, so later catalogue versions can add fields early.
+
+import type { Catalogue } from "./types";
+
+const LISTING_KINDS = ["mod", "pack", "tool"] as const;
+const STATUS_LEVELS = ["info", "warning", "critical"] as const;
+const PULLED_REASONS = ["unsafe", "removed"] as const;
+const MAX_SCREENSHOTS = 8;
+
+export function validateCatalogue(value: unknown): Catalogue {
+  const catalogue = asObject(value, "catalogue");
+  if (catalogue.schemaVersion !== 1) fail("schemaVersion", "1");
+  asString(catalogue.generatedAt, "generatedAt");
+  asNumberFromOne(catalogue.number, "number");
+  asArray(catalogue.status, "status").forEach((item, index) =>
+    asStatusMessage(item, `status[${index}]`),
+  );
+  asArray(catalogue.news, "news").forEach((item, index) => asNewsPost(item, `news[${index}]`));
+  asArray(catalogue.builds, "builds").forEach((item, index) => asGameBuild(item, `builds[${index}]`));
+  asArray(catalogue.listings, "listings").forEach((item, index) =>
+    asListing(item, `listings[${index}]`),
+  );
+  // The signature was already checked on the Rust side; the shape is checked
+  // above, so the same object can be handed on as a Catalogue.
+  return value as Catalogue;
+}
+
+function asStatusMessage(value: unknown, path: string): void {
+  const status = asObject(value, path);
+  asEnum(status.level, `${path}.level`, STATUS_LEVELS);
+  asString(status.message, `${path}.message`);
+  asStringOrNull(status.until, `${path}.until`);
+}
+
+function asNewsPost(value: unknown, path: string): void {
+  const post = asObject(value, path);
+  asString(post.id, `${path}.id`);
+  asString(post.title, `${path}.title`);
+  asString(post.date, `${path}.date`);
+  asStringOrNull(post.picture, `${path}.picture`);
+  asString(post.body, `${path}.body`);
+}
+
+function asGameBuild(value: unknown, path: string): void {
+  const build = asObject(value, path);
+  asSafeInteger(build.build, `${path}.build`);
+  asString(build.date, `${path}.date`);
+  asStringOrNull(build.label, `${path}.label`);
+}
+
+function asListing(value: unknown, path: string): void {
+  const listing = asObject(value, path);
+  asString(listing.id, `${path}.id`);
+  asEnum(listing.kind, `${path}.kind`, LISTING_KINDS);
+  asString(listing.category, `${path}.category`);
+  asString(listing.title, `${path}.title`);
+  asString(listing.creator, `${path}.creator`);
+  asString(listing.description, `${path}.description`);
+  asStringArray(listing.coOwners, `${path}.coOwners`);
+  const screenshots = asStringArray(listing.screenshots, `${path}.screenshots`);
+  if (screenshots.length > MAX_SCREENSHOTS) {
+    fail(path + ".screenshots", `at most ${MAX_SCREENSHOTS} strings`);
+  }
+  asArray(listing.parts, `${path}.parts`).forEach((item, index) =>
+    asPart(item, `${path}.parts[${index}]`),
+  );
+  // The items are not defined yet, so only the array itself is checked.
+  asArray(listing.addons, `${path}.addons`);
+  asStringOrNull(listing.donationLink, `${path}.donationLink`);
+  asIntegerArray(listing.brokenForBuilds, `${path}.brokenForBuilds`);
+  asArray(listing.versions, `${path}.versions`).forEach((item, index) =>
+    asVersion(item, `${path}.versions[${index}]`),
+  );
+}
+
+function asPart(value: unknown, path: string): void {
+  const part = asObject(value, path);
+  asString(part.modId, `${path}.modId`);
+  if (typeof part.required !== "boolean") fail(`${path}.required`, "a boolean");
+}
+
+function asVersion(value: unknown, path: string): void {
+  const version = asObject(value, path);
+  asString(version.version, `${path}.version`);
+  asSafeInteger(version.gameBuild, `${path}.gameBuild`);
+  asString(version.date, `${path}.date`);
+  asString(version.notes, `${path}.notes`);
+  asString(version.bundleSha256, `${path}.bundleSha256`);
+  asSafeInteger(version.sizeBytes, `${path}.sizeBytes`);
+  asString(version.fileUrl, `${path}.fileUrl`);
+  asStringOrNull(version.fallbackUrl, `${path}.fallbackUrl`);
+  asPulled(version.pulled, `${path}.pulled`);
+  asIntegerArray(version.notWorkingOn, `${path}.notWorkingOn`);
+  // Optional: only a tool has it, so absence is fine, presence is checked.
+  if (version.startFile !== undefined) {
+    asStringOrNull(version.startFile, `${path}.startFile`);
+  }
+}
+
+function asObject(value: unknown, path: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    fail(path, "an object");
+  }
+  return value as Record<string, unknown>;
+}
+
+function asArray(value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) fail(path, "an array");
+  return value;
+}
+
+function asString(value: unknown, path: string): string {
+  if (typeof value !== "string") fail(path, "a string");
+  return value;
+}
+
+function asStringOrNull(value: unknown, path: string): string | null {
+  if (typeof value !== "string" && value !== null) fail(path, "a string or null");
+  return value as string | null;
+}
+
+function asStringArray(value: unknown, path: string): unknown[] {
+  const items = asArray(value, path);
+  items.forEach((item, index) => asString(item, `${path}[${index}]`));
+  return items;
+}
+
+function asIntegerArray(value: unknown, path: string): void {
+  asArray(value, path).forEach((item, index) => asSafeInteger(item, `${path}[${index}]`));
+}
+
+function asSafeInteger(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    fail(path, "a safe non-negative integer");
+  }
+  return value;
+}
+
+function asNumberFromOne(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    fail(path, "a safe integer of 1 or more");
+  }
+  return value;
+}
+
+function asEnum(value: unknown, path: string, allowed: readonly string[]): void {
+  if (typeof value !== "string" || !allowed.includes(value)) fail(path, quotedList(allowed));
+}
+
+function asPulled(value: unknown, path: string): void {
+  if (value !== null && !PULLED_REASONS.includes(value as (typeof PULLED_REASONS)[number])) {
+    fail(path, `null, ${quotedList(PULLED_REASONS)}`);
+  }
+}
+
+function quotedList(values: readonly string[]): string {
+  const quoted = values.map((value) => `"${value}"`);
+  if (quoted.length === 1) return quoted[0];
+  return `${quoted.slice(0, -1).join(", ")} or ${quoted[quoted.length - 1]}`;
+}
+
+function fail(path: string, expected: string): never {
+  throw new Error(`${path}: expected ${expected}`);
+}

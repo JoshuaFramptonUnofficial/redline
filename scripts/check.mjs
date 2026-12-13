@@ -10,11 +10,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const tauri = resolve(root, "src-tauri");
 const nodeModules = resolve(root, "node_modules");
 
-// Runs a package's command file with this Node, so no shell is needed on Windows.
-function fromPackage(name, args) {
+// Runs one of a package's commands with this Node, so no shell is needed on Windows.
+// A package names its commands in `bin`, either as one file or as a table by command name.
+function fromPackage(name, command, args) {
   const pkg = JSON.parse(readFileSync(join(nodeModules, name, "package.json"), "utf8"));
-  const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin[name];
-  if (!bin) throw new Error(`${name} has no command file`);
+  const bin = typeof pkg.bin === "string" ? pkg.bin : (pkg.bin?.[command] ?? Object.values(pkg.bin ?? {})[0]);
+  if (!bin) throw new Error(`${name} has no command file for ${command}`);
   return { command: process.execPath, args: [join(nodeModules, name, bin), ...args] };
 }
 
@@ -24,11 +25,18 @@ function findCargo() {
 }
 
 const steps = [
-  ["Interface: type-check", fromPackage("typescript", ["tsc"]), root],
-  ["Interface: lint", fromPackage("eslint", ["."]), root],
-  ["Interface: tests", fromPackage("vitest", ["run"]), root],
+  ["Interface: type-check", fromPackage("typescript", "tsc", []), root],
+  ["Interface: lint", fromPackage("eslint", "eslint", ["."]), root],
+  ["Interface: tests", fromPackage("vitest", "vitest", ["run"]), root],
   ["Rust: format", { command: findCargo(), args: ["fmt", "--check"] }, tauri],
   ["Rust: lint", { command: findCargo(), args: ["clippy", "--all-targets", "--", "-D", "warnings"] }, tauri],
+  // A release build is compiled without the developer flag, so the paths only it has
+  // (no test catalogue, no test key) are compiled and linted here as well.
+  [
+    "Rust: lint as a release build",
+    { command: findCargo(), args: ["clippy", "--features", "tauri/custom-protocol", "--", "-D", "warnings"] },
+    tauri,
+  ],
   ["Rust: tests", { command: findCargo(), args: ["test"] }, tauri],
 ];
 
