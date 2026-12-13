@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Redline, the mod launcher for The War of the Worlds: Red Horizon",
   "type": "module",
+  "license": "GPL-3.0-only",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

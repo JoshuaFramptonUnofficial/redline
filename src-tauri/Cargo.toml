@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Redline, the mod launcher for The War of the Worlds: Red Horizon"
 authors = ["JoshuaFramptonUnofficial"]
 edition = "2024"
+license = "GPL-3.0-only"
 
 [lib]
 # The `_lib` suffix keeps the library's name different from the binary's,

@@ -2,7 +2,7 @@
 
 Redline is the mod launcher for *The War of the Worlds: Red Horizon* (Steam app 5266200). It is a desktop app for Windows x64: a [Tauri](https://tauri.app) shell written in Rust, with an interface in React and TypeScript.
 
-This repository holds the launcher's code. It is licensed under GPL-3.0 (see `LICENSE`). The server side is not part of it.
+This repository holds the launcher's code. It is licensed under GPL-3.0 only (see `LICENSE`). The server side is not part of it.
 
 ## What it needs
 
