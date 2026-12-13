@@ -16,8 +16,10 @@ This repository holds the launcher's code. It is licensed under GPL-3.0 (see `LI
 npm install
 npm run tauri dev   # the real app window
 npm run dev         # the interface alone, in a browser, with a stand-in for the Rust side
-npm run check       # type-check, lint and tests for the interface; format, lint and tests for Rust
+npm run check       # type-check, lint and tests for the interface; format, lint (also as a release build) and tests for Rust
 ```
+
+`scripts/capture-window.ps1` saves a picture of the running window (`powershell -File scripts/capture-window.ps1`), for checking a change without a person at the screen. The first time a development server starts, Windows asks a firewall question about Node.js: Cancel is the right answer, as the launcher only needs this PC.
 
 ## The test catalogue
 
