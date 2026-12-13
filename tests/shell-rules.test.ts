@@ -1,5 +1,7 @@
 // The shell rules of FIRST-BUILD-SPEC F13, checked on the files that carry them, so that a
 // later change which quietly hands the interface a permission fails here and nowhere else.
+// The three rules of docs/PLAN-02-THE-PARTS.md D18 are checked the same way: they are what
+// keeps a change to the look, or to a layout, cheap later.
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -7,6 +9,14 @@ import { describe, expect, it } from "vitest";
 const root = resolve(import.meta.dirname, "..");
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
 const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));
+
+/** Every interface file under `folder`, as a path from the repository's root with forward slashes. */
+function sourceFilesUnder(folder: string): string[] {
+  return readdirSync(resolve(root, folder), { recursive: true })
+    .map(String)
+    .filter((path) => /\.(ts|tsx)$/.test(path) && !/\.test\.tsx?$/.test(path))
+    .map((path) => `${folder}/${path.split("\\").join("/")}`);
+}
 
 // Permission groups that would let the interface touch files, the network, other programs
 // or the updater by itself.
@@ -92,6 +102,36 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     const window = read("src-tauri/src/window.rs");
     expect(window).toContain(".on_navigation(");
     expect(window).toContain("fn is_own_page");
+  });
+
+  it("let the interface move, resize and close its own window, and nothing more", () => {
+    // The window has no bar of its own (PLAN-02 D1), so these four do what Windows' bar would.
+    expect(capabilityPermissions().sort()).toEqual([
+      "core:default",
+      "core:window:allow-close",
+      "core:window:allow-minimize",
+      "core:window:allow-start-dragging",
+      "core:window:allow-toggle-maximize",
+    ]);
+  });
+
+  it("keep every call to Tauri inside the bridge", () => {
+    const files = sourceFilesUnder("src");
+    expect(files.some((path) => path.startsWith("src/bridge/")), "the bridge is gone").toBe(true);
+    for (const path of files) {
+      if (path.startsWith("src/bridge/")) continue;
+      expect(read(path), path).not.toMatch(/@tauri-apps\/|__TAURI/);
+    }
+  });
+
+  it("keep the component kit inside the parts", () => {
+    const files = sourceFilesUnder("src");
+    expect(files.some((path) => path.startsWith("src/parts/")), "the parts are gone").toBe(true);
+    for (const path of files) {
+      // The kit's own files are allowed to use the kit.
+      if (path.startsWith("src/parts/") || path.startsWith("src/components/")) continue;
+      expect(read(path), path).not.toMatch(/@base-ui\/|components\/ui\//);
+    }
   });
 
   it("keep the settled names of the launcher", () => {

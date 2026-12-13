@@ -10,17 +10,32 @@ use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
 /// The name the capability file gives the main window.
 pub const MAIN_WINDOW: &str = "main";
 
+/// Whether Windows draws its own bar above the page.
+///
+/// False is the frame of the design language (4.1): the window has no bar of
+/// its own, and the interface's title bar carries the buttons that minimise,
+/// maximise and close. True is the fallback (docs/PLAN-02-THE-PARTS.md, D1):
+/// Windows' bar stays, made dark, and the interface's bar draws no buttons. The
+/// interface asks the window which is true, so nothing else changes with it.
+const WINDOWS_BAR: bool = false;
+
 /// Builds the window: 1280 by 800, centred, and locked to its own pages.
 pub fn create(app: &tauri::App) -> tauri::Result<()> {
     let dev_origin = dev_origin(app);
-    WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Redline")
         .inner_size(1280.0, 800.0)
         .min_inner_size(1024.0, 700.0)
         .center()
         .resizable(true)
-        .on_navigation(move |url| is_own_page(url, dev_origin.as_deref()))
-        .build()?;
+        .decorations(WINDOWS_BAR)
+        .on_navigation(move |url| is_own_page(url, dev_origin.as_deref()));
+    let builder = if WINDOWS_BAR {
+        builder.theme(Some(tauri::Theme::Dark))
+    } else {
+        builder
+    };
+    builder.build()?;
     Ok(())
 }
 

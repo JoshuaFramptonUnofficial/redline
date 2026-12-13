@@ -1,12 +1,158 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
+@import "@fontsource-variable/inter";
 
-@custom-variant dark (&:is(.dark *));
+/* Redline's look, in one place. The names and the values are those of the
+   design language (V:/WotWDev/Redline/docs/DESIGN-LANGUAGE.md, section 3). A
+   part never holds a colour or a size of its own, so a new look is a new set
+   of values here. Dark only in the first build. */
+:root {
+  /* 3.1 Colour. Each colour has one meaning and keeps it. */
+  --window: #0b0c0e;
+  --card: #141518;
+  --raised: #1c1e22;
+  --line: rgb(255 255 255 / 8%);
+  --text: #f0efeb;
+  --second: #9ba0a8;
+  --red: #e5484d;
+  --red-on-picture: #ff4d4d;
+  --on-red: #ffffff;
+  --amber: #f5a524;
+  --green: #46c08a;
+  --off-picture: brightness(0.45) saturate(0.6);
 
-/* Plan 1 shows one status line only. The look of the real app is Plan 2
-   (docs/DESIGN-LANGUAGE.md); these two colours only stop a white flash. */
+  /* 3.2 Type. Headline is built into Windows; Reading and Number are bundled. */
+  --headline: Bahnschrift, "Barlow Condensed", "Arial Narrow", sans-serif;
+  --reading: "Inter Variable", Inter, "Segoe UI", sans-serif;
+
+  /* 3.3 Shape. Lines are 1px; the only thick line is the red one. */
+  --radius: 8px;
+  --radius-tile: 12px;
+  --line-red: 3px;
+  --line-section: 24px;
+
+  /* 3.5 Movement. Nothing bounces. */
+  --time-state: 120ms;
+  --time-move: 200ms;
+  --time-hover: 400ms;
+
+  /* The fixed sizes of the frame and the parts (4.1, 4.3, 4.4, 5.2, 5.6). */
+  --bar-height: 32px;
+  --strip-width: 56px;
+  --button-height: 36px;
+  --icon-button-size: 32px;
+  --chip-height: 28px;
+  --row-height: 56px;
+  --filter-width: 280px;
+  --sheet-width: 760px;
+  --sheet-height: 560px;
+
+  /* 3.6 Glass: what the controls made of it are made of. Rule 8: glass belongs
+     to controls only, never to a page. */
+  --glass-blur: 16px;
+  --glass-bar: rgb(20 21 24 / 78%);
+  --glass-strip: rgb(11 12 14 / 78%);
+  --glass-pill: rgb(28 30 34 / 85%);
+  --glass-hover-strip: rgb(11 12 14 / 66%);
+  --glass-menu: rgb(28 30 34 / 94%);
+  --glass-sheet: rgb(20 21 24 / 92%);
+}
+
+/* "Frosted glass" switched off: the same layout, flat. The frame writes the
+   setting on the root element; it is saved from Plan 11 on. */
+:root[data-glass="off"] {
+  --glass-blur: 0px;
+  --glass-bar: var(--card);
+  --glass-strip: var(--window);
+  --glass-pill: var(--raised);
+  --glass-hover-strip: rgb(11 12 14 / 92%);
+  --glass-menu: var(--raised);
+  --glass-sheet: var(--card);
+}
+
+/* The kit's palette is taken out, so a part can only use the colours above. */
+@theme {
+  --color-*: initial;
+}
+
+/* The names the parts use, and the names the component kit reads its colours
+   through (src/components/ui). Every one of them points at a value above.
+   White, black and transparent are not look colours; they are what a shape is
+   cut from. */
+@theme inline {
+  --font-sans: var(--reading);
+  --font-heading: var(--headline);
+
+  --color-white: #ffffff;
+  --color-black: #000000;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --color-window: var(--window);
+  --color-card: var(--card);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-text: var(--text);
+  --color-second: var(--second);
+  --color-red: var(--red);
+  --color-red-on-picture: var(--red-on-picture);
+  --color-on-red: var(--on-red);
+  --color-amber: var(--amber);
+  --color-green: var(--green);
+  --color-glass-bar: var(--glass-bar);
+  --color-glass-strip: var(--glass-strip);
+  --color-glass-pill: var(--glass-pill);
+  --color-glass-hover-strip: var(--glass-hover-strip);
+  --color-glass-menu: var(--glass-menu);
+  --color-glass-sheet: var(--glass-sheet);
+
+  --color-background: var(--window);
+  --color-foreground: var(--text);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--raised);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--red);
+  --color-primary-foreground: var(--on-red);
+  --color-secondary: var(--raised);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--raised);
+  --color-muted-foreground: var(--second);
+  --color-accent: var(--raised);
+  --color-accent-foreground: var(--text);
+  /* The kit's "destructive" is Text: red never means wrong (rule 2), and amber
+     belongs to the caution tape and the small warning icon (3.1). */
+  --color-destructive: var(--text);
+  --color-border: var(--line);
+  --color-input: var(--line);
+  /* Keyboard focus is visible and is not red. */
+  --color-ring: var(--text);
+  --color-sidebar: var(--card);
+  --color-sidebar-foreground: var(--text);
+  --color-sidebar-primary: var(--red);
+  --color-sidebar-primary-foreground: var(--on-red);
+  --color-sidebar-accent: var(--raised);
+  --color-sidebar-accent-foreground: var(--text);
+  --color-sidebar-border: var(--line);
+  --color-sidebar-ring: var(--text);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: var(--radius-tile);
+
+  /* 3.2 Sizes. The smallest text is 12. */
+  --text-page-title: 40px;
+  --text-section: 22px;
+  --text-name: 16px;
+  --text-body: 14px;
+  --text-body--line-height: 21px;
+  --text-small: 12px;
+  --text-label: 13px;
+  --tracking-label: 4%;
+}
+
 html,
 body,
 #root {
@@ -14,131 +160,62 @@ body,
   margin: 0;
 }
 
-body {
-  background: #0b0c0e;
-  color: #f0efeb;
+/* The Headline voice: the face, bold, capitals, slightly condensed (the face's
+   own SemiCondensed step). */
+@utility headline {
+  font-family: var(--headline);
+  font-weight: 700;
+  font-stretch: 87.5%;
+  text-transform: uppercase;
 }
 
-@theme inline {
-  --font-heading: var(--font-sans);
-  --font-sans: 'Geist Variable', sans-serif;
-  --color-sidebar-ring: var(--sidebar-ring);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar: var(--sidebar);
-  --color-chart-5: var(--chart-5);
-  --color-chart-4: var(--chart-4);
-  --color-chart-3: var(--chart-3);
-  --color-chart-2: var(--chart-2);
-  --color-chart-1: var(--chart-1);
-  --color-ring: var(--ring);
-  --color-input: var(--input);
-  --color-border: var(--border);
-  --color-destructive: var(--destructive);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-accent: var(--accent);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-muted: var(--muted);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-secondary: var(--secondary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-primary: var(--primary);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-popover: var(--popover);
-  --color-card-foreground: var(--card-foreground);
-  --color-card: var(--card);
-  --color-foreground: var(--foreground);
-  --color-background: var(--background);
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
-  --radius-3xl: calc(var(--radius) * 2.2);
-  --radius-4xl: calc(var(--radius) * 2.6);
+/* Numbers line up in a column. */
+@utility numeral {
+  font-family: var(--reading);
+  font-variant-numeric: tabular-nums;
 }
 
-:root {
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --radius: 0.625rem;
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
+/* Glass on one control. What is behind it is blurred, so the control takes one
+   of the glass colours as its background. */
+@utility glass {
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
 }
 
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+/* A mod that is off: its picture at 45% brightness and 60% saturation. */
+@utility off-picture {
+  filter: var(--off-picture);
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
-  }
-  body {
-    @apply bg-background text-foreground;
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 18%) transparent;
   }
   html {
-    @apply font-sans;
+    font-family: var(--reading);
+  }
+  body {
+    @apply bg-window text-text;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection {
+    background: rgb(155 160 168 / 35%);
+  }
+  /* The bar that moves the window: dragging it must not select the wordmark. */
+  [data-tauri-drag-region] {
+    user-select: none;
+  }
+}
+
+/* Windows is set to reduce motion: nothing moves. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

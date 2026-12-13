@@ -1,14 +1,26 @@
 import { validateCatalogue } from "@/catalogue/validate";
-import type { Bridge, CatalogueStatus } from "./types";
+import type { Bridge, CatalogueStatus, WindowBridge } from "./types";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
 // job. It loads the same `{ payload, signature }` file the server publishes
 // and checks only the payload's shape, so a plain browser sees the same
 // "failed" results the real app would.
 
+// In a browser the page sits in a tab, which has its own buttons: there is
+// nothing for the title bar to draw and no window of ours to move.
+const tabWindow: WindowBridge = {
+  drawsButtons: async () => false,
+  minimize: async () => {},
+  toggleMaximize: async () => {},
+  close: async () => {},
+  maximized: async () => false,
+  onMaximizedChange: () => () => {},
+};
+
 export function createMockBridge(load: () => Promise<unknown>): Bridge {
   return {
     kind: "mock",
+    window: tabWindow,
     async catalogue(): Promise<CatalogueStatus> {
       let envelope: unknown;
       try {
