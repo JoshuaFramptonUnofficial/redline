@@ -1,2 +1,2 @@
-// The parts every screen is made of (docs/PLAN-02-THE-PARTS.md section 5).
-export {};
+export { PartsPage, type FrameDemo, type PartsPageProps } from "./parts-page";
+export { PushedExample, type PushedExampleProps } from "./pushed-example";

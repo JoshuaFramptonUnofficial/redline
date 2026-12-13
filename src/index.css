@@ -22,6 +22,16 @@
   --green: #46c08a;
   --off-picture: brightness(0.45) saturate(0.6);
 
+  /* What a surface becomes when the pointer is on it, and when it is pressed. Matte: no glow. */
+  --raised-hover: color-mix(in oklab, var(--raised), white 7%);
+  --raised-press: color-mix(in oklab, var(--raised), black 14%);
+  --red-hover: color-mix(in oklab, var(--red), white 10%);
+  --red-press: color-mix(in oklab, var(--red), black 14%);
+
+  /* Overlays: the hover of something with no surface of its own, and the dimmed window under a sheet. */
+  --hover: rgb(255 255 255 / 6%);
+  --dim: rgb(0 0 0 / 60%);
+
   /* 3.2 Type. Headline is built into Windows; Reading and Number are bundled. */
   --headline: Bahnschrift, "Barlow Condensed", "Arial Narrow", sans-serif;
   --reading: "Inter Variable", Inter, "Segoe UI", sans-serif;
@@ -100,6 +110,12 @@
   --color-on-red: var(--on-red);
   --color-amber: var(--amber);
   --color-green: var(--green);
+  --color-raised-hover: var(--raised-hover);
+  --color-raised-press: var(--raised-press);
+  --color-red-hover: var(--red-hover);
+  --color-red-press: var(--red-press);
+  --color-hover: var(--hover);
+  --color-dim: var(--dim);
   --color-glass-bar: var(--glass-bar);
   --color-glass-strip: var(--glass-strip);
   --color-glass-pill: var(--glass-pill);
@@ -150,7 +166,8 @@
   --text-body--line-height: 21px;
   --text-small: 12px;
   --text-label: 13px;
-  --tracking-label: 4%;
+  /* Letter-spacing takes a length, not a percentage: 4% of the size is 0.04em. */
+  --tracking-label: 0.04em;
 }
 
 html,

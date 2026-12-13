@@ -1,0 +1,28 @@
+/* Continuous right-to-left loop for notices wider than the pill (DESIGN-LANGUAGE 4.2).
+   Two equal copies sit side by side, so moving half the track repeats without a jump. */
+@keyframes redline-notice-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.notice-pill-track {
+  animation-name: redline-notice-scroll;
+  animation-timing-function: linear;
+  animation-delay: var(--time-hover);
+  animation-iteration-count: infinite;
+}
+
+.notice-pill:hover .notice-pill-track,
+.notice-pill:focus-within .notice-pill-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notice-pill-track {
+    animation-name: none !important;
+  }
+}

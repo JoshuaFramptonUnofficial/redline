@@ -1,0 +1,122 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { bridge } from "@/bridge";
+import type { StatusLevel } from "@/catalogue/types";
+import { cn } from "@/lib/utils";
+import backdropUrl from "./backdrop.png";
+import { NavStrip, type PageEntry } from "./nav-strip";
+import { PlayDisc } from "./play-disc";
+import { TitleBar } from "./title-bar";
+
+export interface FrameProps {
+  pages: PageEntry[];
+  active: string;
+  onNavigate(id: string): void;
+  onSettings?(): void;
+  notice?: { level: StatusLevel; message: string } | null;
+  offline?: boolean;
+  play: { ready: boolean; onPlay(): void };
+  playMenu?: ReactNode;
+  glass?: boolean;
+  pushed?: ReactNode;
+  className?: string;
+  children?: ReactNode;
+}
+
+export function Frame({
+  pages,
+  active,
+  onNavigate,
+  onSettings,
+  notice,
+  offline = false,
+  play,
+  playMenu,
+  glass = true,
+  pushed,
+  className,
+  children,
+}: FrameProps) {
+  useEffect(() => {
+    document.documentElement.dataset.glass = glass ? "on" : "off";
+  }, [glass]);
+
+  // A window with no frame of its own runs a few pixels past the screen's edges when it is
+  // maximised, which would hide the page's margin on the right and at the bottom.
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void bridge.window.maximized().then((value) => {
+      if (!cancelled) setMaximized(value);
+    });
+    const stop = bridge.window.onMaximizedChange((value) => {
+      if (!cancelled) setMaximized(value);
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
+
+  const hasPushed = Boolean(pushed);
+
+  return (
+    <div
+      className={cn(
+        "relative grid h-screen w-screen grid-cols-[var(--strip-width)_minmax(0,1fr)] grid-rows-[var(--bar-height)_minmax(0,1fr)] overflow-hidden bg-window",
+        className,
+      )}
+    >
+      {/* The picture is small and already dark; stretched to the window it is soft without
+          a live blur, which would be redrawn on every frame of a resize. */}
+      {glass ? (
+        <img
+          src={backdropUrl}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none"
+        />
+      ) : null}
+
+      <TitleBar notice={notice} offline={offline} className="relative z-20 col-span-2" />
+
+      <NavStrip
+        pages={pages}
+        active={active}
+        onNavigate={onNavigate}
+        onSettings={onSettings}
+        className="relative z-10"
+      />
+
+      <div
+        className={cn(
+          "relative z-10 min-h-0 min-w-0 pr-2 pb-2",
+          maximized && "pr-4 pb-4",
+        )}
+      >
+        <div className="relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl bg-card">
+          <main
+            inert={hasPushed ? true : undefined}
+            aria-hidden={hasPushed || undefined}
+            className="h-full w-full overflow-y-auto p-6"
+          >
+            {children}
+          </main>
+
+          {hasPushed ? (
+            <div className="absolute inset-0 z-10 overflow-y-auto bg-card p-6 animate-in slide-in-from-right duration-(--time-move) ease-out">
+              {pushed}
+            </div>
+          ) : null}
+
+          <div className="pointer-events-none absolute right-6 bottom-6 z-20 flex items-center gap-2">
+            {playMenu ? <div className="pointer-events-auto">{playMenu}</div> : null}
+            <div className="pointer-events-auto">
+              <PlayDisc ready={play.ready} onClick={play.onPlay} />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
