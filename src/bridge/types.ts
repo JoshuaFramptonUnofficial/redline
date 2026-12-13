@@ -2,7 +2,7 @@
 // call a Bridge, never the Tauri API and never fetch, so the interface stays
 // cheap to change later.
 
-import type { Catalogue } from "@/catalogue/types";
+import type { Catalogue, GameBuild } from "@/catalogue/types";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
@@ -10,10 +10,56 @@ export type CatalogueStatus =
   | { state: "failed"; reason: string }
   | { state: "mock"; catalogue: Catalogue };
 
+/** A validated game folder and what Redline learned about its build. */
+export interface GameFolderValid {
+  /** Shown to the player in Inter; never sent back to Rust as a command argument. */
+  folderDisplay: string;
+  source: "steam" | "manual";
+  /** For Steam installs, always read from the manifest; for manual installs, null until picked. */
+  build: number | null;
+  /** True only for a Steam install whose manifest shows an update waiting. */
+  updateWaiting: boolean;
+}
+
+/** Current game-folder setup state reported by Rust on startup and after setup actions. */
+export type GameState =
+  | { status: "unset"; suggested: GameFolderValid | null }
+  | { status: "missing"; folderDisplay: string }
+  | ({ status: "ready" } & GameFolderValid);
+
+/** Everything the interface needs to decide between First Run and the main window. */
+export interface SetupSnapshot {
+  termsVersion: number;
+  termsAcceptedVersion: number;
+  crashReports: boolean;
+  game: GameState;
+  /** Known game builds from the verified signed catalogue, newest first. */
+  knownBuilds: GameBuild[];
+}
+
+/** Result of opening the native Windows folder picker in Rust. */
+export type FolderPickResult =
+  | { outcome: "cancelled" }
+  | { outcome: "invalid"; folderDisplay: string; reason: string }
+  | ({ outcome: "valid" } & GameFolderValid);
+
+/** First-run and game-folder commands; none take a path from the interface (F13). */
+export interface SetupBridge {
+  state(): Promise<SetupSnapshot>;
+  acceptTerms(crashReports: boolean): Promise<SetupSnapshot>;
+  pickGameFolder(): Promise<FolderPickResult>;
+  confirmGameFolder(manualBuild: number | null): Promise<SetupSnapshot>;
+  recheckGame(): Promise<SetupSnapshot>;
+  /** Developer builds only: clears saved setup state so First Run can be tried again. */
+  resetFirstRun?(): Promise<SetupSnapshot>;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
   catalogue(): Promise<CatalogueStatus>;
+  /** First-run terms, folder picker and game build detection. */
+  readonly setup: SetupBridge;
   /** The window the interface is shown in. */
   readonly window: WindowBridge;
 }

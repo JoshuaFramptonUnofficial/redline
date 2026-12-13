@@ -138,4 +138,29 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     expect(tauri.productName).toBe("Redline");
     expect(tauri.identifier).toBe("download.wotwmods.launcher");
   });
+
+  it("take no path or web address in any Rust command", () => {
+    const rustFiles = readdirSync(resolve(root, "src-tauri/src"), { recursive: true })
+      .map(String)
+      .filter((path) => path.endsWith(".rs"))
+      .map((path) => `src-tauri/src/${path.split("\\").join("/")}`);
+
+    const commandPattern = /#\[tauri::command\][\s\S]*?fn\s+([a-zA-Z0-9_]+)\s*\(([\s\S]*?)\)/g;
+    let foundCommands = 0;
+
+    for (const file of rustFiles) {
+      const source = read(file);
+      for (const match of source.matchAll(commandPattern)) {
+        foundCommands += 1;
+        const name = match[1];
+        const params = match[2];
+        expect(params, `${file}::${name} takes a Path or PathBuf`).not.toMatch(/\bPath(?:Buf)?\b/);
+        expect(params, `${file}::${name} takes a path or URL parameter`).not.toMatch(
+          /\b(?:path|folder|dir|directory|file_path|url|uri)\s*:/i,
+        );
+      }
+    }
+
+    expect(foundCommands, "no Tauri commands were found").toBeGreaterThan(0);
+  });
 });

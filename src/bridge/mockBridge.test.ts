@@ -70,4 +70,36 @@ describe("createMockBridge", () => {
     await bridge.catalogue();
     expect(load).toHaveBeenCalledTimes(2);
   });
+
+  it("walks through first-run setup and reset in memory", async () => {
+    const bridge = createMockBridge(async () => ({
+      payload: {
+        ...samplePayload(),
+        builds: [
+          { build: 27170000, date: "2026-11-10", label: null },
+          { build: 27174492, date: "2026-11-30", label: "current" },
+        ],
+      },
+      signature: "ed25519:abc",
+    }));
+
+    const initial = await bridge.setup.state();
+    expect(initial.termsAcceptedVersion).toBe(0);
+    expect(initial.game.status).toBe("unset");
+    expect(initial.knownBuilds.map((entry) => entry.build)).toEqual([27174492, 27170000]);
+
+    const afterTerms = await bridge.setup.acceptTerms(true);
+    expect(afterTerms.termsAcceptedVersion).toBe(afterTerms.termsVersion);
+    expect(afterTerms.crashReports).toBe(true);
+
+    const picked = await bridge.setup.pickGameFolder();
+    expect(picked.outcome).toBe("valid");
+
+    const ready = await bridge.setup.confirmGameFolder(null);
+    expect(ready.game.status).toBe("ready");
+
+    const reset = await bridge.setup.resetFirstRun?.();
+    expect(reset?.termsAcceptedVersion).toBe(0);
+    expect(reset?.game.status).toBe("unset");
+  });
 });

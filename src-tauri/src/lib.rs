@@ -5,9 +5,23 @@
 //! command takes an id, never a path or a web address.
 
 pub mod catalogue;
+pub mod game;
+pub mod state;
 mod window;
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
 use serde::Serialize;
+use tauri::Manager as _;
+
+/// In-memory holder for the last validated folder returned by the native picker
+/// (or the single standard default Steam path when present). Never filled from
+/// the interface, so no command ever accepts a path argument (F13).
+#[derive(Default)]
+struct SetupRuntime {
+    pending_folder: Mutex<Option<PathBuf>>,
+}
 
 /// What the shell hands the interface when it asks for the mods list. The interface
 /// only ever receives a catalogue that passed every check.
@@ -22,6 +36,54 @@ enum CatalogueStatus {
     },
     Failed {
         reason: String,
+    },
+}
+
+/// Current game-folder state sent to the interface.
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum GameStateSnapshot {
+    Unset {
+        suggested: Option<game::InspectedGameFolder>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Missing { folder_display: String },
+    #[serde(rename_all = "camelCase")]
+    Ready {
+        folder_display: String,
+        source: game::GameSource,
+        build: Option<u64>,
+        update_waiting: bool,
+    },
+}
+
+/// Everything the interface needs to show First Run or enter the main window.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupSnapshot {
+    terms_version: u32,
+    terms_accepted_version: u32,
+    crash_reports: bool,
+    game: GameStateSnapshot,
+    known_builds: Vec<catalogue::GameBuild>,
+}
+
+/// Outcome of the native Windows folder picker.
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+enum FolderPickResult {
+    Cancelled,
+    #[serde(rename_all = "camelCase")]
+    Invalid {
+        folder_display: String,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Valid {
+        folder_display: String,
+        source: game::GameSource,
+        build: Option<u64>,
+        update_waiting: bool,
     },
 }
 
@@ -73,14 +135,252 @@ fn test_catalogue() -> Result<catalogue::Catalogue, catalogue::CatalogueError> {
     )
 }
 
+/// Known builds from the verified signed catalogue, newest first.
+fn known_builds() -> Vec<catalogue::GameBuild> {
+    #[cfg(dev)]
+    {
+        match test_catalogue() {
+            Ok(catalogue) => game::sort_known_builds(&catalogue.builds),
+            Err(_) => Vec::new(),
+        }
+    }
+    #[cfg(not(dev))]
+    {
+        Vec::new()
+    }
+}
+
+/// `%APPDATA%\Redline` on Windows (FIRST-BUILD-SPEC §3.2).
+fn state_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .config_dir()
+        .map(|dir| dir.join("Redline"))
+        .map_err(|_| "Could not locate Redline's settings folder.".to_string())
+}
+
+fn lock_pending(
+    runtime: &SetupRuntime,
+) -> Result<std::sync::MutexGuard<'_, Option<PathBuf>>, String> {
+    runtime
+        .pending_folder
+        .lock()
+        .map_err(|_| "Setup state lock failed.".to_string())
+}
+
+/// Loads saved state and re-checks the saved game folder (and Steam manifest) on disk.
+fn build_setup_snapshot(
+    app: &tauri::AppHandle,
+    runtime: &SetupRuntime,
+) -> Result<SetupSnapshot, String> {
+    let dir = state_dir(app)?;
+    let saved = state::load_state(&dir);
+    let builds = known_builds();
+
+    let game_state = match saved.game_folder.as_deref() {
+        Some(saved_folder) => match game::inspect_game_folder(Path::new(saved_folder)) {
+            Ok(inspected) => {
+                let build = match inspected.source {
+                    game::GameSource::Steam => inspected.build,
+                    game::GameSource::Manual => saved.manual_build,
+                };
+                GameStateSnapshot::Ready {
+                    folder_display: inspected.folder_display,
+                    source: inspected.source,
+                    build,
+                    update_waiting: inspected.update_waiting,
+                }
+            }
+            Err(_) => GameStateSnapshot::Missing {
+                folder_display: saved_folder.to_string(),
+            },
+        },
+        None => {
+            let suggestion = game::suggested_default_game_folder();
+            let suggested = if let Some((path, inspected)) = suggestion {
+                let mut pending = lock_pending(runtime)?;
+                if pending.is_none() {
+                    *pending = Some(path);
+                }
+                Some(inspected)
+            } else {
+                None
+            };
+            GameStateSnapshot::Unset { suggested }
+        }
+    };
+
+    Ok(SetupSnapshot {
+        terms_version: state::CURRENT_TERMS_VERSION,
+        terms_accepted_version: saved.terms_accepted_version,
+        crash_reports: saved.crash_reports,
+        game: game_state,
+        known_builds: builds,
+    })
+}
+
+/// Startup and setup check: re-reads the saved folder and Steam build on every call.
+#[tauri::command]
+fn get_setup_state(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Records terms acceptance (for the current bundled version) and crash-reports opt-in.
+#[tauri::command]
+fn accept_terms(
+    crash_reports: bool,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+    saved.terms_accepted_version = state::CURRENT_TERMS_VERSION;
+    saved.crash_reports = crash_reports;
+    state::save_state(&dir, &saved)?;
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Opens the native Windows folder picker modal to the main window and validates
+/// the chosen folder entirely inside Rust. Takes no path from the interface.
+#[tauri::command]
+async fn pick_game_folder(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<FolderPickResult, String> {
+    let start_dir = game::picker_start_directory();
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Choose your War of the Worlds folder")
+        .set_directory(start_dir)
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+
+    let Some(picked) = handle else {
+        return Ok(FolderPickResult::Cancelled);
+    };
+
+    let chosen = picked.path().to_path_buf();
+    match game::inspect_game_folder(&chosen) {
+        Ok(inspected) => {
+            *lock_pending(&runtime)? = Some(chosen);
+            Ok(FolderPickResult::Valid {
+                folder_display: inspected.folder_display,
+                source: inspected.source,
+                build: inspected.build,
+                update_waiting: inspected.update_waiting,
+            })
+        }
+        Err(reason) => {
+            *lock_pending(&runtime)? = None;
+            Ok(FolderPickResult::Invalid {
+                folder_display: chosen.to_string_lossy().into_owned(),
+                reason,
+            })
+        }
+    }
+}
+
+/// Saves the last validated folder (held in Rust memory) and optional manual build
+/// for non-Steam installs. Never accepts a path from the interface.
+#[tauri::command]
+fn confirm_game_folder(
+    manual_build: Option<u64>,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+
+    let target = {
+        let pending = lock_pending(&runtime)?;
+        pending
+            .clone()
+            .or_else(|| saved.game_folder.as_ref().map(PathBuf::from))
+    }
+    .ok_or_else(|| game::INVALID_FOLDER_MESSAGE.to_string())?;
+
+    let inspected = game::inspect_game_folder(&target)?;
+    let builds = known_builds();
+
+    let next_manual_build = match inspected.source {
+        game::GameSource::Steam => None,
+        game::GameSource::Manual => {
+            if let Some(chosen) = manual_build {
+                if !builds.iter().any(|entry| entry.build == chosen) {
+                    return Err("Choose a build from the known builds list.".to_string());
+                }
+                Some(chosen)
+            } else if builds.is_empty() {
+                None
+            } else {
+                return Err("Choose a build from the known builds list.".to_string());
+            }
+        }
+    };
+
+    saved.game_folder = Some(target.to_string_lossy().into_owned());
+    saved.manual_build = next_manual_build;
+    state::save_state(&dir, &saved)?;
+    *lock_pending(&runtime)? = None;
+
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Re-checks the saved game folder and Steam manifest on demand.
+#[tauri::command]
+fn recheck_game(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Developer builds only: deletes saved state so First Run can be tried again cleanly.
+#[cfg(dev)]
+#[tauri::command]
+fn reset_first_run(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    let dir = state_dir(&app)?;
+    state::remove_state(&dir)?;
+    *lock_pending(&runtime)? = None;
+    build_setup_snapshot(&app, &runtime)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .manage(SetupRuntime::default())
         .setup(|app| {
             window::create(app)?;
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![get_catalogue])
+        });
+
+    #[cfg(dev)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_catalogue,
+        get_setup_state,
+        accept_terms,
+        pick_game_folder,
+        confirm_game_folder,
+        recheck_game,
+        reset_first_run
+    ]);
+
+    #[cfg(not(dev))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_catalogue,
+        get_setup_state,
+        accept_terms,
+        pick_game_folder,
+        confirm_game_folder,
+        recheck_game
+    ]);
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

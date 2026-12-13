@@ -1,5 +1,12 @@
 import { validateCatalogue } from "@/catalogue/validate";
-import type { Bridge, CatalogueStatus, WindowBridge } from "./types";
+import type {
+  Bridge,
+  CatalogueStatus,
+  FolderPickResult,
+  SetupBridge,
+  SetupSnapshot,
+  WindowBridge,
+} from "./types";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
 // job. It loads the same `{ payload, signature }` file the server publishes
@@ -17,9 +24,94 @@ const tabWindow: WindowBridge = {
   onMaximizedChange: () => () => {},
 };
 
+function createMockSetup(load: () => Promise<unknown>): SetupBridge {
+  let termsAcceptedVersion = 0;
+  let crashReports = false;
+  let confirmed:
+    | {
+        folderDisplay: string;
+        source: "steam" | "manual";
+        build: number | null;
+        updateWaiting: boolean;
+      }
+    | null = null;
+  let pending:
+    | {
+        folderDisplay: string;
+        source: "steam" | "manual";
+        build: number | null;
+        updateWaiting: boolean;
+      }
+    | null = null;
+
+  const suggested = {
+    folderDisplay:
+      "C:\\Program Files (x86)\\Steam\\steamapps\\common\\The War of the Worlds Red Horizon",
+    source: "steam" as const,
+    build: 27174492,
+    updateWaiting: false,
+  };
+
+  async function knownBuilds() {
+    try {
+      const envelope = (await load()) as { payload?: unknown } | null;
+      const catalogue = validateCatalogue(envelope?.payload);
+      return [...catalogue.builds].sort((a, b) => {
+        if (a.date !== b.date) return b.date.localeCompare(a.date);
+        return b.build - a.build;
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async function snapshot(): Promise<SetupSnapshot> {
+    return {
+      termsVersion: 1,
+      termsAcceptedVersion,
+      crashReports,
+      game: confirmed
+        ? { status: "ready", ...confirmed }
+        : { status: "unset", suggested },
+      knownBuilds: await knownBuilds(),
+    };
+  }
+
+  return {
+    state: snapshot,
+    async acceptTerms(nextCrashReports: boolean): Promise<SetupSnapshot> {
+      termsAcceptedVersion = 1;
+      crashReports = nextCrashReports;
+      return snapshot();
+    },
+    async pickGameFolder(): Promise<FolderPickResult> {
+      pending = suggested;
+      return { outcome: "valid", ...suggested };
+    },
+    async confirmGameFolder(manualBuild: number | null): Promise<SetupSnapshot> {
+      const target = pending ?? confirmed ?? suggested;
+      confirmed = {
+        ...target,
+        build: target.source === "steam" ? target.build : manualBuild,
+      };
+      pending = null;
+      return snapshot();
+    },
+    recheckGame: snapshot,
+    async resetFirstRun(): Promise<SetupSnapshot> {
+      termsAcceptedVersion = 0;
+      crashReports = false;
+      confirmed = null;
+      pending = null;
+      return snapshot();
+    },
+  };
+}
+
 export function createMockBridge(load: () => Promise<unknown>): Bridge {
   return {
     kind: "mock",
+    setup: createMockSetup(load),
     window: tabWindow,
     async catalogue(): Promise<CatalogueStatus> {
       let envelope: unknown;

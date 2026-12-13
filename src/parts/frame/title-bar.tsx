@@ -10,10 +10,16 @@ import { Wordmark } from "./wordmark";
 export interface TitleBarProps {
   notice?: { level: StatusLevel; message: string } | null;
   offline?: boolean;
+  showWordmark?: boolean;
   className?: string;
 }
 
-export function TitleBar({ notice, offline = false, className }: TitleBarProps) {
+export function TitleBar({
+  notice,
+  offline = false,
+  showWordmark = true,
+  className,
+}: TitleBarProps) {
   const [drawsButtons, setDrawsButtons] = useState(false);
   const [maximized, setMaximized] = useState(false);
 
@@ -50,9 +56,11 @@ export function TitleBar({ notice, offline = false, className }: TitleBarProps) 
       className={cn("flex h-(--bar-height) w-full items-center bg-glass-bar glass", className)}
     >
       {/* `deep` lets pointer-down on the wordmark text or its line drag the window. */}
-      <div data-tauri-drag-region="deep" className="flex h-full shrink-0 items-center pl-3">
-        <Wordmark />
-      </div>
+      {showWordmark ? (
+        <div data-tauri-drag-region="deep" className="flex h-full shrink-0 items-center pl-3">
+          <Wordmark />
+        </div>
+      ) : null}
 
       {hasNotice ? (
         <NoticePill level={notice.level} message={notice.message} className="ml-4 shrink" />

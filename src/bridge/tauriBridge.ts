@@ -1,7 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
-import type { Bridge, CatalogueStatus } from "./types";
+import type {
+  Bridge,
+  CatalogueStatus,
+  FolderPickResult,
+  SetupSnapshot,
+} from "./types";
 
 // The catalogue's signature is checked on the Rust side, never here; this
 // side only re-checks the shape of what crosses the bridge.
@@ -28,6 +33,18 @@ export const tauriBridge: Bridge = {
         reason: typeof error === "string" ? error : "The mods list could not be read.",
       };
     }
+  },
+  setup: {
+    state: () => invoke<SetupSnapshot>("get_setup_state"),
+    acceptTerms: (crashReports) =>
+      invoke<SetupSnapshot>("accept_terms", { crashReports }),
+    pickGameFolder: () => invoke<FolderPickResult>("pick_game_folder"),
+    confirmGameFolder: (manualBuild) =>
+      invoke<SetupSnapshot>("confirm_game_folder", { manualBuild }),
+    recheckGame: () => invoke<SetupSnapshot>("recheck_game"),
+    ...(import.meta.env.DEV
+      ? { resetFirstRun: () => invoke<SetupSnapshot>("reset_first_run") }
+      : {}),
   },
   window: {
     // A window with a bar of its own has the system's buttons; one without has none.
