@@ -50,6 +50,7 @@ enum CatalogueStatus {
         catalogue: catalogue::Catalogue,
         stale: bool,
         expired_for_downloads: bool,
+        offline: bool,
         source: CatalogueSource,
     },
     Failed {
@@ -125,12 +126,13 @@ fn load_verified_cache(dir: &Path) -> Option<catalogue::cache::CachedCatalogue> 
 
 /// Returns the best locally available verified catalogue (signed local cache first,
 /// falling back to `dev-browse.json` in developer builds when no cache exists yet).
-fn fallback_catalogue_status(dir: &Path) -> CatalogueStatus {
+fn fallback_catalogue_status(dir: &Path, offline: bool) -> CatalogueStatus {
     if let Some(cached) = load_verified_cache(dir) {
         return CatalogueStatus::Verified {
             catalogue: cached.catalogue,
             stale: cached.stale,
             expired_for_downloads: cached.expired_for_downloads,
+            offline,
             source: CatalogueSource::Cache,
         };
     }
@@ -142,6 +144,7 @@ fn fallback_catalogue_status(dir: &Path) -> CatalogueStatus {
                 catalogue,
                 stale: false,
                 expired_for_downloads: false,
+                offline,
                 source: CatalogueSource::Dev,
             },
             Err(error) => CatalogueStatus::Failed {
@@ -151,6 +154,7 @@ fn fallback_catalogue_status(dir: &Path) -> CatalogueStatus {
     }
     #[cfg(not(dev))]
     {
+        let _ = offline;
         CatalogueStatus::Failed {
             reason: "Can't reach the mods list.".to_string(),
         }
@@ -165,7 +169,7 @@ fn fallback_catalogue_status(dir: &Path) -> CatalogueStatus {
 #[tauri::command]
 fn get_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
     match state_dir(&app) {
-        Ok(dir) => fallback_catalogue_status(&dir),
+        Ok(dir) => fallback_catalogue_status(&dir, false),
         Err(reason) => CatalogueStatus::Failed { reason },
     }
 }
@@ -191,15 +195,19 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
             catalogue: cached.catalogue,
             stale: cached.stale,
             expired_for_downloads: cached.expired_for_downloads,
+            offline: false,
             source: CatalogueSource::Live,
         },
         catalogue::fetch::FetchCatalogueOutcome::NotModified(cached) => CatalogueStatus::Verified {
             catalogue: cached.catalogue,
             stale: cached.stale,
             expired_for_downloads: cached.expired_for_downloads,
+            offline: false,
             source: CatalogueSource::Live,
         },
-        catalogue::fetch::FetchCatalogueOutcome::Unreachable(_) => fallback_catalogue_status(&dir),
+        catalogue::fetch::FetchCatalogueOutcome::Unreachable(_) => {
+            fallback_catalogue_status(&dir, true)
+        }
         catalogue::fetch::FetchCatalogueOutcome::Rejected(reason) => {
             CatalogueStatus::Failed { reason }
         }
@@ -943,12 +951,14 @@ mod tests {
             },
             stale: true,
             expired_for_downloads: true,
+            offline: true,
             source: CatalogueSource::Cache,
         };
         let value = serde_json::to_value(&status).expect("serialize CatalogueStatus");
         assert_eq!(value["state"], "verified");
         assert_eq!(value["stale"], true);
         assert_eq!(value["expiredForDownloads"], true);
+        assert_eq!(value["offline"], true);
         assert_eq!(value["source"], "cache");
     }
 }

@@ -578,17 +578,24 @@ export default function App() {
     (Boolean(catalogueStatus.expiredForDownloads) ||
       isCatalogueExpiredForDownloads(catalogueStatus.catalogue.generatedAt));
 
+  const isServerUnreachable =
+    catalogueStatus?.state === "verified" && Boolean(catalogueStatus.offline);
+
   const isOfflineIndicator =
-    networkOffline || catalogueStatus?.state === "failed" || catalogueStale || catalogueExpired30d;
+    networkOffline ||
+    isServerUnreachable ||
+    catalogueStatus?.state === "failed" ||
+    catalogueStale ||
+    catalogueExpired30d;
 
   const offlineHoverText = useMemo(
     () =>
       formatOfflineHoverText({
-        networkOffline,
+        networkOffline: networkOffline || isServerUnreachable,
         generatedAt: loadedCatalogue?.generatedAt ?? null,
         expiredForDownloads: catalogueExpired30d,
       }),
-    [networkOffline, loadedCatalogue, catalogueExpired30d],
+    [networkOffline, isServerUnreachable, loadedCatalogue, catalogueExpired30d],
   );
 
   const offlineBannerText = useMemo(() => {
@@ -600,12 +607,16 @@ export default function App() {
       const age = formatCatalogueAge(loadedCatalogue.generatedAt);
       return `Offline. Showing cached mods list (${age}).`;
     }
+    if (isServerUnreachable) {
+      const age = formatCatalogueAge(loadedCatalogue.generatedAt);
+      return `Can't reach the server. Showing cached mods list (${age}).`;
+    }
     if (catalogueStale) {
       const age = formatCatalogueAge(loadedCatalogue.generatedAt);
       return `Showing cached mods list (${age}).`;
     }
     return null;
-  }, [loadedCatalogue, catalogueExpired30d, networkOffline, catalogueStale]);
+  }, [loadedCatalogue, catalogueExpired30d, networkOffline, isServerUnreachable, catalogueStale]);
 
   const startTargetWithDefenderCheck = useCallback(
     (target: PendingInstallTarget) => {

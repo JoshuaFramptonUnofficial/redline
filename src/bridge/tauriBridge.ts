@@ -34,6 +34,7 @@ async function fetchCatalogueCommand(
         catalogue: validateCatalogue(answer.catalogue),
         stale: Boolean(answer.stale),
         expiredForDownloads: Boolean(answer.expiredForDownloads),
+        offline: Boolean(answer.offline),
         source: answer.source,
       };
     }

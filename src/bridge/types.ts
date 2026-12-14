@@ -13,6 +13,8 @@ export type CatalogueStatus =
       stale?: boolean;
       /** True when the cached catalogue is older than 30 days and downloads must wait (F8). */
       expiredForDownloads?: boolean;
+      /** True when the last live API refresh could not reach the server and fell back to cache. */
+      offline?: boolean;
       source?: "live" | "cache" | "dev";
     }
   | { state: "failed"; reason: string }
