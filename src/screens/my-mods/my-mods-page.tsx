@@ -41,6 +41,7 @@ export interface MyModsPageProps {
   viewMode: BrowseViewMode;
   onViewModeChange: (mode: BrowseViewMode) => void;
   onToggleMod: (modId: string, enabled: boolean) => void;
+  onTogglePack?: (packId: string, enabled: boolean) => void;
   onUpdateMod: (modId: string, version: string) => void;
   onToggleFavourite: (modId: string, favourite: boolean) => void;
   onOpenMod: (modId: string) => void;
@@ -59,6 +60,7 @@ export function MyModsPage({
   viewMode,
   onViewModeChange,
   onToggleMod,
+  onTogglePack,
   onUpdateMod,
   onToggleFavourite,
   onOpenMod,
@@ -195,7 +197,11 @@ export function MyModsPage({
                   gameRunning: snapshot.gameRunning,
                 }}
                 onOpen={() => onOpenMod(entry.id)}
-                onToggle={(next) => onToggleMod(entry.id, next)}
+                onToggle={(next) =>
+                  entry.isPack && onTogglePack
+                    ? onTogglePack(entry.id, next)
+                    : onToggleMod(entry.id, next)
+                }
                 onUpdate={
                   entry.updateWaiting && recommended
                     ? () => onUpdateMod(entry.id, recommended)
@@ -230,7 +236,11 @@ export function MyModsPage({
                   gameRunning: snapshot.gameRunning,
                 }}
                 onOpen={() => onOpenMod(entry.id)}
-                onToggle={(next) => onToggleMod(entry.id, next)}
+                onToggle={(next) =>
+                  entry.isPack && onTogglePack
+                    ? onTogglePack(entry.id, next)
+                    : onToggleMod(entry.id, next)
+                }
                 onUpdate={
                   entry.updateWaiting && recommended
                     ? () => onUpdateMod(entry.id, recommended)

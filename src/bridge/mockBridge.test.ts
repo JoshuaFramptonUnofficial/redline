@@ -173,4 +173,77 @@ describe("createMockBridge", () => {
       expect(removed.snapshot.mods).toHaveLength(0);
     }
   });
+
+  it("installs packs, batch toggles/removes parts, and persists update preferences in memory", async () => {
+    const base = samplePayload();
+    const version = (id: string) => ({
+      version: "1.0.0",
+      gameBuild: 27174492,
+      date: "2026-12-01",
+      notes: "Initial.",
+      bundleSha256: "a".repeat(64),
+      sizeBytes: 1024,
+      fileUrl: `https://files.wotwmods.download/mods/${id}/1.0.0/${id}-1.0.0.wotwmod`,
+      fallbackUrl: null,
+      pulled: null,
+      notWorkingOn: [],
+    });
+    const payload = {
+      ...base,
+      listings: [
+        { ...base.listings[0], id: "part-req", title: "Required Part", versions: [version("part-req")] },
+        { ...base.listings[0], id: "part-opt", title: "Optional Part", versions: [version("part-opt")] },
+        {
+          ...base.listings[0],
+          id: "sample-pack",
+          kind: "pack",
+          title: "Sample Pack",
+          parts: [
+            { modId: "part-req", required: true },
+            { modId: "part-opt", required: false },
+          ],
+          versions: [version("sample-pack")],
+        },
+      ],
+    };
+
+    const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+
+    const bad = await bridge.mods.installPack("sample-pack", ["part-opt"]);
+    expect(bad.outcome).toBe("failed");
+
+    const ok = await bridge.mods.installPack("sample-pack", ["part-req", "part-opt"], true);
+    expect(ok.outcome).toBe("installed");
+    if (ok.outcome === "installed") {
+      expect(ok.snapshot.mods.map((m) => m.id).sort()).toEqual(["part-opt", "part-req"]);
+    }
+
+    const onAll = await bridge.mods.setManyEnabled(["part-req", "part-opt"], true);
+    expect(onAll.outcome).toBe("ok");
+    if (onAll.outcome === "ok") {
+      expect(onAll.snapshot.mods.every((m) => m.enabled)).toBe(true);
+    }
+
+    const removedAll = await bridge.mods.removeMany(["part-req", "part-opt"]);
+    expect(removedAll.outcome).toBe("ok");
+    if (removedAll.outcome === "ok") {
+      expect(removedAll.snapshot.mods).toHaveLength(0);
+    }
+
+    expect(await bridge.mods.updatePreferences()).toEqual({
+      autoUpdateEnabled: false,
+      perModOverrides: {},
+      saveVersionWarning: false,
+    });
+    const savedPrefs = await bridge.mods.setUpdatePreferences({
+      autoUpdateEnabled: true,
+      perModOverrides: { "part-req": false },
+      saveVersionWarning: true,
+    });
+    expect(savedPrefs).toEqual({
+      autoUpdateEnabled: true,
+      perModOverrides: { "part-req": false },
+      saveVersionWarning: true,
+    });
+  });
 });

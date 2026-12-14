@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Calendar,
+  Check,
   ChevronLeft,
+  CloudOff,
   Download,
   Folder,
   HardDrive,
@@ -16,7 +18,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { InstallProgressEvent } from "@/bridge/types";
+import type { InstallProgressEvent, InstalledModInfo } from "@/bridge/types";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import {
@@ -35,6 +37,7 @@ import {
   Switch,
   Tabs,
   TickBox,
+  type MenuItemOption,
   type TabOption,
 } from "@/parts/controls";
 import {
@@ -43,6 +46,7 @@ import {
   resolvePictureUrls,
   sortVersionsNewestFirst,
 } from "@/screens/browse";
+import { resolveInstalledVersionMarks } from "@/screens/my-mods/my-mods-logic";
 import {
   areAllOptionalPartsSelected,
   clampInstallPercent,
@@ -55,12 +59,17 @@ import {
   toggleAllOptionalParts,
 } from "./format";
 
+export type ModAutoUpdateMode = "global" | "always" | "never";
+export type ModQueuedReason = "offline" | "staleCatalogue";
+
 export interface ModInstalledState {
   version: string;
   on: boolean;
   scanned: boolean;
   updateWaiting: boolean;
   gameRunning: boolean;
+  marked?: boolean;
+  markedLatestVersion?: string | null;
 }
 
 export interface ModPageProps {
@@ -78,8 +87,12 @@ export interface ModPageProps {
   };
   reportCount?: number;
   installed?: ModInstalledState | null;
+  installedById?: ReadonlyMap<string, InstalledModInfo>;
   onInstall?: (version: string, selectedPartIds?: string[]) => void;
+  onInstallPack?: (selectedPartIds: string[]) => void;
   onToggle?: (on: boolean) => void;
+  onEnableAllPack?: () => void;
+  onDisableAllPack?: () => void;
   onUpdate?: () => void;
   onRemove?: () => void;
   onOpenFolder?: () => void;
@@ -90,6 +103,10 @@ export interface ModPageProps {
   onCancelInstall?: () => void;
   onRetryInstall?: () => void;
   onDismissNotice?: () => void;
+  queuedReason?: ModQueuedReason | null;
+  onCancelQueued?: () => void;
+  autoUpdateMode?: ModAutoUpdateMode;
+  onChangeAutoUpdateMode?: (mode: ModAutoUpdateMode) => void;
   localOnly?: boolean;
 }
 
@@ -120,6 +137,8 @@ const MARKED_NOT_WORKING_HOVER =
 const SCANNED_HOVER =
   "Defender found nothing known on this PC; mods are made by players.";
 const PULLED_UNSAFE_HOVER = "Pulled as unsafe; cannot be installed.";
+const MARKED_UPDATE_HOVER =
+  "Auto-update skipped this version. Install manually below.";
 
 export function ModPage({
   listing,
@@ -132,8 +151,12 @@ export function ModPage({
   downloadCounts,
   reportCount,
   installed,
+  installedById,
   onInstall,
+  onInstallPack,
   onToggle,
+  onEnableAllPack,
+  onDisableAllPack,
   onUpdate,
   onRemove,
   onOpenFolder,
@@ -144,6 +167,10 @@ export function ModPage({
   onCancelInstall,
   onRetryInstall,
   onDismissNotice,
+  queuedReason = null,
+  onCancelQueued,
+  autoUpdateMode = "global",
+  onChangeAutoUpdateMode,
   localOnly = false,
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
@@ -337,10 +364,33 @@ export function ModPage({
     [listing.parts],
   );
 
-  const allOptionalSelected = useMemo(
-    () => areAllOptionalPartsSelected(listing.parts, selectedOptional),
-    [listing.parts, selectedOptional],
-  );
+  const selectableOptionalParts = useMemo(() => {
+    if (!installed || !installedById) return optionalParts;
+    return optionalParts.filter((part) => !installedById.has(part.modId));
+  }, [installed, installedById, optionalParts]);
+
+  const allOptionalSelected = useMemo(() => {
+    if (installed && installedById) {
+      return (
+        selectableOptionalParts.length > 0 &&
+        selectableOptionalParts.every((part) => selectedOptional.has(part.modId))
+      );
+    }
+    return areAllOptionalPartsSelected(listing.parts, selectedOptional);
+  }, [
+    installed,
+    installedById,
+    listing.parts,
+    selectableOptionalParts,
+    selectedOptional,
+  ]);
+
+  const extraSelectedOptionalIds = useMemo(() => {
+    if (!installed || !installedById) return [];
+    return selectableOptionalParts
+      .filter((part) => selectedOptional.has(part.modId))
+      .map((part) => part.modId);
+  }, [installed, installedById, selectableOptionalParts, selectedOptional]);
 
   function toggleOptionalPart(modId: string, checked: boolean) {
     setSelectedOptional((prev) => {
@@ -354,19 +404,127 @@ export function ModPage({
     });
   }
 
+  function handleSelectAllOptional(selectAll: boolean) {
+    if (installed && installedById) {
+      setSelectedOptional(
+        selectAll
+          ? new Set(selectableOptionalParts.map((part) => part.modId))
+          : new Set<string>(),
+      );
+      return;
+    }
+    setSelectedOptional(toggleAllOptionalParts(listing.parts, selectAll));
+  }
+
   function triggerInstall(version: string) {
-    if (!onInstall) return;
-    onInstall(
-      version,
-      listing.kind === "pack"
-        ? selectedPackPartIds(listing.parts, selectedOptional)
-        : undefined,
-    );
+    if (listing.kind === "pack") {
+      const partIds = selectedPackPartIds(listing.parts, selectedOptional);
+      if (onInstallPack) {
+        onInstallPack(partIds);
+        return;
+      }
+      onInstall?.(version, partIds);
+      return;
+    }
+    onInstall?.(version);
+  }
+
+  function triggerInstallSelectedOptional() {
+    if (listing.kind !== "pack") return;
+    const effectiveOptional = new Set<string>(selectedOptional);
+    if (installedById) {
+      for (const part of optionalParts) {
+        if (installedById.has(part.modId)) {
+          effectiveOptional.add(part.modId);
+        }
+      }
+    }
+    const partIds = selectedPackPartIds(listing.parts, effectiveOptional);
+    if (onInstallPack) {
+      onInstallPack(partIds);
+      return;
+    }
+    const targetVersion =
+      availability.recommendedVersion?.version ??
+      availability.latestVersion?.version ??
+      installed?.version ??
+      "";
+    onInstall?.(targetVersion, partIds);
   }
 
   function markPictureFailed(src: string) {
     setFailedPictures((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
   }
+
+  function renderQueuedPill() {
+    if (!queuedReason) return null;
+    const label =
+      queuedReason === "staleCatalogue"
+        ? "Queued until refreshed"
+        : "Queued until online";
+    return (
+      <div className="inline-flex items-center gap-2">
+        <div
+          className="inline-flex h-(--button-height) items-center gap-2 rounded-full border border-line bg-raised px-3.5 text-body text-text"
+          role="status"
+        >
+          <CloudOff
+            className="size-4 shrink-0 text-second"
+            aria-hidden="true"
+          />
+          <span>{label}</span>
+        </div>
+        {onCancelQueued && (
+          <IconButton
+            icon={X}
+            label="Cancel queued download"
+            onClick={onCancelQueued}
+          />
+        )}
+      </div>
+    );
+  }
+
+  function buildMoreMenuItems(): MenuItemOption[] {
+    const items: MenuItemOption[] = [
+      { id: "open-folder", label: "Open folder", icon: Folder },
+    ];
+
+    if (!localOnly && onChangeAutoUpdateMode) {
+      items.push(
+        {
+          id: "auto-update-global",
+          label: "Auto-update: Default",
+          icon: autoUpdateMode === "global" ? Check : undefined,
+        },
+        {
+          id: "auto-update-always",
+          label: "Auto-update: Always",
+          icon: autoUpdateMode === "always" ? Check : undefined,
+        },
+        {
+          id: "auto-update-never",
+          label: "Auto-update: Off",
+          icon: autoUpdateMode === "never" ? Check : undefined,
+        },
+      );
+    }
+
+    items.push({ id: "remove", label: "Remove", danger: true });
+    return items;
+  }
+
+  function handleMoreSelect(id: string) {
+    if (id === "open-folder") onOpenFolder?.();
+    if (id === "auto-update-global") onChangeAutoUpdateMode?.("global");
+    if (id === "auto-update-always") onChangeAutoUpdateMode?.("always");
+    if (id === "auto-update-never") onChangeAutoUpdateMode?.("never");
+    if (id === "remove" && onRemove) setConfirmRemoveOpen(true);
+  }
+
+  const canInstallPrimary = Boolean(
+    listing.kind === "pack" ? (onInstallPack ?? onInstall) : onInstall,
+  );
 
   function renderPrimaryAction() {
     if (installing) {
@@ -400,20 +558,44 @@ export function ModPage({
     }
 
     if (installed) {
+      const enableAllHandler =
+        onEnableAllPack ?? (onToggle ? () => onToggle(true) : undefined);
+      const disableAllHandler =
+        onDisableAllPack ?? (onToggle ? () => onToggle(false) : undefined);
+
       return (
         <>
-          {installed.updateWaiting && (
-            <Button
-              variant="primary"
-              icon={RefreshCw}
-              onClick={onUpdate}
-              disabled={!onUpdate}
-            >
-              Update
-            </Button>
-          )}
+          {queuedReason
+            ? renderQueuedPill()
+            : installed.updateWaiting && (
+                <Button
+                  variant="primary"
+                  icon={RefreshCw}
+                  onClick={onUpdate}
+                  disabled={!onUpdate}
+                >
+                  Update
+                </Button>
+              )}
 
-          {listing.kind === "tool" ? (
+          {listing.kind === "pack" ? (
+            <>
+              <Button
+                variant="plain"
+                onClick={enableAllHandler}
+                disabled={!enableAllHandler}
+              >
+                Enable all
+              </Button>
+              <Button
+                variant="plain"
+                onClick={disableAllHandler}
+                disabled={!disableAllHandler}
+              >
+                Disable all
+              </Button>
+            </>
+          ) : listing.kind === "tool" ? (
             hasStartFile && (
               <Button
                 variant={installed.updateWaiting ? "plain" : "primary"}
@@ -443,17 +625,15 @@ export function ModPage({
 
           <Menu
             trigger={<IconButton icon={MoreHorizontal} label="More" />}
-            items={[
-              { id: "open-folder", label: "Open folder", icon: Folder },
-              { id: "remove", label: "Remove", danger: true },
-            ]}
-            onSelect={(id) => {
-              if (id === "open-folder") onOpenFolder?.();
-              if (id === "remove" && onRemove) setConfirmRemoveOpen(true);
-            }}
+            items={buildMoreMenuItems()}
+            onSelect={handleMoreSelect}
           />
         </>
       );
+    }
+
+    if (queuedReason) {
+      return renderQueuedPill();
     }
 
     if (gameBuild === null) {
@@ -501,7 +681,7 @@ export function ModPage({
           ? `Install ${recommended.version}`
           : "Install";
 
-      if (onInstall) {
+      if (canInstallPrimary) {
         return (
           <Button
             variant="primary"
@@ -583,6 +763,7 @@ export function ModPage({
 
   const showStatusRow =
     Boolean(installed?.scanned) ||
+    Boolean(installed?.marked) ||
     downloadCounts !== undefined ||
     reportCount !== undefined;
 
@@ -593,10 +774,20 @@ export function ModPage({
     availability.latestVersion !== null &&
     (availability.latestNeedsNewerGame || availability.latestIsMarked);
 
+  const installedMarkedLatestVersion =
+    installed && !installing
+      ? (installed.markedLatestVersion ??
+          (availability.latestIsMarked &&
+          availability.latestVersion &&
+          availability.latestVersion.version !== installed.version
+            ? availability.latestVersion.version
+            : null))
+      : null;
+
   const showPictureGallery = !localOnly || galleryPictures.length > 0;
 
   return (
-    <div className="flex flex-col gap-6 pb-16">
+    <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3 pb-16">
       <header className="rounded-2xl border border-line bg-card p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -655,6 +846,18 @@ export function ModPage({
                         aria-label="Scanned"
                       >
                         <ShieldCheck className="size-4" aria-hidden="true" />
+                      </span>
+                    </HoverText>
+                  )}
+
+                  {installed?.marked && (
+                    <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                      <span
+                        className="inline-flex items-center gap-1.5 text-small text-amber"
+                        aria-label="Not working"
+                      >
+                        <TriangleAlert className="size-4" aria-hidden="true" />
+                        <span>Not working</span>
                       </span>
                     </HoverText>
                   )}
@@ -719,6 +922,20 @@ export function ModPage({
                 )}
               </div>
             )}
+
+            {installedMarkedLatestVersion && (
+              <HoverText text={MARKED_UPDATE_HOVER}>
+                <div className="inline-flex items-center gap-1.5 text-small text-amber">
+                  <TriangleAlert
+                    className="size-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="numeral">
+                    {installedMarkedLatestVersion} marked not working
+                  </span>
+                </div>
+              </HoverText>
+            )}
           </div>
         </div>
 
@@ -774,7 +991,7 @@ export function ModPage({
           pictures={galleryPictures}
           selected={selectedPicture}
           onSelect={setSelectedPicture}
-          className="max-w-[880px]"
+          className="w-full"
         />
       )}
 
@@ -1116,17 +1333,31 @@ export function ModPage({
             <EmptyState title="No parts" />
           ) : (
             <div className="flex flex-col gap-3">
-              {optionalParts.length > 0 && (
-                <div>
-                  <TickBox
-                    checked={allOptionalSelected}
-                    onChange={(next) =>
-                      setSelectedOptional(
-                        toggleAllOptionalParts(listing.parts, next),
-                      )
-                    }
-                    label="Select all"
-                  />
+              {(selectableOptionalParts.length > 0 ||
+                extraSelectedOptionalIds.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  {selectableOptionalParts.length > 0 ? (
+                    <TickBox
+                      checked={allOptionalSelected}
+                      onChange={handleSelectAllOptional}
+                      label="Select all"
+                    />
+                  ) : (
+                    <span />
+                  )}
+
+                  {installed &&
+                    extraSelectedOptionalIds.length > 0 &&
+                    canInstallPrimary && (
+                      <Button
+                        variant="primary"
+                        icon={Download}
+                        onClick={triggerInstallSelectedOptional}
+                        disabled={Boolean(installing) || gameBuild === null}
+                      >
+                        Install selected
+                      </Button>
+                    )}
                 </div>
               )}
 
@@ -1142,13 +1373,27 @@ export function ModPage({
                         allListings,
                       )
                     : null;
+                  const partInstalled = installedById?.get(part.modId);
+                  const partMarks = partInstalled
+                    ? resolveInstalledVersionMarks(
+                        partInstalled.version,
+                        partListing ?? null,
+                        gameBuild,
+                      )
+                    : null;
                   const partTitle = partListing?.title ?? part.modId;
-                  const partVersion =
-                    partAvailability?.recommendedVersion ??
-                    partAvailability?.latestVersion ??
-                    null;
+                  const partVersionLabel = partInstalled
+                    ? partInstalled.version.trim() ||
+                      partAvailability?.recommendedVersion?.version ||
+                      partAvailability?.latestVersion?.version ||
+                      ""
+                    : (partAvailability?.recommendedVersion?.version ??
+                        partAvailability?.latestVersion?.version ??
+                        "");
+                  const lockedTick =
+                    part.required || Boolean(installed && partInstalled);
                   const checked =
-                    part.required || selectedOptional.has(part.modId);
+                    lockedTick || selectedOptional.has(part.modId);
 
                   return (
                     <div
@@ -1158,7 +1403,7 @@ export function ModPage({
                       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
                         <TickBox
                           checked={checked}
-                          disabled={part.required}
+                          disabled={lockedTick}
                           label={partTitle}
                           onChange={(next) =>
                             toggleOptionalPart(part.modId, next)
@@ -1170,13 +1415,63 @@ export function ModPage({
                       </div>
 
                       <div className="flex items-center gap-3">
-                        {partVersion && (
-                          <span className="numeral text-small text-second">
-                            {partVersion.version}
+                        {partInstalled && (
+                          <span
+                            className={cn(
+                              "text-small",
+                              partInstalled.enabled
+                                ? "text-text"
+                                : "text-second",
+                            )}
+                          >
+                            {partInstalled.enabled ? "On" : "Off"}
                           </span>
                         )}
 
-                        {partAvailability?.needsNewerGame ? (
+                        {partVersionLabel && (
+                          <span className="numeral text-small text-second">
+                            {partVersionLabel}
+                          </span>
+                        )}
+
+                        {partInstalled?.scanned && (
+                          <HoverText text={SCANNED_HOVER}>
+                            <span
+                              className="inline-flex items-center text-green"
+                              aria-label="Scanned"
+                            >
+                              <ShieldCheck
+                                className="size-4"
+                                aria-hidden="true"
+                              />
+                            </span>
+                          </HoverText>
+                        )}
+
+                        {partInstalled ? (
+                          partMarks?.needsNewerGame ? (
+                            <HoverText text={NEWER_GAME_HOVER}>
+                              <span
+                                className="inline-flex items-center text-second"
+                                aria-label="Needs newer game"
+                              >
+                                <Lock className="size-4" aria-hidden="true" />
+                              </span>
+                            </HoverText>
+                          ) : partMarks?.marked ? (
+                            <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                              <span
+                                className="inline-flex items-center text-amber"
+                                aria-label="Not working"
+                              >
+                                <TriangleAlert
+                                  className="size-4"
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            </HoverText>
+                          ) : null
+                        ) : partAvailability?.needsNewerGame ? (
                           <HoverText text={NEWER_GAME_HOVER}>
                             <span
                               className="inline-flex items-center text-second"

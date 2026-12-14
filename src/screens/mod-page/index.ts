@@ -11,6 +11,8 @@ export {
 } from "./format";
 export {
   ModPage,
+  type ModAutoUpdateMode,
   type ModInstalledState,
   type ModPageProps,
+  type ModQueuedReason,
 } from "./mod-page";

@@ -10,13 +10,17 @@ import { Wordmark } from "./wordmark";
 export interface TitleBarProps {
   notice?: { level: StatusLevel; message: string } | null;
   offline?: boolean;
+  offlineText?: string;
   showWordmark?: boolean;
   className?: string;
 }
 
+const DEFAULT_OFFLINE_TEXT = "The mods list is out of date.";
+
 export function TitleBar({
   notice,
   offline = false,
+  offlineText,
   showWordmark = true,
   className,
 }: TitleBarProps) {
@@ -67,10 +71,10 @@ export function TitleBar({
       ) : null}
 
       {offline ? (
-        <HoverText text="The mods list is out of date." side="bottom">
+        <HoverText text={offlineText ?? DEFAULT_OFFLINE_TEXT} side="bottom">
           <span
             role="img"
-            aria-label="The mods list is out of date."
+            aria-label={offlineText ?? DEFAULT_OFFLINE_TEXT}
             tabIndex={0}
             className={cn(
               "inline-flex shrink-0 items-center justify-center rounded-sm text-second focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",

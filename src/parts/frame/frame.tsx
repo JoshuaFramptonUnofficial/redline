@@ -8,6 +8,17 @@ import { NavStrip, type PageEntry } from "./nav-strip";
 import { PlayDisc } from "./play-disc";
 import { TitleBar } from "./title-bar";
 
+export interface FramePlayProps {
+  ready: boolean;
+  running?: boolean;
+  stopping?: boolean;
+  stopFailed?: boolean;
+  warning?: boolean;
+  warningLabel?: string;
+  onPlay(): void;
+  onStop?(): void;
+}
+
 export interface FrameProps {
   pages: PageEntry[];
   active: string;
@@ -15,7 +26,8 @@ export interface FrameProps {
   onSettings?(): void;
   notice?: { level: StatusLevel; message: string } | null;
   offline?: boolean;
-  play: { ready: boolean; onPlay(): void };
+  offlineText?: string;
+  play: FramePlayProps;
   playMenu?: ReactNode;
   glass?: boolean;
   /** Optional mod cover picture, baked onto a small blurred dark canvas behind the gutters. */
@@ -32,6 +44,7 @@ export function Frame({
   onSettings,
   notice,
   offline = false,
+  offlineText,
   play,
   playMenu,
   glass = true,
@@ -86,7 +99,12 @@ export function Frame({
         </>
       ) : null}
 
-      <TitleBar notice={notice} offline={offline} className="relative z-20 col-span-2" />
+      <TitleBar
+        notice={notice}
+        offline={offline}
+        offlineText={offlineText}
+        className="relative z-20 col-span-2"
+      />
 
       <NavStrip
         pages={pages}
@@ -105,7 +123,7 @@ export function Frame({
         <div
           className={cn(
             "relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl transition-colors duration-(--time-move)",
-            showModBackdrop ? "bg-window/35" : "bg-card",
+            showModBackdrop ? "bg-transparent" : "bg-card",
           )}
         >
           <main
@@ -124,7 +142,7 @@ export function Frame({
               className={cn(
                 "absolute inset-0 z-10 overflow-y-auto p-6 animate-in slide-in-from-right duration-(--time-move) ease-out",
                 showModBackdrop
-                  ? "bg-linear-to-b from-window/15 via-window/55 to-window/92"
+                  ? "bg-linear-to-b from-window/10 via-window/35 to-window/85"
                   : "bg-card",
               )}
             >
@@ -135,7 +153,16 @@ export function Frame({
           <div className="pointer-events-none absolute right-6 bottom-6 z-20 flex items-center gap-2">
             {playMenu ? <div className="pointer-events-auto">{playMenu}</div> : null}
             <div className="pointer-events-auto">
-              <PlayDisc ready={play.ready} onClick={play.onPlay} />
+              <PlayDisc
+                ready={play.ready}
+                running={play.running}
+                stopping={play.stopping}
+                stopFailed={play.stopFailed}
+                warning={play.warning}
+                warningLabel={play.warningLabel}
+                onClick={play.onPlay}
+                onStop={play.onStop}
+              />
             </div>
           </div>
         </div>

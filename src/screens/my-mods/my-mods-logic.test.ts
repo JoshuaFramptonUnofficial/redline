@@ -6,8 +6,12 @@ import {
   countWaitingUpdates,
   createLocalListingFallback,
   filterInstalledMods,
+  findAffectedInstalledPacks,
+  hasEnabledMarkedMod,
+  isPackInstalled,
   LOCAL_MOD_PICTURE,
   resolveInstalledUpdate,
+  resolvePackInstalledState,
 } from "./my-mods-logic";
 
 function makeVersion(overrides: Partial<CatalogueVersion> = {}): CatalogueVersion {
@@ -485,5 +489,297 @@ describe("createLocalListingFallback", () => {
     expect(listing.category).toBe("mod");
     expect(listing.versions).toEqual([]);
     expect(LOCAL_MOD_PICTURE.startsWith("data:image/svg+xml,")).toBe(true);
+  });
+});
+
+describe("multi-part pack grouping, shield rule, and dependency helpers", () => {
+  const partCore = makeListing({
+    id: "pack.part.core",
+    title: "Pack Core",
+    versions: [
+      makeVersion({ version: "1.0.0", date: "2026-11-01", gameBuild: 27181 }),
+      makeVersion({ version: "1.1.0", date: "2026-12-01", gameBuild: 27181 }),
+    ],
+  });
+  const partRig = makeListing({
+    id: "pack.part.rig",
+    title: "Pack Rig",
+    versions: [
+      makeVersion({
+        version: "1.0.0",
+        date: "2026-11-01",
+        gameBuild: 27181,
+        notWorkingOn: [27181],
+      }),
+      makeVersion({ version: "1.0.1", date: "2026-12-01", gameBuild: 27181 }),
+    ],
+  });
+  const partOpt = makeListing({
+    id: "pack.part.opt",
+    title: "Pack Optional",
+    versions: [
+      makeVersion({ version: "1.0.0", date: "2026-11-01", gameBuild: 27181 }),
+    ],
+  });
+  const packA = makeListing({
+    id: "pack.alpha",
+    kind: "pack",
+    title: "Alpha Pack",
+    creator: "Pack Author",
+    parts: [
+      { modId: "pack.part.core", required: true },
+      { modId: "pack.part.rig", required: true },
+      { modId: "pack.part.opt", required: false },
+    ],
+    versions: [makeVersion({ version: "2.0.0", date: "2026-12-01", gameBuild: 27181 })],
+  });
+  const packB = makeListing({
+    id: "pack.bravo",
+    kind: "pack",
+    title: "Bravo Pack",
+    creator: "Other Author",
+    parts: [
+      { modId: "pack.part.core", required: true },
+      { modId: "pack.part.opt", required: false },
+    ],
+    versions: [makeVersion({ version: "1.5.0", date: "2026-12-01", gameBuild: 27181 })],
+  });
+  const standalone = makeListing({
+    id: "mod.standalone",
+    title: "Standalone Mod",
+    versions: [makeVersion({ version: "1.0.0", date: "2026-12-01", gameBuild: 27181 })],
+  });
+
+  const allListings = [packA, packB, partCore, partRig, partOpt, standalone];
+
+  it("checks isPackInstalled for required parts, optional-only packs, and non-packs", () => {
+    const partial = new Map<string, InstalledModInfo>([
+      ["pack.part.core", makeInstalled({ id: "pack.part.core" })],
+    ]);
+    expect(isPackInstalled(packA, partial)).toBe(false);
+    expect(isPackInstalled(packB, partial)).toBe(true);
+    expect(isPackInstalled(standalone, partial)).toBe(false);
+
+    const optionalOnlyPack = makeListing({
+      id: "pack.optional-only",
+      kind: "pack",
+      parts: [
+        { modId: "pack.part.opt", required: false },
+        { modId: "mod.standalone", required: false },
+      ],
+    });
+    expect(isPackInstalled(optionalOnlyPack, new Map())).toBe(false);
+    expect(
+      isPackInstalled(
+        optionalOnlyPack,
+        new Map([["pack.part.opt", makeInstalled({ id: "pack.part.opt" })]]),
+      ),
+    ).toBe(true);
+
+    const emptyPack = makeListing({ id: "pack.empty", kind: "pack", parts: [] });
+    expect(isPackInstalled(emptyPack, partial)).toBe(false);
+  });
+
+  it("rolls up pack shield (every installed part scanned), on/off, updates, marks, and install progress", () => {
+    const installedById = new Map<string, InstalledModInfo>([
+      [
+        "pack.part.core",
+        makeInstalled({
+          id: "pack.part.core",
+          version: "1.0.0",
+          enabled: true,
+          scanned: true,
+        }),
+      ],
+      [
+        "pack.part.rig",
+        makeInstalled({
+          id: "pack.part.rig",
+          version: "1.0.0",
+          enabled: false,
+          scanned: true,
+        }),
+      ],
+      [
+        "pack.part.opt",
+        makeInstalled({
+          id: "pack.part.opt",
+          version: "1.0.0",
+          enabled: true,
+          scanned: false,
+        }),
+      ],
+    ]);
+
+    const state = resolvePackInstalledState(
+      packA,
+      allListings,
+      installedById,
+      27181,
+      { "pack.part.core": { modId: "pack.part.core", stage: "downloading", percent: 45 } },
+    );
+
+    expect(state.installed).toBe(true);
+    expect(state.installedPartIds).toEqual([
+      "pack.part.core",
+      "pack.part.rig",
+      "pack.part.opt",
+    ]);
+    // Partial enabled -> enabled is false (clicking switch triggers Enable all).
+    expect(state.enabled).toBe(false);
+    expect(state.allEnabled).toBe(false);
+    expect(state.anyEnabled).toBe(true);
+    // Optional part is unscanned -> pack does NOT wear the green shield (F2).
+    expect(state.scanned).toBe(false);
+    expect(state.updateWaiting).toBe(true);
+    expect(state.updatablePartIds).toEqual(["pack.part.core", "pack.part.rig"]);
+    // pack.part.rig 1.0.0 is marked notWorkingOn 27181.
+    expect(state.marked).toBe(true);
+    expect(state.needsNewerGame).toBe(false);
+    expect(state.version).toBe("2.0.0");
+    expect(state.installingPercent).toBe(45);
+
+    // Once every installed part is scanned, enabled, and up to date:
+    const cleanInstalled = new Map<string, InstalledModInfo>([
+      [
+        "pack.part.core",
+        makeInstalled({
+          id: "pack.part.core",
+          version: "1.1.0",
+          enabled: true,
+          scanned: true,
+        }),
+      ],
+      [
+        "pack.part.rig",
+        makeInstalled({
+          id: "pack.part.rig",
+          version: "1.0.1",
+          enabled: true,
+          scanned: true,
+        }),
+      ],
+    ]);
+
+    const cleanState = resolvePackInstalledState(
+      packA,
+      allListings,
+      cleanInstalled,
+      27181,
+      { "pack.alpha": { modId: "pack.alpha", stage: "scanning", percent: 80 } },
+    );
+    expect(cleanState.scanned).toBe(true);
+    expect(cleanState.enabled).toBe(true);
+    expect(cleanState.updateWaiting).toBe(false);
+    expect(cleanState.marked).toBe(false);
+    expect(cleanState.installingPercent).toBe(80);
+  });
+
+  it("emits one tile per installed pack in buildInstalledModEntries and hides covered parts", () => {
+    const mods = [
+      makeInstalled({ id: "pack.part.core", version: "1.0.0", enabled: true, scanned: true }),
+      makeInstalled({ id: "pack.part.rig", version: "1.0.1", enabled: true, scanned: true }),
+      makeInstalled({ id: "pack.part.opt", version: "1.0.0", enabled: true, scanned: true }),
+      makeInstalled({ id: "mod.standalone", version: "1.0.0", enabled: false, scanned: false }),
+    ];
+
+    const entries = buildInstalledModEntries({
+      mods,
+      listings: [packA, partCore, partRig, partOpt, standalone],
+      gameBuild: 27181,
+      favourites: new Set(["pack.alpha"]),
+    });
+
+    expect(entries.map((entry) => entry.id)).toEqual([
+      "pack.alpha",
+      "mod.standalone",
+    ]);
+
+    const packEntry = entries[0];
+    expect(packEntry.isPack).toBe(true);
+    expect(packEntry.kind).toBe("pack");
+    expect(packEntry.installedPartIds).toEqual([
+      "pack.part.core",
+      "pack.part.rig",
+      "pack.part.opt",
+    ]);
+    expect(packEntry.scanned).toBe(true);
+    expect(packEntry.enabled).toBe(true);
+    expect(packEntry.updateWaiting).toBe(true);
+    expect(packEntry.recommendedVersion).toBe("2.0.0");
+    expect(packEntry.favourite).toBe(true);
+
+    // If a pack is NOT installed (missing required part rig), installed parts remain individual tiles.
+    const partialEntries = buildInstalledModEntries({
+      mods: [
+        makeInstalled({ id: "pack.part.core", version: "1.1.0" }),
+        makeInstalled({ id: "mod.standalone", version: "1.0.0" }),
+      ],
+      listings: [packA, partCore, partRig, partOpt, standalone],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(partialEntries.map((entry) => entry.id)).toEqual([
+      "pack.part.core",
+      "mod.standalone",
+    ]);
+    expect(partialEntries.every((entry) => !entry.isPack)).toBe(true);
+  });
+
+  it("finds other installed packs requiring a shared part via findAffectedInstalledPacks", () => {
+    const installedById = new Map<string, InstalledModInfo>([
+      ["pack.part.core", makeInstalled({ id: "pack.part.core" })],
+      ["pack.part.rig", makeInstalled({ id: "pack.part.rig" })],
+      ["pack.part.opt", makeInstalled({ id: "pack.part.opt" })],
+    ]);
+
+    // Disabling/removing pack.part.core affects both installed packs.
+    expect(
+      findAffectedInstalledPacks(["pack.part.core"], allListings, installedById).map(
+        (pack) => pack.id,
+      ),
+    ).toEqual(["pack.alpha", "pack.bravo"]);
+
+    // Excluding pack.alpha (e.g. disabling Alpha Pack itself) still warns about Bravo Pack.
+    expect(
+      findAffectedInstalledPacks(
+        ["pack.part.core", "pack.part.rig"],
+        allListings,
+        installedById,
+        "pack.alpha",
+      ).map((pack) => pack.id),
+    ).toEqual(["pack.bravo"]);
+
+    // Optional part does not trigger a required-part warning.
+    expect(
+      findAffectedInstalledPacks(["pack.part.opt"], allListings, installedById),
+    ).toEqual([]);
+
+    // Uninstalled packs are never reported.
+    const onlyCore = new Map<string, InstalledModInfo>([
+      ["pack.part.core", makeInstalled({ id: "pack.part.core" })],
+    ]);
+    expect(
+      findAffectedInstalledPacks(["pack.part.core"], allListings, onlyCore).map(
+        (pack) => pack.id,
+      ),
+    ).toEqual(["pack.bravo"]);
+  });
+
+  it("detects whether any currently enabled mod is marked notWorkingOn via hasEnabledMarkedMod", () => {
+    const enabledMarked = [
+      makeInstalled({ id: "pack.part.rig", version: "1.0.0", enabled: true }),
+    ];
+    const disabledMarked = [
+      makeInstalled({ id: "pack.part.rig", version: "1.0.0", enabled: false }),
+    ];
+    const enabledWorking = [
+      makeInstalled({ id: "pack.part.rig", version: "1.0.1", enabled: true }),
+    ];
+
+    expect(hasEnabledMarkedMod(enabledMarked, allListings, 27181)).toBe(true);
+    expect(hasEnabledMarkedMod(disabledMarked, allListings, 27181)).toBe(false);
+    expect(hasEnabledMarkedMod(enabledWorking, allListings, 27181)).toBe(false);
+    expect(hasEnabledMarkedMod(enabledMarked, allListings, null)).toBe(false);
   });
 });

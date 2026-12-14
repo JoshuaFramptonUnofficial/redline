@@ -11,6 +11,8 @@ export type CatalogueStatus =
       catalogue: Catalogue;
       /** True when the cached catalogue is older than the freshness window or loaded offline. */
       stale?: boolean;
+      /** True when the cached catalogue is older than 30 days and downloads must wait (F8). */
+      expiredForDownloads?: boolean;
       source?: "cache" | "dev";
     }
   | { state: "failed"; reason: string }
@@ -18,6 +20,7 @@ export type CatalogueStatus =
       state: "mock";
       catalogue: Catalogue;
       stale?: boolean;
+      expiredForDownloads?: boolean;
       source?: "mock";
     };
 
@@ -138,6 +141,16 @@ export interface DefenderPreference {
   enabled: boolean;
 }
 
+/** Saved auto-update preferences (FIRST-BUILD-SPEC F6). */
+export interface UpdatePreferences {
+  /** Global opt-in auto-update switch (defaults false). */
+  autoUpdateEnabled: boolean;
+  /** Per-mod override: true = always auto-update, false = never auto-update. */
+  perModOverrides: Record<string, boolean>;
+  /** Opt-in warning that saves pin exact mod versions before updating or rolling back. */
+  saveVersionWarning: boolean;
+}
+
 export type CloseGameResult =
   | { outcome: "closed" }
   | { outcome: "notRunning" }
@@ -147,18 +160,27 @@ export type CloseGameResult =
 export interface ModsBridge {
   list(): Promise<InstalledModsSnapshot>;
   setEnabled(modId: string, enabled: boolean): Promise<ModActionResult>;
+  setManyEnabled(modIds: string[], enabled: boolean): Promise<ModActionResult>;
   install(
     modId: string,
     version?: string | null,
     scanWithDefender?: boolean | null,
   ): Promise<InstallModResult>;
+  installPack(
+    packId: string,
+    partIds: string[],
+    scanWithDefender?: boolean | null,
+  ): Promise<InstallModResult>;
   cancelInstall(modId: string): Promise<void>;
   remove(modId: string): Promise<ModActionResult>;
+  removeMany(modIds: string[]): Promise<ModActionResult>;
   openModsFolder(): Promise<void>;
   closeGame(): Promise<CloseGameResult>;
   launchGame(): Promise<void>;
   defenderPreference(): Promise<DefenderPreference>;
   setDefenderPreference(enabled: boolean): Promise<DefenderPreference>;
+  updatePreferences(): Promise<UpdatePreferences>;
+  setUpdatePreferences(prefs: UpdatePreferences): Promise<UpdatePreferences>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
 }
 

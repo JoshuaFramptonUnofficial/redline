@@ -8,26 +8,38 @@ import type {
   InstalledModsSnapshot,
   InstallProgressEvent,
   SetupSnapshot,
+  UpdatePreferences,
 } from "@/bridge/types";
-import { Confirm, TickBox } from "@/parts/controls";
+import type { CatalogueListing } from "@/catalogue/types";
+import { SectionTitle } from "@/parts/blocks";
+import { Confirm, Sheet, Switch, TickBox } from "@/parts/controls";
 import { Frame, mostSevereNotice, SetupFrame } from "@/parts/frame";
 import type { PageEntry } from "@/parts/frame";
 import type { FrameDemo } from "@/parts/parts-page";
 import { NOTICE_SAMPLES } from "@/parts/parts-page/notice-samples";
 import {
   BrowsePage,
+  formatCatalogueAge,
+  formatOfflineHoverText,
+  isCatalogueExpiredForDownloads,
   isCatalogueStale,
+  resolveListingAvailability,
   resolvePictureUrl,
   type BrowseViewMode,
 } from "@/screens/browse";
 import { FirstRunFlow } from "@/screens/first-run";
 import { GameStatusPage } from "@/screens/game-status";
-import { ModPage } from "@/screens/mod-page";
+import { HomePage, NewsPage } from "@/screens/home";
+import { ModPage, type ModAutoUpdateMode, type ModQueuedReason } from "@/screens/mod-page";
 import {
   buildInstalledModEntries,
   countWaitingUpdates,
   createLocalListingFallback,
+  findAffectedInstalledPacks,
+  hasEnabledMarkedMod,
   MyModsPage,
+  resolveInstalledUpdate,
+  resolvePackInstalledState,
 } from "@/screens/my-mods";
 
 // The parts page shows every part in every state (docs/archive/PLAN-02-THE-PARTS.md, D8).
@@ -43,17 +55,40 @@ const START_DEMO: FrameDemo = {
   notice: "none",
   offline: false,
   playReady: true,
+  playRunning: false,
+  playWarning: false,
   glass: true,
   pushed: false,
 };
 
+const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
+  autoUpdateEnabled: false,
+  perModOverrides: {},
+  saveVersionWarning: false,
+};
+
+const AUTO_UPDATE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000;
+const POST_LAUNCH_POLL_MS = 24_000;
+
 type QueuedModAction =
   | { type: "install"; modId: string; version: string | null; scanWithDefender: boolean }
-  | { type: "remove"; modId: string };
+  | { type: "installPack"; packId: string; partIds: string[]; scanWithDefender: boolean }
+  | { type: "remove"; modId: string }
+  | { type: "removeMany"; modIds: string[] }
+  | { type: "setManyEnabled"; modIds: string[]; enabled: boolean };
 
-interface PendingDefenderPrompt {
-  modId: string;
-  version: string | null;
+type PendingInstallTarget =
+  | { kind: "mod"; modId: string; version: string | null }
+  | { kind: "pack"; packId: string; partIds: string[] };
+
+type QueuedOfflineDownload =
+  | { kind: "mod"; modId: string; version: string | null; reason: ModQueuedReason }
+  | { kind: "pack"; packId: string; partIds: string[]; reason: ModQueuedReason };
+
+interface SharedPartConfirmState {
+  title: string;
+  affectedPackTitles: string[];
+  onProceed: () => void;
 }
 
 function needsFirstRun(snapshot: SetupSnapshot): boolean {
@@ -63,16 +98,35 @@ function needsFirstRun(snapshot: SetupSnapshot): boolean {
   );
 }
 
+function resolveAutoUpdateMode(
+  prefs: UpdatePreferences,
+  listingId: string,
+): ModAutoUpdateMode {
+  const override = prefs.perModOverrides[listingId];
+  if (override === true) return "always";
+  if (override === false) return "never";
+  return "global";
+}
+
+function shouldAutoUpdateMod(prefs: UpdatePreferences, modId: string): boolean {
+  const override = prefs.perModOverrides[modId];
+  if (override !== undefined) return override;
+  return prefs.autoUpdateEnabled;
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<SetupSnapshot | null>(null);
   const [changingFolder, setChangingFolder] = useState(false);
-  const [activePage, setActivePage] = useState<string>("my-mods");
+  const [activePage, setActivePage] = useState<string>("home");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [demo, setDemo] = useState<FrameDemo>(START_DEMO);
   const [catalogueStatus, setCatalogueStatus] = useState<CatalogueStatus | null>(null);
+  const [refreshingCatalogue, setRefreshingCatalogue] = useState(false);
   const [favouritesList, setFavouritesList] = useState<string[]>([]);
   const [viewMode, setViewMode] = useState<BrowseViewMode>("tiles");
   const [openListingId, setOpenListingId] = useState<string | null>(null);
+  const [openNewsId, setOpenNewsId] = useState<string | null>(null);
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
   const [refreshingMods, setRefreshingMods] = useState(false);
@@ -80,28 +134,46 @@ export default function App() {
     prompted: false,
     enabled: true,
   });
+  const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFS);
+  const [confirmAutoUpdateOpen, setConfirmAutoUpdateOpen] = useState(false);
+
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
   const [defenderNotices, setDefenderNotices] = useState<Record<string, string>>({});
   const [lastInstallAttempt, setLastInstallAttempt] = useState<
-    Record<string, { version: string | null; scanWithDefender: boolean }>
+    Record<string, { target: PendingInstallTarget; scanWithDefender: boolean }>
   >({});
 
-  const [defenderPrompt, setDefenderPrompt] = useState<PendingDefenderPrompt | null>(null);
+  const [defenderPrompt, setDefenderPrompt] = useState<PendingInstallTarget | null>(null);
   const [defenderTick, setDefenderTick] = useState(true);
+  const [saveWarningPrompt, setSaveWarningPrompt] = useState<PendingInstallTarget | null>(null);
+  const [sharedPartPrompt, setSharedPartPrompt] = useState<SharedPartConfirmState | null>(null);
 
   const [gameOpenPrompt, setGameOpenPrompt] = useState<QueuedModAction | null>(null);
   const [closingGame, setClosingGame] = useState(false);
   const [closeGameError, setCloseGameError] = useState<string | null>(null);
   const [waitingForClose, setWaitingForClose] = useState<QueuedModAction | null>(null);
 
+  const [stoppingGame, setStoppingGame] = useState(false);
+  const [stopGameFailed, setStopGameFailed] = useState(false);
+  const [launchPolling, setLaunchPolling] = useState(false);
+
+  const [networkOffline, setNetworkOffline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? !navigator.onLine : false,
+  );
+  const [queuedDownloads, setQueuedDownloads] = useState<Record<string, QueuedOfflineDownload>>({});
+
   const openListingIdRef = useRef<string | null>(openListingId);
   openListingIdRef.current = openListingId;
+  const autoUpdatedAttemptedRef = useRef<Set<string>>(new Set());
 
   const refreshMods = useCallback(async () => {
     try {
       const next = await bridge.mods.list();
       setModsSnapshot(next);
+      if (!next.gameRunning) {
+        setStopGameFailed(false);
+      }
       return next;
     } catch {
       return null;
@@ -116,17 +188,37 @@ export default function App() {
       bridge.favourites.list().catch(() => [] as string[]),
       bridge.mods.list().catch(() => null),
       bridge.mods.defenderPreference().catch(() => ({ prompted: false, enabled: true })),
-    ]).then(([nextSetup, nextCatalogue, nextFavourites, nextMods, nextDefender]) => {
-      if (cancelled) return;
-      setSnapshot(nextSetup);
-      setCatalogueStatus(nextCatalogue);
-      setFavouritesList(nextFavourites);
-      if (nextMods) setModsSnapshot(nextMods);
-      setDefenderPref(nextDefender);
-      setDefenderTick(nextDefender.enabled);
-    });
+      bridge.mods.updatePreferences().catch(() => DEFAULT_UPDATE_PREFS),
+    ]).then(
+      ([nextSetup, nextCatalogue, nextFavourites, nextMods, nextDefender, nextUpdatePrefs]) => {
+        if (cancelled) return;
+        setSnapshot(nextSetup);
+        setCatalogueStatus(nextCatalogue);
+        setFavouritesList(nextFavourites);
+        if (nextMods) setModsSnapshot(nextMods);
+        setDefenderPref(nextDefender);
+        setDefenderTick(nextDefender.enabled);
+        setUpdatePrefs(nextUpdatePrefs);
+      },
+    );
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  // Track browser/OS online status for offline notices and queued downloads (F8).
+  useEffect(() => {
+    function handleOnline() {
+      setNetworkOffline(false);
+    }
+    function handleOffline() {
+      setNetworkOffline(true);
+    }
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
     };
   }, []);
 
@@ -150,7 +242,7 @@ export default function App() {
     async (modId: string, version: string | null, scanWithDefender: boolean) => {
       setLastInstallAttempt((prev) => ({
         ...prev,
-        [modId]: { version, scanWithDefender },
+        [modId]: { target: { kind: "mod", modId, version }, scanWithDefender },
       }));
       setInstallErrors((prev) => {
         if (!(modId in prev)) return prev;
@@ -203,6 +295,65 @@ export default function App() {
     [],
   );
 
+  const executeInstallPack = useCallback(
+    async (packId: string, partIds: string[], scanWithDefender: boolean) => {
+      setLastInstallAttempt((prev) => ({
+        ...prev,
+        [packId]: { target: { kind: "pack", packId, partIds }, scanWithDefender },
+      }));
+      setInstallErrors((prev) => {
+        if (!(packId in prev)) return prev;
+        const next = { ...prev };
+        delete next[packId];
+        return next;
+      });
+      setDefenderNotices((prev) => {
+        if (!(packId in prev)) return prev;
+        const next = { ...prev };
+        delete next[packId];
+        return next;
+      });
+      setInstallingMap((prev) => ({
+        ...prev,
+        [packId]: { modId: packId, stage: "downloading", percent: 0 },
+      }));
+
+      try {
+        const result = await bridge.mods.installPack(packId, partIds, scanWithDefender);
+        setModsSnapshot(result.snapshot);
+        if (result.outcome === "gameRunning") {
+          setCloseGameError(null);
+          setGameOpenPrompt({ type: "installPack", packId, partIds, scanWithDefender });
+        } else if (result.outcome === "cancelled") {
+          // Player cancelled pack installation.
+        } else if (result.outcome === "failed") {
+          setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
+        } else if (result.defenderNotice) {
+          const notice = result.defenderNotice;
+          setDefenderNotices((prev) => ({ ...prev, [packId]: notice }));
+        }
+      } catch (error) {
+        setInstallErrors((prev) => ({
+          ...prev,
+          [packId]:
+            typeof error === "string"
+              ? error
+              : "The pack download failed. Some parts may not have been installed.",
+        }));
+      } finally {
+        setInstallingMap((prev) => {
+          const next = { ...prev };
+          delete next[packId];
+          for (const partId of partIds) {
+            delete next[partId];
+          }
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
   const executeRemove = useCallback(async (modId: string, isLocalOnly: boolean) => {
     try {
       const result = await bridge.mods.remove(modId);
@@ -239,27 +390,97 @@ export default function App() {
     }
   }, []);
 
+  const executeRemoveMany = useCallback(async (modIds: string[], listingId?: string) => {
+    try {
+      const result = await bridge.mods.removeMany(modIds);
+      setModsSnapshot(result.snapshot);
+      if (result.outcome === "gameRunning") {
+        setCloseGameError(null);
+        setGameOpenPrompt({ type: "removeMany", modIds });
+        return;
+      }
+      if (result.outcome === "error" && listingId) {
+        setInstallErrors((prev) => ({ ...prev, [listingId]: result.reason }));
+      }
+    } catch (error) {
+      if (listingId) {
+        setInstallErrors((prev) => ({
+          ...prev,
+          [listingId]: typeof error === "string" ? error : "Could not remove those mods.",
+        }));
+      }
+    }
+  }, []);
+
+  const executeSetManyEnabled = useCallback(
+    async (modIds: string[], enabled: boolean) => {
+      try {
+        const result = await bridge.mods.setManyEnabled(modIds, enabled);
+        setModsSnapshot(result.snapshot);
+        if (result.outcome === "gameRunning") {
+          setCloseGameError(null);
+          setGameOpenPrompt({ type: "setManyEnabled", modIds, enabled });
+        }
+      } catch {
+        void refreshMods();
+      }
+    },
+    [refreshMods],
+  );
+
   const loadedCatalogue =
     catalogueStatus && catalogueStatus.state !== "failed" ? catalogueStatus.catalogue : null;
 
-  // Poll while the game runs or an action is queued so switches unlock and queued actions run on exit (§3.2, F4).
-  const shouldPollGame = Boolean(modsSnapshot?.gameRunning) || waitingForClose !== null;
+  const allListings = useMemo(() => loadedCatalogue?.listings ?? [], [loadedCatalogue]);
+
+  const runQueuedGameAction = useCallback(
+    (action: QueuedModAction) => {
+      switch (action.type) {
+        case "install":
+          void executeInstall(action.modId, action.version, action.scanWithDefender);
+          break;
+        case "installPack":
+          void executeInstallPack(action.packId, action.partIds, action.scanWithDefender);
+          break;
+        case "remove": {
+          const inCatalogue = allListings.some((item) => item.id === action.modId);
+          void executeRemove(action.modId, !inCatalogue);
+          break;
+        }
+        case "removeMany":
+          void executeRemoveMany(action.modIds);
+          break;
+        case "setManyEnabled":
+          void executeSetManyEnabled(action.modIds, action.enabled);
+          break;
+      }
+    },
+    [
+      allListings,
+      executeInstall,
+      executeInstallPack,
+      executeRemove,
+      executeRemoveMany,
+      executeSetManyEnabled,
+    ],
+  );
+
+  // Poll while the game runs, right after Play launch, or while an action waits for exit (§3.2, F4).
+  const shouldPollGame =
+    Boolean(modsSnapshot?.gameRunning) || waitingForClose !== null || launchPolling;
   useEffect(() => {
     if (!shouldPollGame) return;
     let active = true;
     const timer = window.setInterval(() => {
       void refreshMods().then((latest) => {
         if (!active || !latest) return;
+        if (latest.gameRunning && launchPolling) {
+          setLaunchPolling(false);
+        }
         if (!latest.gameRunning && waitingForClose) {
           const action = waitingForClose;
           setWaitingForClose(null);
-          if (action.type === "install") {
-            void executeInstall(action.modId, action.version, action.scanWithDefender);
-          } else {
-            const inCatalogue =
-              loadedCatalogue?.listings.some((item) => item.id === action.modId) ?? false;
-            void executeRemove(action.modId, !inCatalogue);
-          }
+          runQueuedGameAction(action);
         }
       });
     }, 2000);
@@ -267,7 +488,7 @@ export default function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [shouldPollGame, waitingForClose, refreshMods, executeInstall, executeRemove, loadedCatalogue]);
+  }, [shouldPollGame, launchPolling, waitingForClose, refreshMods, runQueuedGameAction]);
 
   const favourites = useMemo(() => new Set(favouritesList), [favouritesList]);
 
@@ -285,21 +506,195 @@ export default function App() {
     if (!modsSnapshot) return [];
     return buildInstalledModEntries({
       mods: modsSnapshot.mods,
-      listings: loadedCatalogue?.listings ?? [],
+      listings: allListings,
       gameBuild: readyGameBuild,
       favourites,
       installing: installingMap,
       duplicateIds: modsSnapshot.duplicateIds,
     });
-  }, [modsSnapshot, loadedCatalogue, readyGameBuild, favourites, installingMap]);
+  }, [modsSnapshot, allListings, readyGameBuild, favourites, installingMap]);
 
   const waitingUpdateCount = useMemo(
     () => countWaitingUpdates(installedEntries),
     [installedEntries],
   );
 
+  const playWarning = useMemo(
+    () => hasEnabledMarkedMod(modsSnapshot?.mods ?? [], allListings, readyGameBuild),
+    [modsSnapshot, allListings, readyGameBuild],
+  );
+
+  const catalogueStale =
+    catalogueStatus?.state === "verified" &&
+    catalogueStatus.source !== "dev" &&
+    (Boolean(catalogueStatus.stale) || isCatalogueStale(catalogueStatus.catalogue.generatedAt));
+
+  const catalogueExpired30d =
+    catalogueStatus?.state === "verified" &&
+    catalogueStatus.source !== "dev" &&
+    (Boolean(catalogueStatus.expiredForDownloads) ||
+      isCatalogueExpiredForDownloads(catalogueStatus.catalogue.generatedAt));
+
+  const isOfflineIndicator =
+    networkOffline || catalogueStatus?.state === "failed" || catalogueStale || catalogueExpired30d;
+
+  const offlineHoverText = useMemo(
+    () =>
+      formatOfflineHoverText({
+        networkOffline,
+        generatedAt: loadedCatalogue?.generatedAt ?? null,
+        expiredForDownloads: catalogueExpired30d,
+      }),
+    [networkOffline, loadedCatalogue, catalogueExpired30d],
+  );
+
+  const offlineBannerText = useMemo(() => {
+    if (!loadedCatalogue) return null;
+    if (catalogueExpired30d) {
+      return "Mods list is over 30 days old. Downloads wait until refreshed.";
+    }
+    if (networkOffline) {
+      const age = formatCatalogueAge(loadedCatalogue.generatedAt);
+      return `Offline. Showing cached mods list (${age}).`;
+    }
+    if (catalogueStale) {
+      const age = formatCatalogueAge(loadedCatalogue.generatedAt);
+      return `Showing cached mods list (${age}).`;
+    }
+    return null;
+  }, [loadedCatalogue, catalogueExpired30d, networkOffline, catalogueStale]);
+
+  const startTargetWithDefenderCheck = useCallback(
+    (target: PendingInstallTarget) => {
+      if (!defenderPref.prompted) {
+        setDefenderTick(defenderPref.enabled);
+        setDefenderPrompt(target);
+        return;
+      }
+      if (target.kind === "mod") {
+        void executeInstall(target.modId, target.version, defenderPref.enabled);
+      } else {
+        void executeInstallPack(target.packId, target.partIds, defenderPref.enabled);
+      }
+    },
+    [defenderPref, executeInstall, executeInstallPack],
+  );
+
+  const queueOrStartTarget = useCallback(
+    (target: PendingInstallTarget, isUpdateOrRollback: boolean) => {
+      const targetId = target.kind === "mod" ? target.modId : target.packId;
+      if (networkOffline || catalogueExpired30d) {
+        const reason: ModQueuedReason = catalogueExpired30d ? "staleCatalogue" : "offline";
+        setQueuedDownloads((prev) => ({
+          ...prev,
+          [targetId]:
+            target.kind === "mod"
+              ? { kind: "mod", modId: target.modId, version: target.version, reason }
+              : { kind: "pack", packId: target.packId, partIds: target.partIds, reason },
+        }));
+        return;
+      }
+
+      if (isUpdateOrRollback && updatePrefs.saveVersionWarning) {
+        setSaveWarningPrompt(target);
+        return;
+      }
+
+      startTargetWithDefenderCheck(target);
+    },
+    [networkOffline, catalogueExpired30d, updatePrefs.saveVersionWarning, startTargetWithDefenderCheck],
+  );
+
+  // Drain offline-queued downloads cleanly once back online, catalogue is fresh, and game is closed (F8).
+  useEffect(() => {
+    if (networkOffline || catalogueExpired30d || modsSnapshot?.gameRunning) return;
+    const entries = Object.values(queuedDownloads);
+    if (entries.length === 0) return;
+
+    setQueuedDownloads({});
+    for (const item of entries) {
+      if (item.kind === "mod") {
+        startTargetWithDefenderCheck({ kind: "mod", modId: item.modId, version: item.version });
+      } else {
+        startTargetWithDefenderCheck({
+          kind: "pack",
+          packId: item.packId,
+          partIds: item.partIds,
+        });
+      }
+    }
+  }, [
+    networkOffline,
+    catalogueExpired30d,
+    modsSnapshot?.gameRunning,
+    queuedDownloads,
+    startTargetWithDefenderCheck,
+  ]);
+
+  // Periodic 3-hour catalogue check & background auto-update (F6).
+  // Never auto-applies creator-marked updates (`resolveInstalledUpdate` skips `notWorkingOn`).
+  useEffect(() => {
+    if (
+      !modsSnapshot ||
+      modsSnapshot.gameRunning ||
+      !loadedCatalogue ||
+      readyGameBuild === null ||
+      networkOffline ||
+      catalogueExpired30d
+    ) {
+      return;
+    }
+
+    const listingById = new Map<string, CatalogueListing>();
+    for (const listing of allListings) {
+      listingById.set(listing.id, listing);
+    }
+
+    for (const mod of modsSnapshot.mods) {
+      if (installingMap[mod.id]) continue;
+      const listing = listingById.get(mod.id);
+      if (!listing || listing.kind !== "mod") continue;
+      if (!shouldAutoUpdateMod(updatePrefs, mod.id)) continue;
+
+      const updateStatus = resolveInstalledUpdate(
+        mod.version,
+        listing,
+        readyGameBuild,
+        allListings,
+      );
+      if (!updateStatus.updateWaiting || !updateStatus.recommendedVersion) continue;
+
+      const attemptKey = `${mod.id}@${updateStatus.recommendedVersion}`;
+      if (autoUpdatedAttemptedRef.current.has(attemptKey)) continue;
+      autoUpdatedAttemptedRef.current.add(attemptKey);
+
+      void executeInstall(mod.id, updateStatus.recommendedVersion, defenderPref.enabled);
+    }
+  }, [
+    modsSnapshot,
+    loadedCatalogue,
+    allListings,
+    readyGameBuild,
+    networkOffline,
+    catalogueExpired30d,
+    updatePrefs,
+    installingMap,
+    defenderPref.enabled,
+    executeInstall,
+  ]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void bridge.refreshCatalogue().then((next) => {
+        setCatalogueStatus(next);
+      });
+    }, AUTO_UPDATE_CHECK_INTERVAL_MS);
+    return () => window.clearInterval(interval);
+  }, []);
+
   const pages: PageEntry[] = useMemo(() => {
     const base: PageEntry[] = [
+      { id: "home", name: "Home", icon: Home },
       {
         id: "my-mods",
         name: "My Mods",
@@ -307,7 +702,6 @@ export default function App() {
         count: waitingUpdateCount > 0 ? waitingUpdateCount : undefined,
       },
       { id: "browse", name: "Browse", icon: Compass },
-      { id: "game", name: "Game", icon: Home },
     ];
     if (import.meta.env.DEV) {
       base.push({ id: "parts", name: "Parts", icon: SlidersHorizontal });
@@ -330,45 +724,192 @@ export default function App() {
       });
   }, []);
 
-  const handleToggleMod = useCallback((modId: string, enabled: boolean) => {
-    void bridge.mods
-      .setEnabled(modId, enabled)
-      .then((result) => {
-        setModsSnapshot(result.snapshot);
-      })
-      .catch(() => {
-        void refreshMods();
-      });
-  }, [refreshMods]);
+  const handleSetPackEnabled = useCallback(
+    (packId: string, enabled: boolean) => {
+      const pack = allListings.find((item) => item.id === packId && item.kind === "pack");
+      if (!pack) return;
+      const packState = resolvePackInstalledState(
+        pack,
+        allListings,
+        installedById,
+        readyGameBuild,
+        installingMap,
+      );
+      if (packState.installedPartIds.length === 0) return;
+
+      if (!enabled) {
+        const affected = findAffectedInstalledPacks(
+          packState.installedPartIds,
+          allListings,
+          installedById,
+          pack.id,
+        );
+        if (affected.length > 0) {
+          setSharedPartPrompt({
+            title: "Disable part?",
+            affectedPackTitles: affected.map((item) => item.title),
+            onProceed: () => {
+              void executeSetManyEnabled(packState.installedPartIds, false);
+            },
+          });
+          return;
+        }
+      }
+
+      void executeSetManyEnabled(packState.installedPartIds, enabled);
+    },
+    [allListings, installedById, readyGameBuild, installingMap, executeSetManyEnabled],
+  );
+
+  const handleToggleMod = useCallback(
+    (id: string, enabled: boolean) => {
+      const pack = allListings.find((item) => item.id === id && item.kind === "pack");
+      if (pack) {
+        handleSetPackEnabled(id, enabled);
+        return;
+      }
+
+      if (!enabled) {
+        const affected = findAffectedInstalledPacks([id], allListings, installedById);
+        if (affected.length > 0) {
+          setSharedPartPrompt({
+            title: "Disable part?",
+            affectedPackTitles: affected.map((item) => item.title),
+            onProceed: () => {
+              void bridge.mods
+                .setEnabled(id, false)
+                .then((result) => setModsSnapshot(result.snapshot))
+                .catch(() => void refreshMods());
+            },
+          });
+          return;
+        }
+      }
+
+      void bridge.mods
+        .setEnabled(id, enabled)
+        .then((result) => {
+          setModsSnapshot(result.snapshot);
+        })
+        .catch(() => {
+          void refreshMods();
+        });
+    },
+    [allListings, installedById, handleSetPackEnabled, refreshMods],
+  );
 
   const handleRequestInstall = useCallback(
     (modId: string, version: string | null) => {
-      if (!defenderPref.prompted) {
-        setDefenderTick(defenderPref.enabled);
-        setDefenderPrompt({ modId, version });
+      const isAlreadyInstalled = installedById.has(modId);
+      queueOrStartTarget({ kind: "mod", modId, version }, isAlreadyInstalled);
+    },
+    [installedById, queueOrStartTarget],
+  );
+
+  const handleRequestInstallPack = useCallback(
+    (packId: string, partIds: string[]) => {
+      const hasAnyInstalled = partIds.some((id) => installedById.has(id));
+      queueOrStartTarget({ kind: "pack", packId, partIds }, hasAnyInstalled);
+    },
+    [installedById, queueOrStartTarget],
+  );
+
+  const handleUpdateModOrPack = useCallback(
+    (id: string, version: string) => {
+      const pack = allListings.find((item) => item.id === id && item.kind === "pack");
+      if (pack) {
+        const packState = resolvePackInstalledState(
+          pack,
+          allListings,
+          installedById,
+          readyGameBuild,
+          installingMap,
+        );
+        const partIds =
+          packState.installedPartIds.length > 0
+            ? packState.installedPartIds
+            : pack.parts.filter((part) => part.required).map((part) => part.modId);
+        handleRequestInstallPack(pack.id, partIds);
         return;
       }
-      void executeInstall(modId, version, defenderPref.enabled);
+      handleRequestInstall(id, version);
     },
-    [defenderPref, executeInstall],
+    [allListings, installedById, readyGameBuild, installingMap, handleRequestInstallPack, handleRequestInstall],
+  );
+
+  const handleRequestRemove = useCallback(
+    (listing: CatalogueListing, isLocalOnly: boolean) => {
+      if (listing.kind === "pack") {
+        const packState = resolvePackInstalledState(
+          listing,
+          allListings,
+          installedById,
+          readyGameBuild,
+          installingMap,
+        );
+        const targets = packState.installedPartIds;
+        if (targets.length === 0) return;
+
+        const affected = findAffectedInstalledPacks(
+          targets,
+          allListings,
+          installedById,
+          listing.id,
+        );
+        if (affected.length > 0) {
+          setSharedPartPrompt({
+            title: "Remove part?",
+            affectedPackTitles: affected.map((item) => item.title),
+            onProceed: () => {
+              void executeRemoveMany(targets, listing.id);
+            },
+          });
+          return;
+        }
+        void executeRemoveMany(targets, listing.id);
+        return;
+      }
+
+      const affected = findAffectedInstalledPacks([listing.id], allListings, installedById);
+      if (affected.length > 0) {
+        setSharedPartPrompt({
+          title: "Remove part?",
+          affectedPackTitles: affected.map((item) => item.title),
+          onProceed: () => {
+            void executeRemove(listing.id, isLocalOnly);
+          },
+        });
+        return;
+      }
+      void executeRemove(listing.id, isLocalOnly);
+    },
+    [allListings, installedById, readyGameBuild, installingMap, executeRemoveMany, executeRemove],
   );
 
   const handleConfirmDefenderPrompt = useCallback(() => {
     if (!defenderPrompt) return;
-    const { modId, version } = defenderPrompt;
+    const target = defenderPrompt;
     const scan = defenderTick;
     setDefenderPrompt(null);
     void bridge.mods
       .setDefenderPreference(scan)
       .then((saved) => {
         setDefenderPref(saved);
-        void executeInstall(modId, version, saved.enabled);
+        if (target.kind === "mod") {
+          void executeInstall(target.modId, target.version, saved.enabled);
+        } else {
+          void executeInstallPack(target.packId, target.partIds, saved.enabled);
+        }
       })
       .catch(() => {
         setDefenderPref({ prompted: true, enabled: scan });
-        void executeInstall(modId, version, scan);
+        if (target.kind === "mod") {
+          void executeInstall(target.modId, target.version, scan);
+        } else {
+          void executeInstallPack(target.packId, target.partIds, scan);
+        }
       });
-  }, [defenderPrompt, defenderTick, executeInstall]);
+  }, [defenderPrompt, defenderTick, executeInstall, executeInstallPack]);
 
   const handleCloseGameAndApply = useCallback(async () => {
     if (!gameOpenPrompt) return;
@@ -383,13 +924,7 @@ export default function App() {
       }
       setGameOpenPrompt(null);
       await refreshMods();
-      if (action.type === "install") {
-        void executeInstall(action.modId, action.version, action.scanWithDefender);
-      } else {
-        const inCatalogue =
-          loadedCatalogue?.listings.some((item) => item.id === action.modId) ?? false;
-        void executeRemove(action.modId, !inCatalogue);
-      }
+      runQueuedGameAction(action);
     } catch (error) {
       setCloseGameError(
         typeof error === "string"
@@ -399,7 +934,7 @@ export default function App() {
     } finally {
       setClosingGame(false);
     }
-  }, [gameOpenPrompt, refreshMods, executeInstall, executeRemove, loadedCatalogue]);
+  }, [gameOpenPrompt, refreshMods, runQueuedGameAction]);
 
   const handleWaitUntilClosed = useCallback(() => {
     if (!gameOpenPrompt) return;
@@ -421,21 +956,62 @@ export default function App() {
     void bridge.mods.cancelInstall(modId).catch(() => {});
   }, []);
 
+  const handleCancelQueued = useCallback((id: string) => {
+    setQueuedDownloads((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
   const handleOpenModsFolder = useCallback(() => {
     void bridge.mods.openModsFolder().catch(() => {});
   }, []);
 
+  const handleRefreshCatalogue = useCallback(async () => {
+    setRefreshingCatalogue(true);
+    try {
+      const next = await bridge.refreshCatalogue();
+      setCatalogueStatus(next);
+    } finally {
+      setRefreshingCatalogue(false);
+    }
+  }, []);
+
   const handleRetryCatalogue = useCallback(() => {
     setCatalogueStatus(null);
-    void bridge.refreshCatalogue().then((next) => {
-      setCatalogueStatus(next);
-    });
-  }, []);
+    void handleRefreshCatalogue();
+  }, [handleRefreshCatalogue]);
 
   const handleNavigate = useCallback((pageId: string) => {
     setOpenListingId(null);
+    setOpenNewsId(null);
     setActivePage(pageId);
   }, []);
+
+  const persistUpdatePrefs = useCallback((next: UpdatePreferences) => {
+    setUpdatePrefs(next);
+    void bridge.mods
+      .setUpdatePreferences(next)
+      .then((saved) => setUpdatePrefs(saved))
+      .catch(() => {
+        void bridge.mods.updatePreferences().then(setUpdatePrefs).catch(() => {});
+      });
+  }, []);
+
+  const handleChangeModAutoUpdateMode = useCallback(
+    (listingId: string, mode: ModAutoUpdateMode) => {
+      const nextOverrides = { ...updatePrefs.perModOverrides };
+      if (mode === "global") {
+        delete nextOverrides[listingId];
+      } else {
+        nextOverrides[listingId] = mode === "always";
+      }
+      persistUpdatePrefs({ ...updatePrefs, perModOverrides: nextOverrides });
+    },
+    [updatePrefs, persistUpdatePrefs],
+  );
 
   if (!snapshot) {
     return <SetupFrame />;
@@ -454,7 +1030,8 @@ export default function App() {
           setSnapshot(updated);
           setChangingFolder(false);
           setOpenListingId(null);
-          setActivePage("my-mods");
+          setOpenNewsId(null);
+          setActivePage("home");
           void refreshMods();
         }}
       />
@@ -498,8 +1075,14 @@ export default function App() {
   const matchedMetadataListing =
     matchedLocalMod && loadedCatalogue
       ? (loadedCatalogue.listings.find((candidate) => {
-          const a = matchedLocalMod.displayName.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-          const b = candidate.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const a = matchedLocalMod.displayName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, " ")
+            .trim();
+          const b = candidate.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, " ")
+            .trim();
           return a.length >= 3 && (a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `));
         }) ?? null)
       : null;
@@ -508,18 +1091,83 @@ export default function App() {
     (matchedLocalMod ? createLocalListingFallback(matchedLocalMod, matchedMetadataListing) : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
-  const openInstalledEntry = openListing
-    ? (installedEntries.find((entry) => entry.id === openListing.id) ?? null)
-    : null;
-  const openInstalledState = openInstalledEntry
-    ? {
-        version: openInstalledEntry.version,
-        on: openInstalledEntry.enabled,
-        scanned: openInstalledEntry.scanned,
-        updateWaiting: openInstalledEntry.updateWaiting,
+  const openNewsPost =
+    !isParts && openNewsId && loadedCatalogue
+      ? (loadedCatalogue.news.find((post) => post.id === openNewsId) ?? null)
+      : null;
+
+  const openInstalledState = (() => {
+    if (!openListing) return null;
+    if (openListing.kind === "pack") {
+      const packState = resolvePackInstalledState(
+        openListing,
+        allListings,
+        installedById,
+        readyGame.build,
+        installingMap,
+      );
+      if (!packState.installed) return null;
+      return {
+        version: packState.version,
+        on: packState.enabled,
+        scanned: packState.scanned,
+        updateWaiting: packState.updateWaiting,
         gameRunning: Boolean(modsSnapshot?.gameRunning),
-      }
-    : null;
+        marked: packState.marked,
+        markedLatestVersion: null,
+      };
+    }
+
+    const diskMod = installedById.get(openListing.id);
+    if (!diskMod) return null;
+
+    const availability = openListingIsLocalOnly
+      ? null
+      : resolveListingAvailability(openListing, readyGame.build, allListings);
+    const entry = installedEntries.find((item) => item.id === openListing.id);
+    const updateStatus = openListingIsLocalOnly
+      ? { updateWaiting: false, recommendedVersion: null }
+      : resolveInstalledUpdate(
+          diskMod.version,
+          openListing,
+          readyGame.build,
+          allListings,
+          availability ?? undefined,
+        );
+    const markedLatestVersion =
+      !updateStatus.updateWaiting &&
+      availability?.latestIsMarked &&
+      availability.latestVersion &&
+      availability.latestVersion.version !== diskMod.version
+        ? availability.latestVersion.version
+        : null;
+
+    return {
+      version: diskMod.version,
+      on: diskMod.enabled,
+      scanned: diskMod.scanned,
+      updateWaiting: updateStatus.updateWaiting,
+      gameRunning: Boolean(modsSnapshot?.gameRunning),
+      marked:
+        entry?.marked ??
+        (readyGame.build !== null &&
+          Boolean(
+            openListing.versions
+              .find((v) => v.version === diskMod.version)
+              ?.notWorkingOn.includes(readyGame.build),
+          )),
+      markedLatestVersion,
+    };
+  })();
+
+  const openRecommendedUpdateVersion = (() => {
+    if (!openListing || openListingIsLocalOnly) return null;
+    if (openListing.kind === "pack") return "pack-update";
+    const diskMod = installedById.get(openListing.id);
+    if (!diskMod) return null;
+    return resolveInstalledUpdate(diskMod.version, openListing, readyGame.build, allListings)
+      .recommendedVersion;
+  })();
 
   const catalogueNotice = loadedCatalogue ? mostSevereNotice(loadedCatalogue.status) : null;
   const notice = isParts
@@ -530,16 +1178,10 @@ export default function App() {
       ? { level: catalogueNotice.level, message: catalogueNotice.message }
       : null;
 
-  const catalogueOffline =
-    catalogueStatus?.state === "failed" ||
-    (catalogueStatus?.state === "verified" &&
-      catalogueStatus.source !== "dev" &&
-      (Boolean(catalogueStatus.stale) || isCatalogueStale(catalogueStatus.catalogue.generatedAt)));
-
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
   const playReady = isParts ? demo.playReady : readyGame.source === "steam";
 
-  // Pre-blurred dimmed backdrop from the open mod's main picture (Plan 4 D9, fixed in Plan 5 D8).
+  // Pre-blurred dimmed backdrop from the open mod's main picture (Plan 4 D9, Plan 6 D3).
   const modBackdrop = openListing
     ? resolvePictureUrl(openListing.screenshots[0]) || null
     : null;
@@ -558,20 +1200,49 @@ export default function App() {
   async function handleResetFirstRun() {
     if (!bridge.setup.resetFirstRun) return;
     const updated = await bridge.setup.resetFirstRun();
+    setSettingsOpen(false);
     setChangingFolder(false);
     setOpenListingId(null);
-    setActivePage("my-mods");
+    setOpenNewsId(null);
+    setActivePage("home");
     setSnapshot(updated);
   }
 
   function handlePlay() {
     if (isParts || !playReady) return;
+    setStopGameFailed(false);
     void bridge.mods
       .launchGame()
       .then(() => {
-        window.setTimeout(() => void refreshMods(), 2500);
+        setLaunchPolling(true);
+        window.setTimeout(() => setLaunchPolling(false), POST_LAUNCH_POLL_MS);
+        window.setTimeout(() => void refreshMods(), 2000);
       })
       .catch(() => {});
+  }
+
+  function handleStopGame() {
+    if (isParts) {
+      setDemo((current) => ({ ...current, playRunning: false }));
+      return;
+    }
+    if (stoppingGame) return;
+    setStoppingGame(true);
+    setStopGameFailed(false);
+    void bridge.mods
+      .closeGame()
+      .then((result) => {
+        if (result.outcome === "stillRunning") {
+          setStopGameFailed(true);
+        }
+        return refreshMods();
+      })
+      .catch(() => {
+        setStopGameFailed(true);
+      })
+      .finally(() => {
+        setStoppingGame(false);
+      });
   }
 
   const pushedContent =
@@ -580,36 +1251,57 @@ export default function App() {
       <Suspense fallback={null}>
         <PushedPage onBack={() => setDemo((current) => ({ ...current, pushed: false }))} />
       </Suspense>
+    ) : openNewsPost ? (
+      <NewsPage post={openNewsPost} onBack={() => setOpenNewsId(null)} />
     ) : openListing ? (
       <ModPage
         listing={openListing}
-        allListings={loadedCatalogue?.listings ?? []}
+        allListings={allListings}
         gameBuild={readyGame.build}
         favourite={favourites.has(openListing.id)}
         localOnly={openListingIsLocalOnly}
         installed={openInstalledState}
+        installedById={installedById}
         installing={installingMap[openListing.id] ?? null}
         installError={installErrors[openListing.id] ?? null}
         defenderNotice={defenderNotices[openListing.id] ?? null}
+        queuedReason={queuedDownloads[openListing.id]?.reason ?? null}
+        onCancelQueued={() => handleCancelQueued(openListing.id)}
         onCancelInstall={() => handleCancelInstall(openListing.id)}
         onBack={() => setOpenListingId(null)}
         onToggleFavourite={(next) => handleToggleFavourite(openListing.id, next)}
-        onOpenListing={(listingId) => setOpenListingId(listingId)}
+        onOpenListing={(listingId) => {
+          setOpenNewsId(null);
+          setOpenListingId(listingId);
+        }}
         onInstall={
           openListingIsLocalOnly
             ? undefined
             : (version) => handleRequestInstall(openListing.id, version)
+        }
+        onInstallPack={
+          openListingIsLocalOnly
+            ? undefined
+            : (selectedPartIds) => handleRequestInstallPack(openListing.id, selectedPartIds)
         }
         onRetryInstall={
           openListingIsLocalOnly
             ? undefined
             : () => {
                 const previous = lastInstallAttempt[openListing.id];
-                void executeInstall(
-                  openListing.id,
-                  previous?.version ?? null,
-                  previous?.scanWithDefender ?? defenderPref.enabled,
-                );
+                if (previous?.target.kind === "pack") {
+                  void executeInstallPack(
+                    previous.target.packId,
+                    previous.target.partIds,
+                    previous.scanWithDefender,
+                  );
+                } else {
+                  void executeInstall(
+                    openListing.id,
+                    previous?.target.kind === "mod" ? previous.target.version : null,
+                    previous?.scanWithDefender ?? defenderPref.enabled,
+                  );
+                }
               }
         }
         onDismissNotice={() => {
@@ -621,13 +1313,25 @@ export default function App() {
           });
         }}
         onToggle={(next) => handleToggleMod(openListing.id, next)}
+        onEnableAllPack={() => handleSetPackEnabled(openListing.id, true)}
+        onDisableAllPack={() => handleSetPackEnabled(openListing.id, false)}
         onUpdate={
-          openInstalledEntry?.recommendedVersion
-            ? () => handleRequestInstall(openListing.id, openInstalledEntry.recommendedVersion)
+          openInstalledState?.updateWaiting && openRecommendedUpdateVersion
+            ? () => handleUpdateModOrPack(openListing.id, openRecommendedUpdateVersion)
             : undefined
         }
-        onRemove={() => void executeRemove(openListing.id, openListingIsLocalOnly)}
+        onRemove={() => handleRequestRemove(openListing, openListingIsLocalOnly)}
         onOpenFolder={handleOpenModsFolder}
+        autoUpdateMode={
+          openListingIsLocalOnly || openListing.kind !== "mod"
+            ? undefined
+            : resolveAutoUpdateMode(updatePrefs, openListing.id)
+        }
+        onChangeAutoUpdateMode={
+          openListingIsLocalOnly || openListing.kind !== "mod"
+            ? undefined
+            : (mode) => handleChangeModAutoUpdateMode(openListing.id, mode)
+        }
       />
     ) : undefined;
 
@@ -637,9 +1341,19 @@ export default function App() {
         pages={pages}
         active={activePage}
         onNavigate={handleNavigate}
+        onSettings={() => setSettingsOpen(true)}
         notice={notice}
-        offline={isParts ? demo.offline : catalogueOffline}
-        play={{ ready: playReady, onPlay: handlePlay }}
+        offline={isParts ? demo.offline : isOfflineIndicator}
+        offlineText={isParts ? undefined : offlineHoverText}
+        play={{
+          ready: playReady,
+          running: isParts ? demo.playRunning : Boolean(modsSnapshot?.gameRunning),
+          stopping: isParts ? false : stoppingGame,
+          stopFailed: isParts ? false : stopGameFailed,
+          warning: isParts ? demo.playWarning : playWarning,
+          onPlay: handlePlay,
+          onStop: handleStopGame,
+        }}
         glass={demo.glass}
         backdrop={modBackdrop}
         pushed={pushedContent}
@@ -648,34 +1362,53 @@ export default function App() {
           <Suspense fallback={null}>
             <PartsPage demo={demo} onDemoChange={setDemo} />
           </Suspense>
+        ) : activePage === "home" ? (
+          <HomePage
+            catalogueStatus={catalogueStatus}
+            installedEntries={installedEntries}
+            installedById={installedById}
+            installing={installingMap}
+            gameBuild={readyGame.build}
+            gameRunning={Boolean(modsSnapshot?.gameRunning)}
+            favourites={favourites}
+            offlineNotice={offlineBannerText}
+            onRefreshCatalogue={() => void handleRefreshCatalogue()}
+            refreshingCatalogue={refreshingCatalogue}
+            onOpenListing={(listingId) => {
+              setOpenNewsId(null);
+              setOpenListingId(listingId);
+            }}
+            onOpenNews={(newsId) => {
+              setOpenListingId(null);
+              setOpenNewsId(newsId);
+            }}
+            onBrowse={() => handleNavigate("browse")}
+            onToggleMod={handleToggleMod}
+            onUpdateMod={handleUpdateModOrPack}
+            onToggleFavourite={handleToggleFavourite}
+            onRetryCatalogue={handleRetryCatalogue}
+          />
         ) : activePage === "my-mods" ? (
           <MyModsPage
             snapshot={modsSnapshot}
-            listings={loadedCatalogue?.listings ?? []}
+            listings={allListings}
             gameBuild={readyGame.build}
             favourites={favourites}
             installing={installingMap}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
             onToggleMod={handleToggleMod}
-            onUpdateMod={(modId, version) => handleRequestInstall(modId, version)}
+            onTogglePack={handleSetPackEnabled}
+            onUpdateMod={handleUpdateModOrPack}
             onToggleFavourite={handleToggleFavourite}
-            onOpenMod={(modId) => setOpenListingId(modId)}
+            onOpenMod={(modId) => {
+              setOpenNewsId(null);
+              setOpenListingId(modId);
+            }}
             onOpenModsFolder={handleOpenModsFolder}
             onRefresh={() => void handleManualRefreshMods()}
             refreshing={refreshingMods}
-            onBrowse={() => setActivePage("browse")}
-          />
-        ) : activePage === "game" ? (
-          <GameStatusPage
-            snapshot={snapshot}
-            game={readyGame}
-            rechecking={rechecking}
-            onChangeFolder={() => setChangingFolder(true)}
-            onRecheck={() => void handleRecheck()}
-            onResetFirstRun={
-              bridge.setup.resetFirstRun ? () => void handleResetFirstRun() : undefined
-            }
+            onBrowse={() => handleNavigate("browse")}
           />
         ) : (
           <BrowsePage
@@ -687,14 +1420,131 @@ export default function App() {
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
+            offlineNotice={offlineBannerText}
+            onRefreshCatalogue={() => void handleRefreshCatalogue()}
+            refreshingCatalogue={refreshingCatalogue}
             onToggleFavourite={handleToggleFavourite}
             onToggleMod={handleToggleMod}
-            onUpdateMod={(modId, version) => handleRequestInstall(modId, version)}
-            onOpenListing={(listingId) => setOpenListingId(listingId)}
+            onUpdateMod={handleUpdateModOrPack}
+            onOpenListing={(listingId) => {
+              setOpenNewsId(null);
+              setOpenListingId(listingId);
+            }}
             onRetryCatalogue={handleRetryCatalogue}
           />
         )}
       </Frame>
+
+      {/* Settings sheet (Plan 6 temporary home for Game folder/build & Auto-update; expanded in Plan 11). */}
+      <Sheet title="Settings" open={settingsOpen} onClose={() => setSettingsOpen(false)}>
+        <div className="flex flex-col gap-8 p-6">
+          <GameStatusPage
+            snapshot={snapshot}
+            game={readyGame}
+            rechecking={rechecking}
+            onChangeFolder={() => {
+              setSettingsOpen(false);
+              setChangingFolder(true);
+            }}
+            onRecheck={() => void handleRecheck()}
+            onResetFirstRun={
+              bridge.setup.resetFirstRun ? () => void handleResetFirstRun() : undefined
+            }
+          />
+
+          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
+            <SectionTitle>Updates</SectionTitle>
+            <div className="flex flex-col gap-4 rounded-2xl border border-line bg-raised/40 p-5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-body text-text">Auto-update mods</span>
+                  <span className="text-small text-second">
+                    Applies while the game is closed. Marked updates are skipped.
+                  </span>
+                </div>
+                <Switch
+                  checked={updatePrefs.autoUpdateEnabled}
+                  onChange={(next) => {
+                    if (next && !updatePrefs.autoUpdateEnabled) {
+                      setConfirmAutoUpdateOpen(true);
+                    } else {
+                      persistUpdatePrefs({ ...updatePrefs, autoUpdateEnabled: false });
+                    }
+                  }}
+                  label="Auto-update mods"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-4 border-t border-line pt-4">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-body text-text">Warn about save versions</span>
+                  <span className="text-small text-second">
+                    Ask before updating or installing an older version.
+                  </span>
+                </div>
+                <Switch
+                  checked={updatePrefs.saveVersionWarning}
+                  onChange={(saveVersionWarning) =>
+                    persistUpdatePrefs({ ...updatePrefs, saveVersionWarning })
+                  }
+                  label="Warn about save versions"
+                />
+              </div>
+            </div>
+          </section>
+        </div>
+      </Sheet>
+
+      {/* Auto-update opt-in save-pinning warning (FIRST-BUILD-SPEC F6). */}
+      <Confirm
+        title="Enable auto-update?"
+        open={confirmAutoUpdateOpen}
+        confirmLabel="Enable"
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          setConfirmAutoUpdateOpen(false);
+          persistUpdatePrefs({ ...updatePrefs, autoUpdateEnabled: true });
+        }}
+        onCancel={() => setConfirmAutoUpdateOpen(false)}
+      >
+        Saves pin exact mod versions. Updates apply while the game is closed, and creator-marked
+        updates are never applied automatically.
+      </Confirm>
+
+      {/* Opt-in save-pinning warning before manual updates or Version History rollbacks (F6). */}
+      <Confirm
+        title="Update mod?"
+        open={saveWarningPrompt !== null}
+        confirmLabel="Install"
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          if (!saveWarningPrompt) return;
+          const target = saveWarningPrompt;
+          setSaveWarningPrompt(null);
+          startTargetWithDefenderCheck(target);
+        }}
+        onCancel={() => setSaveWarningPrompt(null)}
+      >
+        Saves pin exact mod versions. Existing saves may expect the version currently installed.
+      </Confirm>
+
+      {/* Shared-part dependency warning before disabling or removing a part another pack needs (§7 #6, F4). */}
+      <Confirm
+        title={sharedPartPrompt?.title ?? "Affected packs"}
+        open={sharedPartPrompt !== null}
+        confirmLabel="Proceed"
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          const action = sharedPartPrompt?.onProceed;
+          setSharedPartPrompt(null);
+          action?.();
+        }}
+        onCancel={() => setSharedPartPrompt(null)}
+      >
+        {sharedPartPrompt
+          ? `Needed by ${sharedPartPrompt.affectedPackTitles.join(", ")}.`
+          : null}
+      </Confirm>
 
       {/* First-download Windows Defender prompt (FIRST-BUILD-SPEC F3, DESIGN-LANGUAGE §7 #5). */}
       <Confirm

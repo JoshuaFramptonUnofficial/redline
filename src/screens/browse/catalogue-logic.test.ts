@@ -7,8 +7,11 @@ import {
   APPROVED_IMAGE_ORIGIN,
   DEFAULT_BROWSE_FILTERS,
   filterAndSortListings,
+  formatCatalogueAge,
+  formatOfflineHoverText,
   hasActiveFilters,
   isApprovedImageUrl,
+  isCatalogueExpiredForDownloads,
   isCatalogueStale,
   isVersionDownloadableOnBuild,
   resolveListingAvailability,
@@ -146,7 +149,7 @@ describe("isApprovedImageUrl and dev picture resolution", () => {
   });
 });
 
-describe("isCatalogueStale", () => {
+describe("isCatalogueStale, expiry, age formatting, and offline hover text", () => {
   it("flags invalid timestamps and catalogues older than maxAgeHours", () => {
     const now = new Date("2026-12-14T12:00:00Z");
     expect(isCatalogueStale("2026-12-14T00:00:00Z", now)).toBe(false);
@@ -155,6 +158,83 @@ describe("isCatalogueStale", () => {
     expect(isCatalogueStale("2026-12-14T06:00:00Z", now, 4)).toBe(true);
     expect(isCatalogueStale("not-a-date", now)).toBe(true);
     expect(isCatalogueStale("", now)).toBe(true);
+  });
+
+  it("flags catalogues older than 30 days or unparseable as expired for downloads", () => {
+    const now = new Date("2026-12-14T12:00:00Z");
+    expect(isCatalogueExpiredForDownloads("2026-11-14T12:00:00Z", now)).toBe(false);
+    expect(isCatalogueExpiredForDownloads("2026-11-14T11:59:59Z", now)).toBe(true);
+    expect(isCatalogueExpiredForDownloads("2026-10-01T00:00:00Z", now)).toBe(true);
+    expect(isCatalogueExpiredForDownloads("invalid", now)).toBe(true);
+  });
+
+  it("formats catalogue age in plain concise units", () => {
+    const now = new Date("2026-12-14T12:00:00Z");
+    expect(formatCatalogueAge("2026-12-14T12:00:00Z", now)).toBe("just now");
+    expect(formatCatalogueAge("2026-12-14T12:05:00Z", now)).toBe("just now");
+    expect(formatCatalogueAge("2026-12-14T11:59:00Z", now)).toBe("1 minute old");
+    expect(formatCatalogueAge("2026-12-14T11:30:00Z", now)).toBe("30 minutes old");
+    expect(formatCatalogueAge("2026-12-14T11:00:00Z", now)).toBe("1 hour old");
+    expect(formatCatalogueAge("2026-12-14T09:00:00Z", now)).toBe("3 hours old");
+    expect(formatCatalogueAge("2026-12-13T12:00:00Z", now)).toBe("1 day old");
+    expect(formatCatalogueAge("2026-12-12T12:00:00Z", now)).toBe("2 days old");
+    expect(formatCatalogueAge("2026-11-09T12:00:00Z", now)).toBe("35 days old");
+    expect(formatCatalogueAge("not-a-date", now)).toBe("unknown age");
+  });
+
+  it("produces offline and stale hover text that never exceeds 75 characters", () => {
+    const now = new Date("2026-12-14T12:00:00Z");
+    const samples = [
+      formatOfflineHoverText({
+        networkOffline: true,
+        generatedAt: "2026-12-11T12:00:00Z",
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: true,
+        generatedAt: "2026-12-14T12:00:00Z",
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: true,
+        generatedAt: null,
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: true,
+        generatedAt: "2026-10-01T00:00:00Z",
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: false,
+        generatedAt: "2026-10-01T00:00:00Z",
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: false,
+        expiredForDownloads: true,
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: false,
+        generatedAt: "2026-12-12T12:00:00Z",
+        now,
+      }),
+      formatOfflineHoverText({
+        networkOffline: false,
+        generatedAt: null,
+        now,
+      }),
+    ];
+
+    expect(samples[0]).toBe("Offline · mods list is 3 days old.");
+    expect(samples[2]).toBe("Offline. Showing cached mods list.");
+    expect(samples[4]).toBe("Mods list is over 30 days old. Refresh to download.");
+
+    for (const text of samples) {
+      expect(text.length, `"${text}" exceeds 75 chars`).toBeLessThanOrEqual(75);
+      expect(text).not.toContain("!");
+    }
   });
 });
 

@@ -46,9 +46,11 @@ enum CatalogueStatus {
     /// A release build has no catalogue source until the server and production
     /// signing key exist (Plan 7), so until then only a developer build constructs this.
     #[cfg_attr(not(dev), allow(dead_code))]
+    #[serde(rename_all = "camelCase")]
     Verified {
         catalogue: catalogue::Catalogue,
         stale: bool,
+        expired_for_downloads: bool,
         source: CatalogueSource,
     },
     Failed {
@@ -118,6 +120,7 @@ fn get_catalogue() -> CatalogueStatus {
             Ok(catalogue) => CatalogueStatus::Verified {
                 catalogue,
                 stale: false,
+                expired_for_downloads: false,
                 source: CatalogueSource::Dev,
             },
             Err(error) => CatalogueStatus::Failed {
@@ -400,9 +403,11 @@ fn load_verified_catalogue() -> Result<catalogue::Catalogue, String> {
 #[tauri::command]
 fn list_installed_mods(app: tauri::AppHandle) -> Result<mods::InstalledModsSnapshot, String> {
     let dir = state_dir(&app)?;
-    let saved = state::load_state(&dir);
     let data_dir = mods::resolve_default_data_dir()?;
-    mods::build_installed_snapshot(&data_dir, &saved, mods::process::is_game_running())
+    let game_running = mods::process::is_game_running();
+    let _ = mods::reconcile_keep_enabled_in_dir(&data_dir, &dir, game_running);
+    let saved = state::load_state(&dir);
+    mods::build_installed_snapshot(&data_dir, &saved, game_running)
 }
 
 /// Switches an installed mod on or off in `WotWMods\profile.json`.
@@ -413,12 +418,29 @@ fn set_mod_enabled(
     app: tauri::AppHandle,
 ) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
-    let saved = state::load_state(&dir);
     let data_dir = mods::resolve_default_data_dir()?;
     mods::set_mod_enabled_in_dir(
         &data_dir,
-        &saved,
+        &dir,
         &mod_id,
+        enabled,
+        mods::process::is_game_running(),
+    )
+}
+
+/// Switches multiple installed mods on or off in one atomic `WotWMods\profile.json` write.
+#[tauri::command]
+fn set_mods_enabled(
+    mod_ids: Vec<String>,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<mods::ModActionResult, String> {
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    mods::set_mods_enabled_in_dir(
+        &data_dir,
+        &dir,
+        &mod_ids,
         enabled,
         mods::process::is_game_running(),
     )
@@ -517,6 +539,105 @@ async fn install_mod(
     }
 }
 
+/// Downloads, verifies, optionally Defender-scans, and installs selected parts of a pack.
+#[tauri::command]
+async fn install_pack(
+    pack_id: String,
+    part_ids: Vec<String>,
+    scan_with_defender: Option<bool>,
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::InstallModResult, String> {
+    if !catalogue::is_valid_mod_id(&pack_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    for part_id in &part_ids {
+        if !catalogue::is_valid_mod_id(part_id) {
+            return Err("Invalid mod id.".to_string());
+        }
+    }
+
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let saved = state::load_state(&dir);
+
+    let (_slot_guard, cancel_flag) = match mods_runtime.acquire_install(&pack_id) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let snapshot = mods::build_installed_snapshot(
+                &data_dir,
+                &saved,
+                mods::process::is_game_running(),
+            )?;
+            return Ok(mods::InstallModResult::Failed { reason, snapshot });
+        }
+    };
+
+    let catalogue = match load_verified_catalogue() {
+        Ok(catalogue) => catalogue,
+        Err(reason) => {
+            let snapshot = mods::build_installed_snapshot(
+                &data_dir,
+                &saved,
+                mods::process::is_game_running(),
+            )?;
+            return Ok(mods::InstallModResult::Failed { reason, snapshot });
+        }
+    };
+
+    let current_build = mods::resolve_current_game_build(&saved);
+    let scan_enabled = scan_with_defender.unwrap_or(saved.defender_scan_enabled);
+    let scanner: mods::installer::DefenderScannerFn =
+        std::sync::Arc::new(mods::defender::scan_file_with_defender);
+    let emit_app = app.clone();
+
+    let outcome = mods::installer::install_pack_into_dirs_cancellable(
+        &data_dir,
+        &dir,
+        &catalogue,
+        mods::installer::current_unix_secs(),
+        current_build,
+        &pack_id,
+        &part_ids,
+        scan_enabled,
+        mods::installer::HostPolicy::Strict,
+        Some(cancel_flag.as_ref()),
+        mods::process::is_game_running,
+        scanner,
+        move |event| {
+            let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
+        },
+    )
+    .await;
+
+    let refreshed_state = state::load_state(&dir);
+    let snapshot = mods::build_installed_snapshot(
+        &data_dir,
+        &refreshed_state,
+        mods::process::is_game_running(),
+    )?;
+
+    match outcome {
+        mods::installer::InstallPipelineOutcome::Installed {
+            scanned,
+            defender_notice,
+        } => Ok(mods::InstallModResult::Installed {
+            snapshot,
+            scanned,
+            defender_notice,
+        }),
+        mods::installer::InstallPipelineOutcome::GameRunning => {
+            Ok(mods::InstallModResult::GameRunning { snapshot })
+        }
+        mods::installer::InstallPipelineOutcome::Cancelled => {
+            Ok(mods::InstallModResult::Cancelled { snapshot })
+        }
+        mods::installer::InstallPipelineOutcome::Failed(reason) => {
+            Ok(mods::InstallModResult::Failed { reason, snapshot })
+        }
+    }
+}
+
 /// Signals an in-progress install for `mod_id` to stop and clean up its temp file.
 #[tauri::command]
 fn cancel_install(
@@ -536,6 +657,17 @@ fn remove_mod(mod_id: String, app: tauri::AppHandle) -> Result<mods::ModActionRe
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
     mods::remove_mod_in_dir(&data_dir, &dir, &mod_id, mods::process::is_game_running())
+}
+
+/// Disables multiple installed mods in `profile.json` and deletes them from `Mods\`.
+#[tauri::command]
+fn remove_mods(
+    mod_ids: Vec<String>,
+    app: tauri::AppHandle,
+) -> Result<mods::ModActionResult, String> {
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    mods::remove_mods_in_dir(&data_dir, &dir, &mod_ids, mods::process::is_game_running())
 }
 
 /// Opens the game's user `Mods\` folder in Windows Explorer. Takes no arguments (F13).
@@ -588,6 +720,38 @@ fn set_defender_preference(
     })
 }
 
+/// Returns the player's saved auto-update and save-version warning preferences.
+#[tauri::command]
+fn get_update_preferences(app: tauri::AppHandle) -> Result<mods::UpdatePreferences, String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    Ok(mods::UpdatePreferences {
+        auto_update_enabled: saved.auto_update_enabled,
+        per_mod_overrides: saved.auto_update_overrides,
+        save_version_warning: saved.save_version_warning,
+    })
+}
+
+/// Saves the player's auto-update and save-version warning preferences.
+#[tauri::command]
+fn set_update_preferences(
+    prefs: mods::UpdatePreferences,
+    app: tauri::AppHandle,
+) -> Result<mods::UpdatePreferences, String> {
+    for mod_id in prefs.per_mod_overrides.keys() {
+        if !catalogue::is_valid_mod_id(mod_id) {
+            return Err("Invalid mod id.".to_string());
+        }
+    }
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+    saved.auto_update_enabled = prefs.auto_update_enabled;
+    saved.auto_update_overrides = prefs.per_mod_overrides.clone();
+    saved.save_version_warning = prefs.save_version_warning;
+    state::save_state(&dir, &saved)?;
+    Ok(prefs)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -612,14 +776,19 @@ pub fn run() {
         reset_first_run,
         list_installed_mods,
         set_mod_enabled,
+        set_mods_enabled,
         install_mod,
+        install_pack,
         cancel_install,
         remove_mod,
+        remove_mods,
         open_mods_folder,
         close_game,
         launch_game,
         get_defender_preference,
-        set_defender_preference
+        set_defender_preference,
+        get_update_preferences,
+        set_update_preferences
     ]);
 
     #[cfg(not(dev))]
@@ -635,17 +804,50 @@ pub fn run() {
         recheck_game,
         list_installed_mods,
         set_mod_enabled,
+        set_mods_enabled,
         install_mod,
+        install_pack,
         cancel_install,
         remove_mod,
+        remove_mods,
         open_mods_folder,
         close_game,
         launch_game,
         get_defender_preference,
-        set_defender_preference
+        set_defender_preference,
+        get_update_preferences,
+        set_update_preferences
     ]);
 
     builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_status_serializes_expired_for_downloads_in_camel_case() {
+        let status = CatalogueStatus::Verified {
+            catalogue: catalogue::Catalogue {
+                schema_version: 1,
+                generated_at: "2026-12-14T12:00:00Z".to_string(),
+                number: 1,
+                status: Vec::new(),
+                news: Vec::new(),
+                builds: Vec::new(),
+                listings: Vec::new(),
+            },
+            stale: true,
+            expired_for_downloads: true,
+            source: CatalogueSource::Cache,
+        };
+        let value = serde_json::to_value(&status).expect("serialize CatalogueStatus");
+        assert_eq!(value["state"], "verified");
+        assert_eq!(value["stale"], true);
+        assert_eq!(value["expiredForDownloads"], true);
+        assert_eq!(value["source"], "cache");
+    }
 }

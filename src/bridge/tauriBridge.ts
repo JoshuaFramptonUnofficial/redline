@@ -13,6 +13,7 @@ import type {
   InstallProgressEvent,
   ModActionResult,
   SetupSnapshot,
+  UpdatePreferences,
 } from "./types";
 
 // The catalogue's signature is checked on the Rust side, never here; this
@@ -31,6 +32,7 @@ async function fetchCatalogueCommand(
         state: "verified",
         catalogue: validateCatalogue(answer.catalogue),
         stale: Boolean(answer.stale),
+        expiredForDownloads: Boolean(answer.expiredForDownloads),
         source: answer.source,
       };
     }
@@ -59,20 +61,32 @@ export const tauriBridge: Bridge = {
     list: () => invoke<InstalledModsSnapshot>("list_installed_mods"),
     setEnabled: (modId, enabled) =>
       invoke<ModActionResult>("set_mod_enabled", { modId, enabled }),
+    setManyEnabled: (modIds, enabled) =>
+      invoke<ModActionResult>("set_mods_enabled", { modIds, enabled }),
     install: (modId, version, scanWithDefender) =>
       invoke<InstallModResult>("install_mod", {
         modId,
         version: version ?? null,
         scanWithDefender: scanWithDefender ?? null,
       }),
+    installPack: (packId, partIds, scanWithDefender) =>
+      invoke<InstallModResult>("install_pack", {
+        packId,
+        partIds,
+        scanWithDefender: scanWithDefender ?? null,
+      }),
     cancelInstall: (modId) => invoke<void>("cancel_install", { modId }),
     remove: (modId) => invoke<ModActionResult>("remove_mod", { modId }),
+    removeMany: (modIds) => invoke<ModActionResult>("remove_mods", { modIds }),
     openModsFolder: () => invoke<void>("open_mods_folder"),
     closeGame: () => invoke<CloseGameResult>("close_game"),
     launchGame: () => invoke<void>("launch_game"),
     defenderPreference: () => invoke<DefenderPreference>("get_defender_preference"),
     setDefenderPreference: (enabled) =>
       invoke<DefenderPreference>("set_defender_preference", { enabled }),
+    updatePreferences: () => invoke<UpdatePreferences>("get_update_preferences"),
+    setUpdatePreferences: (prefs) =>
+      invoke<UpdatePreferences>("set_update_preferences", { prefs }),
     onInstallProgress(listener) {
       let disposed = false;
       const pending = listen<InstallProgressEvent>("redline://install-progress", (event) => {

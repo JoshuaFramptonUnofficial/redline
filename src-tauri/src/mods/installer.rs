@@ -31,8 +31,13 @@ use super::InstallStage;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
 use super::defender::DefenderOutcome;
+use super::is_scanned_clean;
+use super::profile::apply_set_enabled;
+use super::profile::read_profile;
+use super::profile::write_profile;
 use super::scanner::ensure_not_reparse_point;
 use super::scanner::mods_dir_for;
+use super::scanner::profile_path_for;
 use super::scanner::read_manifest_from_archive;
 use super::scanner::scan_mods_dir;
 
@@ -68,7 +73,6 @@ pub const NO_GAME_BUILD_MESSAGE: &str = "Set up your game folder before installi
 
 const MAX_REDIRECTS: usize = 5;
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(120);
-const FUTURE_CLOCK_SKEW_SECS: i64 = 24 * 60 * 60;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -193,23 +197,7 @@ fn validate_url_with_policy(
 /// Returns `true` when `generated_at` (RFC 3339 timestamp) is at most 30 days
 /// older than `now_unix_secs` (allowing up to 24 hours of future clock skew).
 pub fn is_catalogue_within_30_days(generated_at: &str, now_unix_secs: u64) -> bool {
-    let Some(generated_secs) = parse_rfc3339_unix_secs(generated_at) else {
-        return false;
-    };
-    let Ok(now_i64) = i64::try_from(now_unix_secs) else {
-        return false;
-    };
-    if generated_secs < 0 {
-        return false;
-    }
-    let delta = now_i64.saturating_sub(generated_secs);
-    if delta < -FUTURE_CLOCK_SKEW_SECS {
-        return false;
-    }
-    if delta < 0 {
-        return true;
-    }
-    (delta as u64) <= MAX_CATALOGUE_AGE_SECS
+    !crate::catalogue::cache::catalogue_age_flags(generated_at, now_unix_secs).1
 }
 
 /// Current wall-clock time in whole seconds since Unix epoch.
@@ -218,122 +206,6 @@ pub fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-fn parse_rfc3339_unix_secs(input: &str) -> Option<i64> {
-    let bytes = input.trim().as_bytes();
-    if bytes.len() < 20 {
-        return None;
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-
-    let year = parse_digits(&bytes[0..4])? as i64;
-    let month = parse_digits(&bytes[5..7])?;
-    let day = parse_digits(&bytes[8..10])?;
-    let hour = parse_digits(&bytes[11..13])? as i64;
-    let minute = parse_digits(&bytes[14..16])? as i64;
-    let second = parse_digits(&bytes[17..19])? as i64;
-
-    if !(1..=12).contains(&month) {
-        return None;
-    }
-    if day < 1 || day > days_in_month(year, month) {
-        return None;
-    }
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
-        return None;
-    }
-    let clamped_second = second.min(59);
-
-    let mut pos = 19;
-    if pos < bytes.len() && bytes[pos] == b'.' {
-        pos += 1;
-        let frac_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == frac_start {
-            return None;
-        }
-    }
-
-    if pos >= bytes.len() {
-        return None;
-    }
-
-    let offset_secs: i64 = match bytes[pos] {
-        b'Z' | b'z' => {
-            if pos + 1 != bytes.len() {
-                return None;
-            }
-            0
-        }
-        b'+' | b'-' => {
-            if pos + 6 != bytes.len() || bytes[pos + 3] != b':' {
-                return None;
-            }
-            let sign: i64 = if bytes[pos] == b'+' { 1 } else { -1 };
-            let off_h = parse_digits(&bytes[pos + 1..pos + 3])? as i64;
-            let off_m = parse_digits(&bytes[pos + 4..pos + 6])? as i64;
-            if off_h > 23 || off_m > 59 {
-                return None;
-            }
-            sign * (off_h * 3600 + off_m * 60)
-        }
-        _ => return None,
-    };
-
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + clamped_second - offset_secs)
-}
-
-fn parse_digits(slice: &[u8]) -> Option<u32> {
-    let mut value = 0u32;
-    for &byte in slice {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
-    }
-    Some(value)
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
 }
 
 fn is_hash_blocked(sha256: &str, never_install_hashes: &[String]) -> bool {
@@ -840,7 +712,7 @@ where
         return InstallPipelineOutcome::Cancelled;
     }
 
-    // Step 5: atomic swap-in (never unzip, never switch on).
+    // Step 5: atomic swap-in (never unzip; keep updated mods on if they were already on).
     on_progress(InstallProgressEvent {
         mod_id: mod_id.to_string(),
         stage: InstallStage::Installing,
@@ -879,6 +751,15 @@ where
         );
     }
 
+    // Fresh installs never switch a mod on (F3). Updates/reinstalls remember
+    // whether this mod was already switched on in profile.json (F6).
+    let profile_path = profile_path_for(data_dir);
+    let is_update = !same_id_entries.is_empty();
+    let was_enabled = is_update
+        && read_profile(&profile_path)
+            .map(|profile| profile.is_enabled(&listing.id))
+            .unwrap_or(false);
+
     // Move existing copies of the same mod aside first so we can roll back if the final rename fails.
     let mut moved_aside: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for (idx, old_entry) in same_id_entries.iter().enumerate() {
@@ -916,6 +797,18 @@ where
         }
     }
 
+    if was_enabled
+        && let Ok(mut profile) = read_profile(&profile_path)
+        && let Ok(updated_disk_mods) = scan_mods_dir(&mods_dir)
+    {
+        let manifests: Vec<_> = updated_disk_mods
+            .into_iter()
+            .map(|entry| entry.manifest)
+            .collect();
+        apply_set_enabled(&mut profile, &manifest, true, &manifests);
+        let _ = write_profile(&profile_path, &profile);
+    }
+
     let (final_size, final_modified_secs) = fs::symlink_metadata(&target_path)
         .map(|meta| {
             let mtime = meta
@@ -941,11 +834,219 @@ where
     } else {
         updated_state.scanned_mods.remove(&listing.id);
     }
+    if was_enabled {
+        updated_state
+            .keep_enabled_after_update
+            .insert(listing.id.clone(), manifest.version.clone());
+    } else {
+        updated_state.keep_enabled_after_update.remove(&listing.id);
+    }
     let _ = state::save_state(state_dir, &updated_state);
 
     InstallPipelineOutcome::Installed {
         scanned,
         defender_notice,
+    }
+}
+
+/// Downloads, verifies, optionally Defender-scans, and installs the selected
+/// parts of a multi-part pack sequentially through the F3 install pipeline.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_pack_into_dirs_cancellable<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    pack_id: &str,
+    requested_part_ids: &[String],
+    scan_enabled: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
+    mut on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
+    if !is_valid_mod_id(pack_id) {
+        return InstallPipelineOutcome::Failed("Invalid mod id.".to_string());
+    }
+    if requested_part_ids.is_empty() {
+        return InstallPipelineOutcome::Failed(
+            "Choose at least one mod in this pack to install.".to_string(),
+        );
+    }
+
+    let mut unique_part_ids: Vec<&str> = Vec::with_capacity(requested_part_ids.len());
+    for part_id in requested_part_ids {
+        if !is_valid_mod_id(part_id) {
+            return InstallPipelineOutcome::Failed("Invalid mod id.".to_string());
+        }
+        if !unique_part_ids.contains(&part_id.as_str()) {
+            unique_part_ids.push(part_id.as_str());
+        }
+    }
+
+    let Some(build) = current_build else {
+        return InstallPipelineOutcome::Failed(NO_GAME_BUILD_MESSAGE.to_string());
+    };
+
+    if !is_catalogue_within_30_days(&catalogue.generated_at, now_unix_secs) {
+        return InstallPipelineOutcome::Failed(STALE_CATALOGUE_MESSAGE.to_string());
+    }
+
+    let Some(pack) = catalogue.listings.iter().find(|entry| entry.id == pack_id) else {
+        return InstallPipelineOutcome::Failed("That pack isn't in the mods list.".to_string());
+    };
+    if pack.kind != ListingKind::Pack || pack.parts.is_empty() {
+        return InstallPipelineOutcome::Failed(
+            "Only multi-part packs can be installed here.".to_string(),
+        );
+    }
+
+    for part_id in &unique_part_ids {
+        if !pack.parts.iter().any(|part| part.mod_id == *part_id) {
+            return InstallPipelineOutcome::Failed(
+                "One of the requested mods is not part of this pack.".to_string(),
+            );
+        }
+    }
+
+    if is_game_running() {
+        return InstallPipelineOutcome::GameRunning;
+    }
+
+    let mods_dir = mods_dir_for(data_dir);
+    if let Err(reason) =
+        ensure_not_reparse_point(data_dir).and_then(|()| ensure_not_reparse_point(&mods_dir))
+    {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+    let disk_mods = match scan_mods_dir(&mods_dir) {
+        Ok(list) => list,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+
+    for required_part in pack.parts.iter().filter(|part| part.required) {
+        let in_request = unique_part_ids.contains(&required_part.mod_id.as_str());
+        let already_installed = disk_mods
+            .iter()
+            .any(|entry| entry.manifest.id == required_part.mod_id);
+        if !in_request && !already_installed {
+            return InstallPipelineOutcome::Failed(
+                "Every required part of this pack must be included.".to_string(),
+            );
+        }
+    }
+
+    let saved = state::load_state(state_dir);
+    let mut all_scanned = true;
+    let mut needed_parts: Vec<(&str, String)> = Vec::new();
+
+    for part_id in &unique_part_ids {
+        let Some(part_listing) = catalogue
+            .listings
+            .iter()
+            .find(|entry| entry.id == *part_id && entry.kind == ListingKind::Mod)
+        else {
+            return InstallPipelineOutcome::Failed(
+                "One of the mods in this pack isn't in the mods list.".to_string(),
+            );
+        };
+        let target_version =
+            match select_version(part_listing, None, build, &saved.never_install_hashes) {
+                Ok(version) => version,
+                Err(reason) => return InstallPipelineOutcome::Failed(reason),
+            };
+
+        if let Some(installed) = disk_mods.iter().find(|entry| {
+            entry.manifest.id == *part_id && entry.manifest.version == target_version.version
+        }) {
+            all_scanned &= is_scanned_clean(installed, &saved);
+        } else {
+            needed_parts.push((*part_id, target_version.version.clone()));
+        }
+    }
+
+    if needed_parts.is_empty() {
+        on_progress(InstallProgressEvent {
+            mod_id: pack_id.to_string(),
+            stage: InstallStage::Installing,
+            percent: 100,
+        });
+        return InstallPipelineOutcome::Installed {
+            scanned: all_scanned,
+            defender_notice: None,
+        };
+    }
+
+    let total_parts = needed_parts.len();
+    let mut first_defender_notice: Option<String> = None;
+
+    for (idx, (part_id, target_version)) in needed_parts.iter().enumerate() {
+        if is_cancelled(cancel_flag) {
+            return InstallPipelineOutcome::Cancelled;
+        }
+
+        let outcome = install_mod_into_dirs_cancellable(
+            data_dir,
+            state_dir,
+            catalogue,
+            now_unix_secs,
+            Some(build),
+            part_id,
+            Some(target_version.as_str()),
+            scan_enabled,
+            host_policy,
+            cancel_flag,
+            &is_game_running,
+            Arc::clone(&defender_scanner),
+            |event| {
+                let stage = event.stage;
+                let part_progress: usize = match stage {
+                    InstallStage::Downloading => (usize::from(event.percent) * 85) / 100,
+                    InstallStage::Verifying => 90,
+                    InstallStage::Scanning => 95,
+                    InstallStage::Installing => 100,
+                };
+                let pack_percent = ((idx * 100 + part_progress) / total_parts).min(100) as u8;
+                on_progress(event);
+                on_progress(InstallProgressEvent {
+                    mod_id: pack_id.to_string(),
+                    stage,
+                    percent: pack_percent,
+                });
+            },
+        )
+        .await;
+
+        match outcome {
+            InstallPipelineOutcome::Installed {
+                scanned,
+                defender_notice,
+            } => {
+                all_scanned &= scanned;
+                if first_defender_notice.is_none() {
+                    first_defender_notice = defender_notice;
+                }
+            }
+            InstallPipelineOutcome::GameRunning => return InstallPipelineOutcome::GameRunning,
+            InstallPipelineOutcome::Cancelled => return InstallPipelineOutcome::Cancelled,
+            InstallPipelineOutcome::Failed(reason) => {
+                return InstallPipelineOutcome::Failed(reason);
+            }
+        }
+    }
+
+    InstallPipelineOutcome::Installed {
+        scanned: all_scanned,
+        defender_notice: first_defender_notice,
     }
 }
 

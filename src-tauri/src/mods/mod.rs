@@ -12,6 +12,7 @@ pub mod scanner;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
@@ -22,6 +23,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::catalogue::is_valid_mod_id;
@@ -203,6 +205,15 @@ pub struct DefenderPreference {
     pub enabled: bool,
 }
 
+/// Saved auto-update preferences (FIRST-BUILD-SPEC F6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreferences {
+    pub auto_update_enabled: bool,
+    pub per_mod_overrides: BTreeMap<String, bool>,
+    pub save_version_warning: bool,
+}
+
 /// Outcome of asking `War of the Worlds.exe` to close cleanly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
@@ -212,7 +223,7 @@ pub enum CloseGameResult {
     StillRunning { reason: String },
 }
 
-fn is_scanned_clean(disk_mod: &DiskMod, saved: &LauncherState) -> bool {
+pub(super) fn is_scanned_clean(disk_mod: &DiskMod, saved: &LauncherState) -> bool {
     if disk_mod.is_folder {
         return false;
     }
@@ -283,10 +294,69 @@ pub fn build_installed_snapshot(
     })
 }
 
+/// Restores any recently updated mod once if the game dropped it from
+/// `profile.json` after re-importing the replaced `.wotwmod` (FIRST-BUILD-SPEC F6).
+///
+/// Never runs while the game is running and never switches any mod off.
+pub fn reconcile_keep_enabled_in_dir(
+    data_dir: &Path,
+    state_dir: &Path,
+    game_running: bool,
+) -> Result<(), String> {
+    if game_running {
+        return Ok(());
+    }
+
+    let mut saved = state::load_state(state_dir);
+    if saved.keep_enabled_after_update.is_empty() {
+        return Ok(());
+    }
+
+    let mods_dir = mods_dir_for(data_dir);
+    let profile_path = profile_path_for(data_dir);
+    let disk_mods = scan_mods_dir(&mods_dir)?;
+    let manifests: Vec<_> = disk_mods.iter().map(|m| m.manifest.clone()).collect();
+    let mut profile = read_profile(&profile_path)?;
+
+    let mut profile_changed = false;
+    let mut to_remove: Vec<String> = Vec::new();
+
+    for (mod_id, expected_version) in &saved.keep_enabled_after_update {
+        match manifests.iter().find(|manifest| manifest.id == *mod_id) {
+            Some(manifest) if manifest.version == *expected_version => {
+                if !profile.is_enabled(mod_id) {
+                    apply_set_enabled(&mut profile, manifest, true, &manifests);
+                    profile_changed = true;
+                    to_remove.push(mod_id.clone());
+                }
+            }
+            _ => {
+                to_remove.push(mod_id.clone());
+            }
+        }
+    }
+
+    if profile_changed {
+        write_profile(&profile_path, &profile)?;
+    }
+
+    if !to_remove.is_empty() {
+        for mod_id in to_remove {
+            saved.keep_enabled_after_update.remove(&mod_id);
+        }
+        state::save_state(state_dir, &saved)?;
+    }
+
+    Ok(())
+}
+
 /// Toggles an installed mod on or off in `WotWMods\profile.json`.
+///
+/// Explicitly turning a mod off clears any pending `keep_enabled_after_update`
+/// restore marker so Redline never fights the player's own choice.
 pub fn set_mod_enabled_in_dir(
     data_dir: &Path,
-    saved: &LauncherState,
+    state_dir: &Path,
     mod_id: &str,
     enabled: bool,
     game_running: bool,
@@ -294,8 +364,9 @@ pub fn set_mod_enabled_in_dir(
     if !is_valid_mod_id(mod_id) {
         return Err("Invalid mod id.".to_string());
     }
+    let mut saved = state::load_state(state_dir);
     if game_running {
-        let snapshot = build_installed_snapshot(data_dir, saved, true)?;
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
         return Ok(ModActionResult::GameRunning { snapshot });
     }
 
@@ -304,7 +375,7 @@ pub fn set_mod_enabled_in_dir(
     let disk_mods = scan_mods_dir(&mods_dir)?;
     let manifests: Vec<_> = disk_mods.iter().map(|m| m.manifest.clone()).collect();
     let Some(target) = manifests.iter().find(|m| m.id == mod_id) else {
-        let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
         return Ok(ModActionResult::Error {
             reason: "That mod is no longer installed.".to_string(),
             snapshot,
@@ -314,33 +385,120 @@ pub fn set_mod_enabled_in_dir(
     let mut profile = match read_profile(&profile_path) {
         Ok(profile) => profile,
         Err(reason) => {
-            let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
             return Ok(ModActionResult::Error { reason, snapshot });
         }
     };
 
     apply_set_enabled(&mut profile, target, enabled, &manifests);
     if let Err(reason) = write_profile(&profile_path, &profile) {
-        let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
         return Ok(ModActionResult::Error { reason, snapshot });
     }
 
-    let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+    if !enabled && saved.keep_enabled_after_update.remove(mod_id).is_some() {
+        let _ = state::save_state(state_dir, &saved);
+    }
+
+    let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+    Ok(ModActionResult::Ok { snapshot })
+}
+
+/// Toggles multiple installed mods on or off in a single atomic `profile.json` write.
+pub fn set_mods_enabled_in_dir(
+    data_dir: &Path,
+    state_dir: &Path,
+    mod_ids: &[String],
+    enabled: bool,
+    game_running: bool,
+) -> Result<ModActionResult, String> {
+    for mod_id in mod_ids {
+        if !is_valid_mod_id(mod_id) {
+            return Err("Invalid mod id.".to_string());
+        }
+    }
+    let mut saved = state::load_state(state_dir);
+    if mod_ids.is_empty() {
+        let snapshot = build_installed_snapshot(data_dir, &saved, game_running)?;
+        return Ok(ModActionResult::Ok { snapshot });
+    }
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
+        return Ok(ModActionResult::GameRunning { snapshot });
+    }
+
+    let mods_dir = mods_dir_for(data_dir);
+    let profile_path = profile_path_for(data_dir);
+    let disk_mods = scan_mods_dir(&mods_dir)?;
+    let manifests: Vec<_> = disk_mods.iter().map(|m| m.manifest.clone()).collect();
+
+    let mut profile = match read_profile(&profile_path) {
+        Ok(profile) => profile,
+        Err(reason) => {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error { reason, snapshot });
+        }
+    };
+
+    let mut any_applied = false;
+    for mod_id in mod_ids {
+        if let Some(target) = manifests.iter().find(|m| m.id == *mod_id) {
+            apply_set_enabled(&mut profile, target, enabled, &manifests);
+            any_applied = true;
+        }
+    }
+
+    if any_applied && let Err(reason) = write_profile(&profile_path, &profile) {
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+        return Ok(ModActionResult::Error { reason, snapshot });
+    }
+
+    if !enabled {
+        let mut state_changed = false;
+        for mod_id in mod_ids {
+            if saved.keep_enabled_after_update.remove(mod_id).is_some() {
+                state_changed = true;
+            }
+        }
+        if state_changed {
+            let _ = state::save_state(state_dir, &saved);
+        }
+    }
+
+    let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
     Ok(ModActionResult::Ok { snapshot })
 }
 
 /// Disables `mod_id` in `profile.json`, deletes its `.wotwmod` archive or
-/// unpacked folder from `Mods\`, and clears its scan record from `state.json`.
+/// unpacked folder from `Mods\`, and clears its scan and restore records from `state.json`.
 pub fn remove_mod_in_dir(
     data_dir: &Path,
     state_dir: &Path,
     mod_id: &str,
     game_running: bool,
 ) -> Result<ModActionResult, String> {
-    if !is_valid_mod_id(mod_id) {
-        return Err("Invalid mod id.".to_string());
+    remove_mods_in_dir(data_dir, state_dir, &[mod_id.to_string()], game_running)
+}
+
+/// Disables every mod in `mod_ids` in a single atomic `profile.json` write,
+/// deletes their `.wotwmod` archives or unpacked folders from `Mods\`, and
+/// clears their scan and restore records from `state.json`.
+pub fn remove_mods_in_dir(
+    data_dir: &Path,
+    state_dir: &Path,
+    mod_ids: &[String],
+    game_running: bool,
+) -> Result<ModActionResult, String> {
+    for mod_id in mod_ids {
+        if !is_valid_mod_id(mod_id) {
+            return Err("Invalid mod id.".to_string());
+        }
     }
     let saved = state::load_state(state_dir);
+    if mod_ids.is_empty() {
+        let snapshot = build_installed_snapshot(data_dir, &saved, game_running)?;
+        return Ok(ModActionResult::Ok { snapshot });
+    }
     if game_running {
         let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
         return Ok(ModActionResult::GameRunning { snapshot });
@@ -351,10 +509,11 @@ pub fn remove_mod_in_dir(
     ensure_not_reparse_point(data_dir)?;
     ensure_not_reparse_point(&mods_dir)?;
 
+    let target_ids: BTreeSet<&str> = mod_ids.iter().map(String::as_str).collect();
     let disk_mods = scan_mods_dir(&mods_dir)?;
     let targets: Vec<_> = disk_mods
         .into_iter()
-        .filter(|entry| entry.manifest.id == mod_id)
+        .filter(|entry| target_ids.contains(entry.manifest.id.as_str()))
         .collect();
 
     for target in &targets {
@@ -374,7 +533,7 @@ pub fn remove_mod_in_dir(
         } else {
             read_manifest_from_archive(&target.path).map(|m| m.id)
         };
-        if verified_id.as_deref() != Ok(mod_id) {
+        if verified_id.as_deref() != Ok(target.manifest.id.as_str()) {
             let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
             return Ok(ModActionResult::Error {
                 reason: "The mod file changed on disk. Nothing was removed.".to_string(),
@@ -391,9 +550,11 @@ pub fn remove_mod_in_dir(
         }
     };
 
-    let was_enabled = profile.is_enabled(mod_id);
-    if was_enabled {
-        apply_disable_id(&mut profile, mod_id);
+    let any_enabled = target_ids.iter().any(|id| profile.is_enabled(id));
+    if any_enabled {
+        for mod_id in &target_ids {
+            apply_disable_id(&mut profile, mod_id);
+        }
         if let Err(reason) = write_profile(&profile_path, &profile) {
             let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
             return Ok(ModActionResult::Error { reason, snapshot });
@@ -416,7 +577,20 @@ pub fn remove_mod_in_dir(
     }
 
     let mut updated_state = state::load_state(state_dir);
-    if updated_state.scanned_mods.remove(mod_id).is_some() {
+    let mut state_changed = false;
+    for mod_id in &target_ids {
+        if updated_state.scanned_mods.remove(*mod_id).is_some() {
+            state_changed = true;
+        }
+        if updated_state
+            .keep_enabled_after_update
+            .remove(*mod_id)
+            .is_some()
+        {
+            state_changed = true;
+        }
+    }
+    if state_changed {
         let _ = state::save_state(state_dir, &updated_state);
     }
 

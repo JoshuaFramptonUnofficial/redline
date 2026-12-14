@@ -1,0 +1,259 @@
+import { describe, expect, it } from "vitest";
+import type { InstalledModInfo } from "@/bridge/types";
+import type {
+  CatalogueListing,
+  CatalogueVersion,
+  NewsPost,
+} from "@/catalogue/types";
+import type { DownloadCountsMap } from "@/screens/browse/catalogue-logic";
+import { buildInstalledModEntries } from "@/screens/my-mods/my-mods-logic";
+import {
+  formatCatalogueAge,
+  formatOfflineHoverText,
+  isCatalogueExpiredForDownloads,
+  selectHomeNews,
+  selectHomeTrending,
+  selectHomeYourMods,
+} from "./home-logic";
+
+const BUILD = 27174492;
+
+function makeVersion(
+  overrides: Partial<CatalogueVersion> = {},
+): CatalogueVersion {
+  return {
+    version: "1.0.0",
+    gameBuild: BUILD,
+    date: "2026-12-01",
+    notes: "Release notes",
+    bundleSha256: "a".repeat(64),
+    sizeBytes: 1024 * 1024,
+    fileUrl: "https://files.wotwmods.download/mods/example/1.0.0.wotwmod",
+    fallbackUrl: null,
+    pulled: null,
+    notWorkingOn: [],
+    ...overrides,
+  };
+}
+
+function makeListing(
+  overrides: Partial<CatalogueListing> = {},
+): CatalogueListing {
+  return {
+    id: "example.mod",
+    kind: "mod",
+    category: "creature",
+    title: "Example Mod",
+    creator: "Creator",
+    description: "Description",
+    coOwners: [],
+    screenshots: ["https://files.wotwmods.download/pics/example.mod/1.webp"],
+    parts: [],
+    addons: [],
+    donationLink: null,
+    brokenForBuilds: [],
+    versions: [makeVersion()],
+    ...overrides,
+  };
+}
+
+function makeInstalled(
+  overrides: Partial<InstalledModInfo> = {},
+): InstalledModInfo {
+  return {
+    id: "example.mod",
+    displayName: "Example Mod",
+    version: "1.0.0",
+    author: "Creator",
+    slot: "creature",
+    enabled: false,
+    scanned: true,
+    sizeBytes: 4096,
+    isFolder: false,
+    ...overrides,
+  };
+}
+
+function makePost(overrides: Partial<NewsPost> = {}): NewsPost {
+  return {
+    id: "post-1",
+    title: "Update",
+    date: "2026-12-01",
+    picture: "https://files.wotwmods.download/pics/news/1.webp",
+    body: "Plain text update body.",
+    ...overrides,
+  };
+}
+
+describe("selectHomeYourMods", () => {
+  it("preserves favourites-first order and caps the shelf to 5 entries by default", () => {
+    const listings = [
+      makeListing({ id: "mod.a", title: "Alpha" }),
+      makeListing({ id: "mod.b", title: "Bravo" }),
+      makeListing({ id: "mod.c", title: "Charlie" }),
+      makeListing({ id: "mod.d", title: "Delta" }),
+      makeListing({ id: "mod.e", title: "Echo" }),
+      makeListing({ id: "mod.z", title: "Zeta" }),
+      makeListing({ id: "mod.y", title: "Yankee" }),
+    ];
+    const mods = listings.map((listing) => makeInstalled({ id: listing.id }));
+    const entries = buildInstalledModEntries({
+      mods,
+      listings,
+      gameBuild: BUILD,
+      favourites: new Set(["mod.z", "mod.y"]),
+    });
+
+    const selected = selectHomeYourMods(entries);
+    expect(selected.map((entry) => entry.id)).toEqual([
+      "mod.y",
+      "mod.z",
+      "mod.a",
+      "mod.b",
+      "mod.c",
+    ]);
+
+    expect(selectHomeYourMods(entries, 2).map((entry) => entry.id)).toEqual([
+      "mod.y",
+      "mod.z",
+    ]);
+    expect(selectHomeYourMods([], 5)).toEqual([]);
+    expect(selectHomeYourMods(entries, 0)).toEqual([]);
+  });
+});
+
+describe("selectHomeNews", () => {
+  it("sorts newest-first by date, preserves original order on ties, and caps at 6 by default", () => {
+    const posts: NewsPost[] = [
+      makePost({ id: "old", date: "2026-10-01" }),
+      makePost({ id: "tie-first", date: "2026-12-10" }),
+      makePost({ id: "newest", date: "2026-12-14T10:00:00Z" }),
+      makePost({ id: "tie-second", date: "2026-12-10" }),
+      makePost({ id: "mid-1", date: "2026-11-20" }),
+      makePost({ id: "mid-2", date: "2026-11-15" }),
+      makePost({ id: "mid-3", date: "2026-11-10" }),
+    ];
+
+    const selected = selectHomeNews(posts);
+    expect(selected.map((post) => post.id)).toEqual([
+      "newest",
+      "tie-first",
+      "tie-second",
+      "mid-1",
+      "mid-2",
+      "mid-3",
+    ]);
+
+    expect(selectHomeNews(posts, 3).map((post) => post.id)).toEqual([
+      "newest",
+      "tie-first",
+      "tie-second",
+    ]);
+    expect(selectHomeNews([])).toEqual([]);
+  });
+});
+
+describe("selectHomeTrending", () => {
+  it("hides brokenForBuilds, needsNewerGame, and marked listings, and sorts Popular vs Downloads without reordering favourites", () => {
+    const listings: CatalogueListing[] = [
+      makeListing({
+        id: "mod.broken",
+        title: "Broken Build",
+        brokenForBuilds: [BUILD],
+        versions: [makeVersion({ date: "2026-12-14" })],
+      }),
+      makeListing({
+        id: "mod.future",
+        title: "Future Build",
+        versions: [makeVersion({ gameBuild: BUILD + 100, date: "2026-12-14" })],
+      }),
+      makeListing({
+        id: "mod.marked",
+        title: "Marked Broken",
+        versions: [
+          makeVersion({ notWorkingOn: [BUILD], date: "2026-12-14" }),
+        ],
+      }),
+      makeListing({
+        id: "mod.steady",
+        title: "Steady Hit",
+        versions: [makeVersion({ date: "2026-11-01" })],
+      }),
+      makeListing({
+        id: "mod.rising",
+        title: "Rising Star",
+        versions: [makeVersion({ date: "2026-12-05" })],
+      }),
+      makeListing({
+        id: "mod.classic",
+        title: "Classic Pack",
+        versions: [makeVersion({ date: "2026-10-01" })],
+      }),
+      makeListing({
+        id: "mod.fresh",
+        title: "Fresh Release",
+        versions: [makeVersion({ date: "2026-12-12" })],
+      }),
+      makeListing({
+        id: "mod.alpha-tie",
+        title: "Alpha Tie",
+        versions: [makeVersion({ date: "2026-12-12" })],
+      }),
+    ];
+
+    const counts: DownloadCountsMap = {
+      "mod.broken": { total: 99_999, recent7d: 9_999 },
+      "mod.future": { total: 88_888, recent7d: 8_888 },
+      "mod.marked": { total: 77_777, recent7d: 7_777 },
+      "mod.steady": { total: 5_000, recent7d: 200 },
+      "mod.rising": { total: 800, recent7d: 650 },
+      "mod.classic": { total: 12_000, recent7d: 50 },
+    };
+
+    const favourites = new Set(["mod.classic"]);
+
+    const popular = selectHomeTrending(listings, {
+      gameBuild: BUILD,
+      sort: "popular",
+      downloadCounts: counts,
+      favourites,
+    });
+    expect(popular.map((item) => item.listing.id)).toEqual([
+      "mod.rising",
+      "mod.steady",
+      "mod.classic",
+      "mod.alpha-tie",
+    ]);
+    // Favourites flag is preserved for the tile heart without promoting it to slot 0.
+    expect(popular[0].favourite).toBe(false);
+    expect(popular[2].favourite).toBe(true);
+
+    const byDownloads = selectHomeTrending(listings, {
+      gameBuild: BUILD,
+      sort: "downloads",
+      downloadCounts: counts,
+      favourites,
+    });
+    expect(byDownloads.map((item) => item.listing.id)).toEqual([
+      "mod.classic",
+      "mod.steady",
+      "mod.rising",
+      "mod.alpha-tie",
+    ]);
+  });
+
+  it("re-exports catalogue age and offline hover helpers cleanly", () => {
+    const now = new Date("2026-12-14T12:00:00Z");
+    expect(formatCatalogueAge("2026-12-11T12:00:00Z", now)).toBe("3 days old");
+    expect(isCatalogueExpiredForDownloads("2026-11-10T12:00:00Z", now)).toBe(
+      true,
+    );
+    const hover = formatOfflineHoverText({
+      networkOffline: true,
+      generatedAt: "2026-12-11T12:00:00Z",
+      now,
+    });
+    expect(hover).toBe("Offline · mods list is 3 days old.");
+    expect(hover.length).toBeLessThanOrEqual(75);
+  });
+});

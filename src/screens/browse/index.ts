@@ -3,8 +3,11 @@ export {
   APPROVED_IMAGE_ORIGIN,
   DEFAULT_BROWSE_FILTERS,
   filterAndSortListings,
+  formatCatalogueAge,
+  formatOfflineHoverText,
   hasActiveFilters,
   isApprovedImageUrl,
+  isCatalogueExpiredForDownloads,
   isCatalogueStale,
   isVersionDownloadableOnBuild,
   resolveListingAvailability,
@@ -15,6 +18,7 @@ export {
   type DownloadCountsMap,
   type FilterListingsOptions,
   type ListingAvailability,
+  type OfflineHoverTextOptions,
   type ResolvedBrowseListing,
 } from "./catalogue-logic";
 export { resolvePictureUrl, resolvePictureUrls } from "./dev-pictures";

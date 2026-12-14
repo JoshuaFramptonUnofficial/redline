@@ -42,6 +42,8 @@ export interface FrameDemo {
   notice: "none" | "info" | "warning" | "critical";
   offline: boolean;
   playReady: boolean;
+  playRunning: boolean;
+  playWarning: boolean;
   glass: boolean;
   pushed: boolean;
 }
@@ -251,6 +253,20 @@ export function PartsPage({ demo, onDemoChange, className }: PartsPageProps) {
               checked={demo.playReady}
               onChange={(playReady) => change({ playReady })}
               label="Play ready"
+            />
+          </Setting>
+          <Setting label="Game running">
+            <Switch
+              checked={demo.playRunning}
+              onChange={(playRunning) => change({ playRunning })}
+              label="Game running"
+            />
+          </Setting>
+          <Setting label="Play warning">
+            <Switch
+              checked={demo.playWarning}
+              onChange={(playWarning) => change({ playWarning })}
+              label="Play warning"
             />
           </Setting>
           <Setting label="Frosted glass">

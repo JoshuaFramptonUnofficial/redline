@@ -3,7 +3,10 @@ import { kindLabel } from "./kinds";
 
 export const APPROVED_IMAGE_ORIGIN = "https://files.wotwmods.download";
 
-const HOURS_MS = 60 * 60 * 1000;
+const MINUTES_MS = 60 * 1000;
+const HOURS_MS = 60 * MINUTES_MS;
+const DAYS_MS = 24 * HOURS_MS;
+const MAX_HOVER_TEXT_LENGTH = 75;
 
 /** Accepts only HTTPS image URLs served from the approved catalogue host. */
 export function isApprovedImageUrl(url: string): boolean {
@@ -34,6 +37,98 @@ export function isCatalogueStale(
   if (!Number.isFinite(nowMs)) return true;
 
   return nowMs - generatedMs > maxAgeHours * HOURS_MS;
+}
+
+/** True when `generatedAt` is unparseable or older than 30 days (downloads must wait, F8). */
+export function isCatalogueExpiredForDownloads(
+  generatedAt: string,
+  now: Date = new Date(),
+): boolean {
+  return isCatalogueStale(generatedAt, now, 30 * 24);
+}
+
+/** Formats catalogue age in concise plain words (e.g. `"just now"`, `"3 hours old"`, `"2 days old"`). */
+export function formatCatalogueAge(
+  generatedAt: string,
+  now: Date = new Date(),
+): string {
+  const generatedMs = Date.parse(generatedAt);
+  const nowMs = now.getTime();
+  if (!Number.isFinite(generatedMs) || !Number.isFinite(nowMs)) {
+    return "unknown age";
+  }
+
+  const diffMs = Math.max(0, nowMs - generatedMs);
+  if (diffMs < MINUTES_MS) return "just now";
+
+  const minutes = Math.floor(diffMs / MINUTES_MS);
+  if (minutes < 60) {
+    return minutes === 1 ? "1 minute old" : `${minutes} minutes old`;
+  }
+
+  const hours = Math.floor(diffMs / HOURS_MS);
+  if (hours < 24) {
+    return hours === 1 ? "1 hour old" : `${hours} hours old`;
+  }
+
+  const days = Math.floor(diffMs / DAYS_MS);
+  return days === 1 ? "1 day old" : `${days} days old`;
+}
+
+export interface OfflineHoverTextOptions {
+  networkOffline: boolean;
+  generatedAt?: string | null;
+  expiredForDownloads?: boolean;
+  now?: Date;
+}
+
+/**
+ * Produces one plain sentence (always <= 75 chars) describing offline or stale
+ * catalogue status for the title bar `CloudOff` hover and quiet refresh bars.
+ */
+export function formatOfflineHoverText({
+  networkOffline,
+  generatedAt,
+  expiredForDownloads,
+  now = new Date(),
+}: OfflineHoverTextOptions): string {
+  const hasValidDate =
+    typeof generatedAt === "string" &&
+    generatedAt.trim().length > 0 &&
+    Number.isFinite(Date.parse(generatedAt));
+
+  const expired =
+    Boolean(expiredForDownloads) ||
+    (hasValidDate && isCatalogueExpiredForDownloads(generatedAt!, now));
+
+  const age = hasValidDate ? formatCatalogueAge(generatedAt!, now) : null;
+
+  let text: string;
+  if (expired) {
+    text = networkOffline
+      ? "Offline · mods list is over 30 days old. Refresh to download."
+      : "Mods list is over 30 days old. Refresh to download.";
+  } else if (networkOffline) {
+    if (age && age !== "just now") {
+      text = `Offline · mods list is ${age}.`;
+    } else if (age === "just now") {
+      text = "Offline · mods list updated just now.";
+    } else {
+      text = "Offline. Showing cached mods list.";
+    }
+  } else if (age && age !== "just now") {
+    text = `Mods list is ${age}. Refresh for updates.`;
+  } else {
+    text = "Showing cached mods list. Refresh for updates.";
+  }
+
+  if (text.length <= MAX_HOVER_TEXT_LENGTH) {
+    return text;
+  }
+
+  return networkOffline
+    ? "Offline. Showing cached mods list."
+    : "Mods list is over 30 days old. Refresh to download.";
 }
 
 /**

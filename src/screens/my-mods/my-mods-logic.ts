@@ -141,6 +141,7 @@ export function resolveInstalledVersionMarks(
 
 export interface InstalledModEntry {
   id: string;
+  /** Disk mod info (for a grouped pack tile, the first installed part's info). */
   installed: InstalledModInfo;
   /** Exact ID catalogue match, if this mod's ID is in the signed catalogue. */
   listing: CatalogueListing | null;
@@ -151,6 +152,12 @@ export interface InstalledModEntry {
   picture: string;
   version: string;
   kind: ListingKind;
+  /** True when this entry represents a grouped multi-part pack tile. */
+  isPack: boolean;
+  /** Installed part IDs covered by this pack (empty for non-pack entries). */
+  installedPartIds: string[];
+  /** Installed part IDs with a compatible unmarked update waiting (empty for non-pack entries). */
+  updatablePartIds: string[];
   updateWaiting: boolean;
   recommendedVersion: string | null;
   marked: boolean;
@@ -160,6 +167,199 @@ export interface InstalledModEntry {
   enabled: boolean;
   installingPercent: number | null;
   duplicate: boolean;
+}
+
+export interface PackInstalledState {
+  installed: boolean;
+  installedPartIds: string[];
+  enabled: boolean;
+  allEnabled: boolean;
+  anyEnabled: boolean;
+  scanned: boolean;
+  updateWaiting: boolean;
+  updatablePartIds: string[];
+  marked: boolean;
+  needsNewerGame: boolean;
+  version: string;
+  installingPercent: number | null;
+}
+
+/**
+ * True when a pack listing has all of its `required` parts installed on disk
+ * (or at least one part installed when the pack has zero required parts).
+ */
+export function isPackInstalled(
+  pack: CatalogueListing,
+  installedById: ReadonlyMap<string, InstalledModInfo>,
+): boolean {
+  if (pack.kind !== "pack" || pack.parts.length === 0) return false;
+  const requiredParts = pack.parts.filter((part) => part.required);
+  if (requiredParts.length > 0) {
+    return requiredParts.every((part) => installedById.has(part.modId));
+  }
+  return pack.parts.some((part) => installedById.has(part.modId));
+}
+
+/**
+ * Resolves the rolled-up installed state of a multi-part pack from its installed
+ * parts on disk and the signed catalogue (FIRST-BUILD-SPEC F2, F4, §4.3).
+ */
+export function resolvePackInstalledState(
+  pack: CatalogueListing,
+  allListings: readonly CatalogueListing[],
+  installedById: ReadonlyMap<string, InstalledModInfo>,
+  gameBuild: number | null,
+  installing?: Readonly<Record<string, InstallProgressEvent>>,
+): PackInstalledState {
+  const installed = isPackInstalled(pack, installedById);
+
+  const seenParts = new Set<string>();
+  const installedPartIds: string[] = [];
+  for (const part of pack.parts) {
+    if (seenParts.has(part.modId)) continue;
+    seenParts.add(part.modId);
+    if (installedById.has(part.modId)) {
+      installedPartIds.push(part.modId);
+    }
+  }
+
+  const listingById = new Map<string, CatalogueListing>();
+  for (const item of allListings) {
+    listingById.set(item.id, item);
+  }
+
+  const allEnabled =
+    installedPartIds.length > 0 &&
+    installedPartIds.every((id) => installedById.get(id)?.enabled === true);
+  const anyEnabled = installedPartIds.some(
+    (id) => installedById.get(id)?.enabled === true,
+  );
+  // Green Defender shield only when EVERY installed part passed clean on this PC (F2).
+  const scanned =
+    installedPartIds.length > 0 &&
+    installedPartIds.every((id) => installedById.get(id)?.scanned === true);
+
+  const updatablePartIds: string[] = [];
+  let marked = false;
+  let needsNewerGame = false;
+
+  for (const partId of installedPartIds) {
+    const partMod = installedById.get(partId);
+    if (!partMod) continue;
+    const partListing = listingById.get(partId) ?? null;
+
+    const updateStatus = resolveInstalledUpdate(
+      partMod.version,
+      partListing,
+      gameBuild,
+      allListings,
+    );
+    if (updateStatus.updateWaiting) {
+      updatablePartIds.push(partId);
+    }
+
+    const partMarks = resolveInstalledVersionMarks(
+      partMod.version,
+      partListing,
+      gameBuild,
+    );
+    if (partMarks.marked) marked = true;
+    if (partMarks.needsNewerGame) needsNewerGame = true;
+  }
+
+  const packAvailability = resolveListingAvailability(pack, gameBuild, allListings);
+  const sortedPackVersions = sortVersionsNewestFirst(pack.versions);
+  const version =
+    packAvailability.recommendedVersion?.version ??
+    packAvailability.latestVersion?.version ??
+    sortedPackVersions[0]?.version ??
+    "";
+
+  let installingPercent: number | null = installing?.[pack.id]?.percent ?? null;
+  if (installingPercent === null && installing) {
+    for (const part of pack.parts) {
+      const partProgress = installing[part.modId];
+      if (partProgress !== undefined) {
+        installingPercent = partProgress.percent;
+        break;
+      }
+    }
+  }
+
+  return {
+    installed,
+    installedPartIds,
+    enabled: allEnabled,
+    allEnabled,
+    anyEnabled,
+    scanned,
+    updateWaiting: updatablePartIds.length > 0,
+    updatablePartIds,
+    marked,
+    needsNewerGame,
+    version,
+    installingPercent,
+  };
+}
+
+/**
+ * Finds every OTHER installed pack that requires at least one mod in `targetModIds`,
+ * used for the shared-part confirmation dialog (DESIGN-LANGUAGE §7 #6, F4).
+ */
+export function findAffectedInstalledPacks(
+  targetModIds: readonly string[],
+  allListings: readonly CatalogueListing[],
+  installedById: ReadonlyMap<string, InstalledModInfo>,
+  excludingPackId?: string,
+): CatalogueListing[] {
+  const targetSet = new Set(targetModIds);
+  if (targetSet.size === 0) return [];
+
+  const affected: CatalogueListing[] = [];
+  for (const listing of allListings) {
+    if (listing.kind !== "pack") continue;
+    if (excludingPackId !== undefined && listing.id === excludingPackId) continue;
+    if (!isPackInstalled(listing, installedById)) continue;
+    if (listing.parts.some((part) => part.required && targetSet.has(part.modId))) {
+      affected.push(listing);
+    }
+  }
+
+  affected.sort((a, b) => {
+    const titleDiff = a.title.localeCompare(b.title, undefined, {
+      sensitivity: "base",
+    });
+    return titleDiff !== 0 ? titleDiff : a.id.localeCompare(b.id);
+  });
+
+  return affected;
+}
+
+/**
+ * True when any currently enabled installed mod has its installed version marked
+ * `notWorkingOn` for `gameBuild` (drives the Play disc amber warning badge, §8).
+ */
+export function hasEnabledMarkedMod(
+  installedMods: readonly InstalledModInfo[],
+  allListings: readonly CatalogueListing[],
+  gameBuild: number | null,
+): boolean {
+  if (gameBuild === null) return false;
+
+  const listingById = new Map<string, CatalogueListing>();
+  for (const listing of allListings) {
+    listingById.set(listing.id, listing);
+  }
+
+  for (const mod of installedMods) {
+    if (!mod.enabled) continue;
+    const listing = listingById.get(mod.id) ?? null;
+    if (resolveInstalledVersionMarks(mod.version, listing, gameBuild).marked) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function normalizeMatchText(text: string): string {
@@ -204,9 +404,10 @@ export interface BuildInstalledModEntriesOptions {
 }
 
 /**
- * Merges installed disk mods with catalogue metadata and sorts with favourites
- * pinned first, then alphabetically by title (case-insensitive, tie-break by id).
- * Deliberately never sorts by `enabled` so toggling a switch never moves a tile.
+ * Merges installed disk mods with catalogue metadata, groups installed multi-part
+ * packs into one tile (hiding their covered parts from the top-level gallery), and
+ * sorts with favourites pinned first, then alphabetically by title (case-insensitive,
+ * tie-break by id). Deliberately never sorts by `enabled` so toggling never jumps.
  */
 export function buildInstalledModEntries({
   mods,
@@ -221,9 +422,67 @@ export function buildInstalledModEntries({
     listingById.set(listing.id, listing);
   }
 
-  const duplicateSet = new Set(duplicateIds);
+  const installedById = new Map<string, InstalledModInfo>();
+  for (const mod of mods) {
+    installedById.set(mod.id, mod);
+  }
 
-  const entries: InstalledModEntry[] = mods.map((installed) => {
+  const duplicateSet = new Set(duplicateIds);
+  const coveredByInstalledPack = new Set<string>();
+  const packEntryIds = new Set<string>();
+  const entries: InstalledModEntry[] = [];
+
+  for (const listing of listings) {
+    if (listing.kind !== "pack") continue;
+    const packState = resolvePackInstalledState(
+      listing,
+      listings,
+      installedById,
+      gameBuild,
+      installing,
+    );
+    if (!packState.installed) continue;
+
+    const primaryPart = installedById.get(packState.installedPartIds[0]);
+    if (!primaryPart) continue;
+
+    packEntryIds.add(listing.id);
+    for (const partId of packState.installedPartIds) {
+      coveredByInstalledPack.add(partId);
+    }
+
+    entries.push({
+      id: listing.id,
+      installed: primaryPart,
+      listing,
+      matchedByMetadata: false,
+      title: listing.title,
+      creator: listing.creator,
+      picture: resolvePictureUrl(listing.screenshots[0]),
+      version: packState.version,
+      kind: "pack",
+      isPack: true,
+      installedPartIds: packState.installedPartIds,
+      updatablePartIds: packState.updatablePartIds,
+      updateWaiting: packState.updateWaiting,
+      recommendedVersion: packState.updateWaiting
+        ? packState.version || "pack-update"
+        : null,
+      marked: packState.marked,
+      needsNewerGame: packState.needsNewerGame,
+      favourite: favourites.has(listing.id),
+      scanned: packState.scanned,
+      enabled: packState.enabled,
+      installingPercent: packState.installingPercent,
+      duplicate: packState.installedPartIds.some((id) => duplicateSet.has(id)),
+    });
+  }
+
+  for (const installed of mods) {
+    if (coveredByInstalledPack.has(installed.id) || packEntryIds.has(installed.id)) {
+      continue;
+    }
+
     const exactListing = listingById.get(installed.id) ?? null;
     const fallbackListing = exactListing
       ? null
@@ -261,7 +520,7 @@ export function buildInstalledModEntries({
 
     const activeInstall = installing[installed.id];
 
-    return {
+    entries.push({
       id: installed.id,
       installed,
       listing: exactListing,
@@ -271,6 +530,9 @@ export function buildInstalledModEntries({
       picture,
       version,
       kind,
+      isPack: false,
+      installedPartIds: [],
+      updatablePartIds: [],
       updateWaiting: updateStatus.updateWaiting,
       recommendedVersion: updateStatus.recommendedVersion,
       marked: marks.marked,
@@ -280,8 +542,8 @@ export function buildInstalledModEntries({
       enabled: installed.enabled,
       installingPercent: activeInstall ? activeInstall.percent : null,
       duplicate: duplicateSet.has(installed.id),
-    };
-  });
+    });
+  }
 
   entries.sort((a, b) => {
     if (a.favourite !== b.favourite) {

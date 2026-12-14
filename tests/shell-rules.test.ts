@@ -113,11 +113,12 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     }
   });
 
-  it("build the window in code, locked to its own pages, and define none in the config", () => {
+  it("build the window in code, locked to its own pages, with browser shortcuts disabled, and define none in the config", () => {
     expect(tauri.app.windows ?? []).toHaveLength(0);
     const window = read("src-tauri/src/window.rs");
     expect(window).toContain(".on_navigation(");
     expect(window).toContain("fn is_own_page");
+    expect(window).toContain(".browser_accelerator_keys(false)");
   });
 
   it("let the interface move, resize and close its own window, and nothing more", () => {

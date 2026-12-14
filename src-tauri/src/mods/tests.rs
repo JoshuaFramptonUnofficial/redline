@@ -23,9 +23,11 @@ use crate::catalogue::Catalogue;
 use crate::catalogue::GameBuild;
 use crate::catalogue::Listing;
 use crate::catalogue::ListingKind;
+use crate::catalogue::Part;
 use crate::catalogue::Version;
 use crate::state;
 use crate::state::LauncherState;
+use crate::state::ScannedModRecord;
 
 use super::CloseGameResult;
 use super::DefenderPreference;
@@ -36,6 +38,7 @@ use super::InstalledModInfo;
 use super::InstalledModsSnapshot;
 use super::MANUAL_LAUNCH_MESSAGE;
 use super::ModActionResult;
+use super::UpdatePreferences;
 use super::build_installed_snapshot;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
@@ -50,6 +53,7 @@ use super::installer::NEWER_BUILD_MESSAGE;
 use super::installer::RECORD_MISMATCH_MESSAGE;
 use super::installer::STALE_CATALOGUE_MESSAGE;
 use super::installer::install_mod_into_dirs;
+use super::installer::install_pack_into_dirs_cancellable;
 use super::installer::is_catalogue_within_30_days;
 use super::installer::validate_download_url;
 use super::launch_steam_game;
@@ -58,7 +62,9 @@ use super::profile::UNKNOWN_PROFILE_ERROR;
 use super::profile::apply_set_enabled;
 use super::profile::read_profile;
 use super::profile::write_profile;
+use super::reconcile_keep_enabled_in_dir;
 use super::remove_mod_in_dir;
+use super::remove_mods_in_dir;
 use super::scanner::ModManifest;
 use super::scanner::collect_duplicate_ids;
 use super::scanner::ensure_not_reparse_point;
@@ -69,6 +75,7 @@ use super::scanner::read_manifest_from_archive;
 use super::scanner::read_manifest_from_folder;
 use super::scanner::scan_mods_dir;
 use super::set_mod_enabled_in_dir;
+use super::set_mods_enabled_in_dir;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1366,11 +1373,9 @@ fn toggle_and_remove_mod_update_profile_and_refuse_when_game_running() {
     )
     .expect("write archive");
 
-    let saved = LauncherState::default();
-
     // Refused while game runs.
-    let running_toggle =
-        set_mod_enabled_in_dir(&data_dir, &saved, mod_id, true, true).expect("toggle when running");
+    let running_toggle = set_mod_enabled_in_dir(&data_dir, &state_dir, mod_id, true, true)
+        .expect("toggle when running");
     assert!(matches!(
         running_toggle,
         ModActionResult::GameRunning { .. }
@@ -1378,7 +1383,7 @@ fn toggle_and_remove_mod_update_profile_and_refuse_when_game_running() {
 
     // Enable succeeds while game is closed.
     let enabled =
-        set_mod_enabled_in_dir(&data_dir, &saved, mod_id, true, false).expect("enable mod");
+        set_mod_enabled_in_dir(&data_dir, &state_dir, mod_id, true, false).expect("enable mod");
     match enabled {
         ModActionResult::Ok { snapshot } => {
             assert_eq!(snapshot.mods.len(), 1);
@@ -1633,4 +1638,822 @@ fn installer_cancels_in_progress_download_and_cleans_temp_file() {
         leftover_tmps.is_empty(),
         "cancelled install must delete temp files"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plan 6 tests: keep-enabled updates, re-import restore, batch ops, packs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn update_of_enabled_mod_keeps_it_enabled_and_restores_once_after_reimport_drop() {
+    let dir = TempDir::new("keep-enabled-update");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    let profile_path = profile_path_for(&data_dir);
+    let mod_id = "legacy05.update-keep-on";
+
+    let v1_archive = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":1,"id":"{mod_id}","version":"1.0.0","slot":"tripod"}}"#),
+        b"v1-bundle-data",
+    );
+    let v2_archive = build_wotwmod_bytes(
+        &format!(
+            r#"{{"formatVersion":4,"id":"{mod_id}","version":"2.0.0","slot":"sound","contentProfileId":"sound/bank.v1"}}"#
+        ),
+        b"v2-bundle-data-with-new-slot",
+    );
+
+    let (base_url, server) = spawn_mock_http_server(
+        vec![
+            (
+                "/v1.wotwmod".to_string(),
+                MockResponse {
+                    status_line: "200 OK",
+                    body: v1_archive.clone(),
+                },
+            ),
+            (
+                "/v2.wotwmod".to_string(),
+                MockResponse {
+                    status_line: "200 OK",
+                    body: v2_archive.clone(),
+                },
+            ),
+        ],
+        2,
+    );
+
+    let v1_cat = test_catalogue(
+        "2026-12-13T12:00:00Z",
+        mod_id,
+        Version {
+            version: "1.0.0".to_string(),
+            game_build: 27_174_492,
+            date: "2026-12-01".to_string(),
+            notes: String::new(),
+            bundle_sha256: sha256_hex(&v1_archive),
+            size_bytes: v1_archive.len() as u64,
+            file_url: format!("{base_url}/v1.wotwmod"),
+            fallback_url: None,
+            pulled: None,
+            not_working_on: Vec::new(),
+            start_file: None,
+        },
+    );
+    let clean_scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
+
+    // 1. Fresh install stays off and does not record keep_enabled_after_update.
+    let fresh = run_async(install_mod_into_dirs(
+        &data_dir,
+        &state_dir,
+        &v1_cat,
+        1_797_249_600,
+        Some(27_174_492),
+        mod_id,
+        None,
+        true,
+        HostPolicy::LoopbackOnly,
+        || false,
+        Arc::clone(&clean_scanner),
+        |_| {},
+    ));
+    assert!(matches!(fresh, InstallPipelineOutcome::Installed { .. }));
+    assert!(
+        !read_profile(&profile_path)
+            .expect("profile")
+            .is_enabled(mod_id)
+    );
+    assert!(
+        state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .is_empty()
+    );
+
+    // 2. Player switches the mod on in profile.json (v1 -> tripod slot).
+    set_mod_enabled_in_dir(&data_dir, &state_dir, mod_id, true, false).expect("enable v1");
+    let before_update = read_profile(&profile_path).expect("profile before update");
+    assert_eq!(before_update.enabled_tripod_mod_id, mod_id);
+
+    // 3. Updating an enabled mod keeps it switched on under the NEW archive's slot rules
+    //    and records keep_enabled_after_update[mod_id] = "2.0.0".
+    let v2_cat = test_catalogue(
+        "2026-12-13T12:00:00Z",
+        mod_id,
+        Version {
+            version: "2.0.0".to_string(),
+            game_build: 27_174_492,
+            date: "2026-12-10".to_string(),
+            notes: String::new(),
+            bundle_sha256: sha256_hex(&v2_archive),
+            size_bytes: v2_archive.len() as u64,
+            file_url: format!("{base_url}/v2.wotwmod"),
+            fallback_url: None,
+            pulled: None,
+            not_working_on: Vec::new(),
+            start_file: None,
+        },
+    );
+    let updated = run_async(install_mod_into_dirs(
+        &data_dir,
+        &state_dir,
+        &v2_cat,
+        1_797_249_600,
+        Some(27_174_492),
+        mod_id,
+        None,
+        true,
+        HostPolicy::LoopbackOnly,
+        || false,
+        clean_scanner,
+        |_| {},
+    ));
+    server.join().expect("server thread");
+    assert!(matches!(updated, InstallPipelineOutcome::Installed { .. }));
+
+    let after_update = read_profile(&profile_path).expect("profile after update");
+    assert!(after_update.enabled_tripod_mod_id.is_empty());
+    assert_eq!(after_update.enabled_local_mod_ids, vec![mod_id]);
+    assert_eq!(
+        state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .get(mod_id)
+            .map(String::as_str),
+        Some("2.0.0")
+    );
+
+    // 4. Reconciling while still enabled keeps the marker intact until the game runs.
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false).expect("reconcile while enabled");
+    assert_eq!(
+        state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .get(mod_id)
+            .map(String::as_str),
+        Some("2.0.0")
+    );
+
+    // 5. Simulate the game re-importing the updated archive and dropping it from profile.json.
+    write_profile(&profile_path, &ModProfile::default()).expect("simulate re-import drop");
+    assert!(
+        !read_profile(&profile_path)
+            .expect("dropped")
+            .is_enabled(mod_id)
+    );
+
+    // Must not touch profile.json while game is still running.
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, true).expect("skip while running");
+    assert!(
+        !read_profile(&profile_path)
+            .expect("still dropped")
+            .is_enabled(mod_id)
+    );
+
+    // Once game exits, reconcile restores it once and clears the marker.
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false).expect("restore once");
+    let restored = read_profile(&profile_path).expect("restored profile");
+    assert_eq!(restored.enabled_local_mod_ids, vec![mod_id]);
+    assert!(
+        !state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .contains_key(mod_id)
+    );
+
+    // 6. If disabled again later, reconcile must never turn it back on.
+    write_profile(&profile_path, &ModProfile::default()).expect("disable later");
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false).expect("second reconcile");
+    assert!(
+        !read_profile(&profile_path)
+            .expect("stays off")
+            .is_enabled(mod_id)
+    );
+    assert!(mods_dir.join(format!("{mod_id}.wotwmod")).is_file());
+}
+
+#[test]
+fn explicit_disable_and_remove_clear_keep_enabled_marker_so_redline_never_fights_player() {
+    let dir = TempDir::new("clear-keep-marker");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    let mod_a = "explicit.mod-a";
+    let mod_b = "explicit.mod-b";
+    let mod_c = "explicit.mod-c";
+    for mod_id in [mod_a, mod_b, mod_c] {
+        fs::write(
+            mods_dir.join(format!("{mod_id}.wotwmod")),
+            build_wotwmod_bytes(
+                &format!(
+                    r#"{{"formatVersion":4,"id":"{mod_id}","version":"1.0.0","slot":"sound"}}"#
+                ),
+                b"payload",
+            ),
+        )
+        .expect("write mod");
+    }
+
+    set_mods_enabled_in_dir(
+        &data_dir,
+        &state_dir,
+        &[mod_a.to_string(), mod_b.to_string(), mod_c.to_string()],
+        true,
+        false,
+    )
+    .expect("enable all");
+
+    let mut saved = state::load_state(&state_dir);
+    saved
+        .keep_enabled_after_update
+        .insert(mod_a.to_string(), "1.0.0".to_string());
+    saved
+        .keep_enabled_after_update
+        .insert(mod_b.to_string(), "1.0.0".to_string());
+    saved
+        .keep_enabled_after_update
+        .insert(mod_c.to_string(), "1.0.0".to_string());
+    state::save_state(&state_dir, &saved).expect("save markers");
+
+    // 1. Single explicit disable clears mod_a marker.
+    set_mod_enabled_in_dir(&data_dir, &state_dir, mod_a, false, false).expect("disable a");
+    assert!(
+        !state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .contains_key(mod_a)
+    );
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false).expect("reconcile after disable");
+    assert!(
+        !read_profile(&profile_path_for(&data_dir))
+            .expect("profile")
+            .is_enabled(mod_a)
+    );
+
+    // 2. Batch explicit disable clears mod_b marker.
+    set_mods_enabled_in_dir(&data_dir, &state_dir, &[mod_b.to_string()], false, false)
+        .expect("batch disable b");
+    assert!(
+        !state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .contains_key(mod_b)
+    );
+
+    // 3. Remove clears mod_c marker.
+    remove_mod_in_dir(&data_dir, &state_dir, mod_c, false).expect("remove c");
+    assert!(
+        !state::load_state(&state_dir)
+            .keep_enabled_after_update
+            .contains_key(mod_c)
+    );
+}
+
+#[test]
+fn set_mods_enabled_and_remove_mods_write_profile_atomically_once() {
+    let dir = TempDir::new("batch-ops");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    let profile_path = profile_path_for(&data_dir);
+    let bak_path = data_dir.join("WotWMods").join("profile.json.bak");
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    let tripod = "batch.tripod";
+    let creature = "batch.creature";
+    let sound = "batch.sound";
+
+    fs::write(
+        mods_dir.join(format!("{tripod}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(r#"{{"formatVersion":1,"id":"{tripod}","version":"1.0.0","slot":"tripod"}}"#),
+            b"t",
+        ),
+    )
+    .expect("write tripod");
+    fs::write(
+        mods_dir.join(format!("{creature}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(
+                r#"{{"formatVersion":4,"id":"{creature}","version":"1.0.0","slot":"creature"}}"#
+            ),
+            b"c",
+        ),
+    )
+    .expect("write creature");
+    fs::write(
+        mods_dir.join(format!("{sound}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(r#"{{"formatVersion":4,"id":"{sound}","version":"1.0.0","slot":"sound"}}"#),
+            b"s",
+        ),
+    )
+    .expect("write sound");
+
+    // Seed an empty profile so the next write produces profile.json.bak.
+    write_profile(&profile_path, &ModProfile::default()).expect("seed empty profile");
+
+    // Refused while game runs.
+    let running = set_mods_enabled_in_dir(
+        &data_dir,
+        &state_dir,
+        &[tripod.to_string(), creature.to_string()],
+        true,
+        true,
+    )
+    .expect("running batch enable");
+    assert!(matches!(running, ModActionResult::GameRunning { .. }));
+
+    // Enable all 3 in ONE atomic write.
+    let res = set_mods_enabled_in_dir(
+        &data_dir,
+        &state_dir,
+        &[tripod.to_string(), creature.to_string(), sound.to_string()],
+        true,
+        false,
+    )
+    .expect("batch enable");
+    match res {
+        ModActionResult::Ok { snapshot } => {
+            assert_eq!(snapshot.mods.len(), 3);
+            assert!(snapshot.mods.iter().all(|m| m.enabled));
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert_eq!(
+        read_profile(&bak_path).expect("bak before batch enable"),
+        ModProfile::default(),
+        "bak must equal pre-call empty profile, proving a single atomic write"
+    );
+
+    let all_three_enabled = read_profile(&profile_path).expect("all three enabled");
+
+    // Seed scanned_mods so we verify batch remove cleans state too.
+    let mut saved = state::load_state(&state_dir);
+    for id in [tripod, creature, sound] {
+        saved.scanned_mods.insert(
+            id.to_string(),
+            ScannedModRecord {
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+                modified_secs: 1,
+            },
+        );
+    }
+    state::save_state(&state_dir, &saved).expect("save scanned records");
+
+    // Batch remove 2 of 3 mods in one atomic profile.json write.
+    let removed = remove_mods_in_dir(
+        &data_dir,
+        &state_dir,
+        &[tripod.to_string(), creature.to_string()],
+        false,
+    )
+    .expect("batch remove");
+    match removed {
+        ModActionResult::Ok { snapshot } => {
+            assert_eq!(snapshot.mods.len(), 1);
+            assert_eq!(snapshot.mods[0].id, sound);
+            assert!(snapshot.mods[0].enabled);
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert_eq!(
+        read_profile(&bak_path).expect("bak before batch remove"),
+        all_three_enabled,
+        "bak must hold all-three-enabled profile, proving a single atomic disable write"
+    );
+    assert!(!mods_dir.join(format!("{tripod}.wotwmod")).exists());
+    assert!(!mods_dir.join(format!("{creature}.wotwmod")).exists());
+    assert!(mods_dir.join(format!("{sound}.wotwmod")).is_file());
+
+    let after_state = state::load_state(&state_dir);
+    assert!(!after_state.scanned_mods.contains_key(tripod));
+    assert!(!after_state.scanned_mods.contains_key(creature));
+    assert!(after_state.scanned_mods.contains_key(sound));
+}
+
+fn pack_test_catalogue(
+    generated_at: &str,
+    pack_id: &str,
+    parts: Vec<Part>,
+    part_listings: Vec<Listing>,
+) -> Catalogue {
+    let mut listings = vec![Listing {
+        id: pack_id.to_string(),
+        kind: ListingKind::Pack,
+        category: "pack".to_string(),
+        title: "Test Pack".to_string(),
+        creator: "Tester".to_string(),
+        co_owners: Vec::new(),
+        description: "Multi-part pack".to_string(),
+        screenshots: Vec::new(),
+        parts,
+        addons: Vec::new(),
+        donation_link: None,
+        broken_for_builds: Vec::new(),
+        versions: Vec::new(),
+    }];
+    listings.extend(part_listings);
+
+    Catalogue {
+        schema_version: 1,
+        generated_at: generated_at.to_string(),
+        number: 1,
+        status: Vec::new(),
+        news: Vec::new(),
+        builds: vec![GameBuild {
+            build: 27_174_492,
+            date: "2026-11-30".to_string(),
+            label: Some("current".to_string()),
+        }],
+        listings,
+    }
+}
+
+fn mod_listing(mod_id: &str, version: Version) -> Listing {
+    Listing {
+        id: mod_id.to_string(),
+        kind: ListingKind::Mod,
+        category: "sound".to_string(),
+        title: format!("Title {mod_id}"),
+        creator: "Tester".to_string(),
+        co_owners: Vec::new(),
+        description: String::new(),
+        screenshots: Vec::new(),
+        parts: Vec::new(),
+        addons: Vec::new(),
+        donation_link: None,
+        broken_for_builds: Vec::new(),
+        versions: vec![version],
+    }
+}
+
+#[test]
+fn install_pack_installs_required_and_optional_skips_up_to_date_and_preserves_enabled() {
+    let dir = TempDir::new("install-pack-happy");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    let pack_id = "community.test-pack";
+    let req_a = "pack.req-a";
+    let req_b = "pack.req-b";
+    let opt_c = "pack.opt-c";
+
+    // Pre-install req_a at v1.0.0 (outdated) and switch it ON.
+    let req_a_v1 = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{req_a}","version":"1.0.0","slot":"sound"}}"#),
+        b"req-a-v1",
+    );
+    fs::write(mods_dir.join(format!("{req_a}.wotwmod")), &req_a_v1).expect("write req_a v1");
+    set_mod_enabled_in_dir(&data_dir, &state_dir, req_a, true, false).expect("enable req_a");
+
+    // Pre-install req_b at v1.0.0 (already up to date) with clean scan record.
+    let req_b_v1 = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{req_b}","version":"1.0.0","slot":"sound"}}"#),
+        b"req-b-v1",
+    );
+    let req_b_path = mods_dir.join(format!("{req_b}.wotwmod"));
+    fs::write(&req_b_path, &req_b_v1).expect("write req_b v1");
+    let req_b_meta = fs::symlink_metadata(&req_b_path).expect("meta req_b");
+    let req_b_mtime = req_b_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut saved = state::load_state(&state_dir);
+    saved.scanned_mods.insert(
+        req_b.to_string(),
+        ScannedModRecord {
+            sha256: sha256_hex(&req_b_v1),
+            size_bytes: req_b_meta.len(),
+            modified_secs: req_b_mtime,
+        },
+    );
+    state::save_state(&state_dir, &saved).expect("save req_b scan record");
+
+    // New archives served for req_a v2.0.0 and opt_c v1.0.0 (exact 2 HTTP requests: req_b skipped!).
+    let req_a_v2 = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{req_a}","version":"2.0.0","slot":"sound"}}"#),
+        b"req-a-v2-updated",
+    );
+    let opt_c_v1 = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{opt_c}","version":"1.0.0","slot":"creature"}}"#),
+        b"opt-c-v1-fresh",
+    );
+
+    let (base_url, server) = spawn_mock_http_server(
+        vec![
+            (
+                "/req-a-v2.wotwmod".to_string(),
+                MockResponse {
+                    status_line: "200 OK",
+                    body: req_a_v2.clone(),
+                },
+            ),
+            (
+                "/opt-c-v1.wotwmod".to_string(),
+                MockResponse {
+                    status_line: "200 OK",
+                    body: opt_c_v1.clone(),
+                },
+            ),
+        ],
+        2,
+    );
+
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![
+            Part {
+                mod_id: req_a.to_string(),
+                required: true,
+            },
+            Part {
+                mod_id: req_b.to_string(),
+                required: true,
+            },
+            Part {
+                mod_id: opt_c.to_string(),
+                required: false,
+            },
+        ],
+        vec![
+            mod_listing(
+                req_a,
+                Version {
+                    version: "2.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-10".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_hex(&req_a_v2),
+                    size_bytes: req_a_v2.len() as u64,
+                    file_url: format!("{base_url}/req-a-v2.wotwmod"),
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                },
+            ),
+            mod_listing(
+                req_b,
+                Version {
+                    version: "1.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-01".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_hex(&req_b_v1),
+                    size_bytes: req_b_v1.len() as u64,
+                    file_url: format!("{base_url}/should-not-fetch-req-b.wotwmod"),
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                },
+            ),
+            mod_listing(
+                opt_c,
+                Version {
+                    version: "1.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-05".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_hex(&opt_c_v1),
+                    size_bytes: opt_c_v1.len() as u64,
+                    file_url: format!("{base_url}/opt-c-v1.wotwmod"),
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                },
+            ),
+        ],
+    );
+
+    let mut events: Vec<InstallProgressEvent> = Vec::new();
+    let outcome = run_async(install_pack_into_dirs_cancellable(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        pack_id,
+        &[req_a.to_string(), req_b.to_string(), opt_c.to_string()],
+        true,
+        HostPolicy::LoopbackOnly,
+        None,
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        |event| events.push(event),
+    ));
+    server.join().expect("server thread");
+
+    assert_eq!(
+        outcome,
+        InstallPipelineOutcome::Installed {
+            scanned: true,
+            defender_notice: None,
+        }
+    );
+    assert!(events.iter().any(|e| e.mod_id == req_a));
+    assert!(events.iter().any(|e| e.mod_id == opt_c));
+    assert!(
+        events.iter().any(|e| e.mod_id == pack_id
+            && e.stage == InstallStage::Installing
+            && e.percent == 100)
+    );
+
+    // Updated req_a stayed enabled; fresh opt_c stayed off.
+    let profile = read_profile(&profile_path_for(&data_dir)).expect("read profile");
+    assert!(profile.is_enabled(req_a));
+    assert!(!profile.is_enabled(opt_c));
+
+    let after_state = state::load_state(&state_dir);
+    assert_eq!(
+        after_state
+            .keep_enabled_after_update
+            .get(req_a)
+            .map(String::as_str),
+        Some("2.0.0")
+    );
+    assert!(!after_state.keep_enabled_after_update.contains_key(opt_c));
+
+    let snapshot = build_installed_snapshot(&data_dir, &after_state, false).expect("snapshot");
+    let req_a_info = snapshot.mods.iter().find(|m| m.id == req_a).expect("req_a");
+    assert_eq!(req_a_info.version, "2.0.0");
+    assert!(req_a_info.enabled);
+    assert!(req_a_info.scanned);
+    let opt_c_info = snapshot.mods.iter().find(|m| m.id == opt_c).expect("opt_c");
+    assert_eq!(opt_c_info.version, "1.0.0");
+    assert!(!opt_c_info.enabled);
+    assert!(opt_c_info.scanned);
+}
+
+#[test]
+fn install_pack_rejects_unknown_or_missing_required_parts_and_cancels_cleanly() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = TempDir::new("install-pack-errors");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+
+    let pack_id = "community.error-pack";
+    let req_part = "pack.required-one";
+    let opt_part = "pack.optional-one";
+
+    let req_archive = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{req_part}","version":"1.0.0","slot":"sound"}}"#),
+        &vec![b'p'; 128 * 1024],
+    );
+    let (base_url, server) = spawn_mock_http_server(
+        vec![(
+            "/req.wotwmod".to_string(),
+            MockResponse {
+                status_line: "200 OK",
+                body: req_archive.clone(),
+            },
+        )],
+        1,
+    );
+
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![
+            Part {
+                mod_id: req_part.to_string(),
+                required: true,
+            },
+            Part {
+                mod_id: opt_part.to_string(),
+                required: false,
+            },
+        ],
+        vec![
+            mod_listing(
+                req_part,
+                Version {
+                    version: "1.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-01".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_hex(&req_archive),
+                    size_bytes: req_archive.len() as u64,
+                    file_url: format!("{base_url}/req.wotwmod"),
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                },
+            ),
+            mod_listing(
+                opt_part,
+                Version {
+                    version: "1.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-01".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_hex(&req_archive),
+                    size_bytes: req_archive.len() as u64,
+                    file_url: format!("{base_url}/opt.wotwmod"),
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                },
+            ),
+        ],
+    );
+
+    // 1. Unknown part ID rejected before any download.
+    let unknown = run_async(install_pack_into_dirs_cancellable(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        pack_id,
+        &[req_part.to_string(), "stranger.mod".to_string()],
+        false,
+        HostPolicy::LoopbackOnly,
+        None,
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        |_| {},
+    ));
+    assert!(matches!(unknown, InstallPipelineOutcome::Failed(_)));
+
+    // 2. Missing required part (only optional requested while required not installed) rejected.
+    let missing_req = run_async(install_pack_into_dirs_cancellable(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        pack_id,
+        &[opt_part.to_string()],
+        false,
+        HostPolicy::LoopbackOnly,
+        None,
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        |_| {},
+    ));
+    assert!(matches!(missing_req, InstallPipelineOutcome::Failed(_)));
+
+    // 3. Mid-download cancellation returns Cancelled and leaves no temp files behind.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    let cancelled = run_async(install_pack_into_dirs_cancellable(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        pack_id,
+        &[req_part.to_string()],
+        false,
+        HostPolicy::LoopbackOnly,
+        Some(cancel_flag.as_ref()),
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        move |_| {
+            cancel_trigger.store(true, Ordering::Relaxed);
+        },
+    ));
+    server.join().expect("server thread");
+
+    assert_eq!(cancelled, InstallPipelineOutcome::Cancelled);
+    assert!(!mods_dir.join(format!("{req_part}.wotwmod")).exists());
+    let leftover_tmps: Vec<_> = fs::read_dir(&mods_dir)
+        .expect("read Mods")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+}
+
+#[test]
+fn update_preferences_serializes_and_deserializes_matching_typescript_contract() {
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert("legacy05.module3-active-26369083".to_string(), false);
+    let prefs = UpdatePreferences {
+        auto_update_enabled: true,
+        per_mod_overrides: overrides,
+        save_version_warning: true,
+    };
+
+    let value = serde_json::to_value(&prefs).expect("serialize UpdatePreferences");
+    assert_eq!(value["autoUpdateEnabled"], true);
+    assert_eq!(
+        value["perModOverrides"]["legacy05.module3-active-26369083"],
+        false
+    );
+    assert_eq!(value["saveVersionWarning"], true);
+
+    let round_trip: UpdatePreferences =
+        serde_json::from_value(value).expect("deserialize UpdatePreferences");
+    assert_eq!(round_trip, prefs);
 }

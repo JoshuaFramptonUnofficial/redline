@@ -19,7 +19,8 @@ pub const MAIN_WINDOW: &str = "main";
 /// interface asks the window which is true, so nothing else changes with it.
 const WINDOWS_BAR: bool = false;
 
-/// Builds the window: 1280 by 800, centred, and locked to its own pages.
+/// Builds the window: 1280 by 800, centred, locked to its own pages, and
+/// stripped of browser accelerator shortcuts so Redline feels native.
 pub fn create(app: &tauri::App) -> tauri::Result<()> {
     let dev_origin = dev_origin(app);
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
@@ -29,7 +30,10 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
         .center()
         .resizable(true)
         .decorations(WINDOWS_BAR)
+        .browser_accelerator_keys(false)
         .on_navigation(move |url| is_own_page(url, dev_origin.as_deref()));
+    #[cfg(not(dev))]
+    let builder = builder.devtools(false);
     let builder = if WINDOWS_BAR {
         builder.theme(Some(tauri::Theme::Dark))
     } else {

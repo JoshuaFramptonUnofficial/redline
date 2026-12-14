@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { LayoutGrid, LayoutList, Search } from "lucide-react";
+import { CloudOff, LayoutGrid, LayoutList, RefreshCw, Search } from "lucide-react";
 import type {
   CatalogueStatus,
   InstallProgressEvent,
@@ -7,6 +7,7 @@ import type {
 } from "@/bridge/types";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
+  Button,
   Chips,
   Segmented,
   Switch,
@@ -17,6 +18,7 @@ import { Tile, TileGrid, TileList, TileRow, type TileState } from "@/parts/tile"
 import {
   resolveInstalledUpdate,
   resolveInstalledVersionMarks,
+  resolvePackInstalledState,
 } from "@/screens/my-mods/my-mods-logic";
 import {
   DEFAULT_BROWSE_FILTERS,
@@ -66,6 +68,9 @@ export interface BrowsePageProps {
   gameRunning?: boolean;
   onToggleMod?: (modId: string, enabled: boolean) => void;
   onUpdateMod?: (modId: string, version: string) => void;
+  offlineNotice?: string | null;
+  onRefreshCatalogue?: () => void;
+  refreshingCatalogue?: boolean;
 }
 
 export function BrowsePage({
@@ -83,6 +88,9 @@ export function BrowsePage({
   gameRunning = false,
   onToggleMod,
   onUpdateMod,
+  offlineNotice = null,
+  onRefreshCatalogue,
+  refreshingCatalogue = false,
 }: BrowsePageProps) {
   const [filters, setFilters] = useState<BrowseFilters>(DEFAULT_BROWSE_FILTERS);
 
@@ -123,6 +131,58 @@ export function BrowsePage({
 
   function buildTileData(item: (typeof results)[number]) {
     const { listing, availability, favourite } = item;
+
+    if (listing.kind === "pack") {
+      const packState = installedById
+        ? resolvePackInstalledState(
+            listing,
+            allListings,
+            installedById,
+            gameBuild,
+            installing,
+          )
+        : null;
+      const isInstalled = Boolean(packState?.installed);
+      const updateWaiting = Boolean(isInstalled && packState?.updateWaiting);
+      const packVersion = isInstalled
+        ? packState?.version ||
+          availability.recommendedVersion?.version ||
+          availability.latestVersion?.version
+        : availability.recommendedVersion?.version ??
+          availability.latestVersion?.version;
+
+      const state: TileState = {
+        installed: isInstalled,
+        on: isInstalled ? Boolean(packState?.enabled) : false,
+        kind: "pack",
+        update: updateWaiting,
+        marked: isInstalled ? Boolean(packState?.marked) : availability.marked,
+        needsNewerGame: isInstalled
+          ? Boolean(packState?.needsNewerGame)
+          : availability.needsNewerGame,
+        installing:
+          packState?.installingPercent ?? installing?.[listing.id]?.percent ?? null,
+        favourite,
+        // FIRST-BUILD-SPEC F2 & DESIGN-LANGUAGE §4.3: Browse never shows the green Defender shield.
+        scanned: false,
+        gameRunning,
+      };
+
+      return {
+        listing,
+        state,
+        version: packVersion,
+        onToggle:
+          isInstalled && onToggleMod
+            ? (next: boolean) => onToggleMod(listing.id, next)
+            : undefined,
+        onUpdate:
+          updateWaiting && onUpdateMod
+            ? () => onUpdateMod(listing.id, packState?.version || "pack-update")
+            : undefined,
+      };
+    }
+
     const installed = installedById?.get(listing.id);
     const activeInstall = installing?.[listing.id];
     const updateStatus = installed
@@ -272,6 +332,31 @@ export function BrowsePage({
             }}
           />
         </div>
+
+        {offlineNotice && offlineNotice.trim().length > 0 && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-2.5"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 text-body text-text">
+              <CloudOff
+                className="size-4 shrink-0 text-second"
+                aria-hidden="true"
+              />
+              <span>{offlineNotice}</span>
+            </div>
+            {onRefreshCatalogue && (
+              <Button
+                variant="plain"
+                icon={RefreshCw}
+                onClick={onRefreshCatalogue}
+                disabled={refreshingCatalogue}
+              >
+                Refresh
+              </Button>
+            )}
+          </div>
+        )}
 
         {results.length === 0 ? (
           filtersActive ? (

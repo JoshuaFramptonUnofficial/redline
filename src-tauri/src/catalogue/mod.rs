@@ -21,6 +21,8 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
+pub mod cache;
+
 #[cfg(dev)]
 pub mod dev_catalogue;
 
@@ -28,10 +30,10 @@ pub mod dev_catalogue;
 pub const CACHE_FILE_NAME: &str = "catalogue.json";
 
 /// Upper limit on a cached `catalogue.json` file (16 MiB).
-const MAX_CATALOGUE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CATALOGUE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Standard base64 with mandatory padding, the way the server writes signatures.
-const BASE64: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
 );
