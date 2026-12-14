@@ -30,6 +30,7 @@ import type {
   ReportCountsRecord,
   ReportsBridge,
   SaveAttachmentResult,
+  ScanFileResult,
   SetupBridge,
   SetupSnapshot,
   SimilarBugReport,
@@ -335,6 +336,10 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     async setDefenderPreference(enabled: boolean): Promise<DefenderPreference> {
       defenderPref = { prompted: true, enabled };
       return { ...defenderPref };
+    },
+
+    async scanFile(): Promise<ScanFileResult> {
+      return { outcome: "clean", fileName: "Project-05-Revive-v2.2.1.wotwmod" };
     },
 
     async updatePreferences(): Promise<UpdatePreferences> {

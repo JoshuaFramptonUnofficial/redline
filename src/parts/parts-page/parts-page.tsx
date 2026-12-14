@@ -11,7 +11,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { EmptyState, PageHeader, SectionTitle, StatCell } from "@/parts/blocks";
+import { EmptyState, PageHeader, ScanFileRow, SectionTitle, StatCell } from "@/parts/blocks";
 import {
   Badge,
   Button,
@@ -562,6 +562,11 @@ export function PartsPage({ demo, onDemoChange, className }: PartsPageProps) {
             <StatCell icon={Download} value="12.4k" unit="Downloads" />
             <StatCell icon={MessageSquare} value={3} unit="Open reports" />
             <StatCell icon={RefreshCw} value="2 Dec" unit="Updated" />
+          </Box>
+          <Box className="max-w-[720px]">
+            <ScanFileRow
+              onScan={async () => ({ outcome: "clean", fileName: "Project-05-Revive.wotwmod" })}
+            />
           </Box>
         </div>
       </Section>

@@ -23,6 +23,33 @@ pub enum DefenderOutcome {
     Unavailable(String),
 }
 
+/// What "Scan a file…" (Settings) says about a file the player picked themselves.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "outcome"
+)]
+pub enum PickedFileScan {
+    /// The player closed the picker.
+    Cancelled,
+    /// Defender found nothing known in the file. Never a promise of safety.
+    Clean { file_name: String },
+    /// Defender found something known. Nothing was removed, installed or changed.
+    Threat { file_name: String },
+    /// Defender could not run, so the file was not checked.
+    Unavailable { file_name: String, reason: String },
+}
+
+/// Pure mapping of one scan's outcome to what the Settings row shows.
+pub fn picked_file_scan(outcome: DefenderOutcome, file_name: String) -> PickedFileScan {
+    match outcome {
+        DefenderOutcome::Clean => PickedFileScan::Clean { file_name },
+        DefenderOutcome::ThreatDetected => PickedFileScan::Threat { file_name },
+        DefenderOutcome::Unavailable(reason) => PickedFileScan::Unavailable { file_name, reason },
+    }
+}
+
 /// Pure mapping from `MpCmdRun.exe` exit status to [`DefenderOutcome`].
 pub fn interpret_exit_code(code: Option<i32>) -> DefenderOutcome {
     match code {

@@ -576,6 +576,43 @@ fn defender_exit_code_interpretation() {
     ));
 }
 
+#[test]
+fn picked_file_scan_names_the_file_and_keeps_the_outcome() {
+    use super::defender::PickedFileScan;
+    use super::defender::picked_file_scan;
+
+    assert_eq!(
+        picked_file_scan(DefenderOutcome::Clean, "Mod.wotwmod".to_string()),
+        PickedFileScan::Clean {
+            file_name: "Mod.wotwmod".to_string()
+        }
+    );
+    assert_eq!(
+        picked_file_scan(DefenderOutcome::ThreatDetected, "Tool.zip".to_string()),
+        PickedFileScan::Threat {
+            file_name: "Tool.zip".to_string()
+        }
+    );
+    assert_eq!(
+        picked_file_scan(
+            DefenderOutcome::Unavailable("not found".to_string()),
+            "Mod.wotwmod".to_string()
+        ),
+        PickedFileScan::Unavailable {
+            file_name: "Mod.wotwmod".to_string(),
+            reason: "not found".to_string()
+        }
+    );
+
+    // The interface reads the tag and the camelCase names.
+    let json = serde_json::to_string(&picked_file_scan(
+        DefenderOutcome::Clean,
+        "Mod.wotwmod".to_string(),
+    ))
+    .expect("serialises");
+    assert_eq!(json, r#"{"outcome":"clean","fileName":"Mod.wotwmod"}"#);
+}
+
 // ---------------------------------------------------------------------------
 // installer.rs unit tests (URL allowlist & catalogue freshness)
 // ---------------------------------------------------------------------------

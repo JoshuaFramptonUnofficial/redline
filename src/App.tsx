@@ -16,7 +16,7 @@ import type {
   UpdatePreferences,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
-import { SectionTitle } from "@/parts/blocks";
+import { ScanFileRow, SectionTitle } from "@/parts/blocks";
 import { Button, Confirm, Sheet, Switch, TickBox } from "@/parts/controls";
 import { Frame, mostSevereNotice, SetupFrame } from "@/parts/frame";
 import type { PageEntry } from "@/parts/frame";
@@ -1958,6 +1958,13 @@ export default function App() {
               bridge.setup.resetFirstRun ? () => void handleResetFirstRun() : undefined
             }
           />
+
+          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
+            <SectionTitle>Downloads</SectionTitle>
+            <div className="rounded-2xl border border-line bg-raised/40 p-5">
+              <ScanFileRow onScan={() => bridge.mods.scanFile()} />
+            </div>
+          </section>
 
           <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
             <SectionTitle>Updates</SectionTitle>

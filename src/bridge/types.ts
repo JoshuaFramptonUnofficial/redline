@@ -143,6 +143,16 @@ export interface DefenderPreference {
   enabled: boolean;
 }
 
+/**
+ * What "Scan a file…" (Settings) found. Defender finds known malware only and is never
+ * called a promise of safety (CONCEPT.md section 2).
+ */
+export type ScanFileResult =
+  | { outcome: "cancelled" }
+  | { outcome: "clean"; fileName: string }
+  | { outcome: "threat"; fileName: string }
+  | { outcome: "unavailable"; fileName: string; reason: string };
+
 /** Saved auto-update preferences (FIRST-BUILD-SPEC F6). */
 export interface UpdatePreferences {
   /** Global opt-in auto-update switch (defaults false). */
@@ -181,6 +191,8 @@ export interface ModsBridge {
   launchGame(): Promise<void>;
   defenderPreference(): Promise<DefenderPreference>;
   setDefenderPreference(enabled: boolean): Promise<DefenderPreference>;
+  /** Scans one `.wotwmod` or `.zip` the player picks, with nothing installed or removed. */
+  scanFile(): Promise<ScanFileResult>;
   updatePreferences(): Promise<UpdatePreferences>;
   setUpdatePreferences(prefs: UpdatePreferences): Promise<UpdatePreferences>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;

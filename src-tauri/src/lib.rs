@@ -828,6 +828,34 @@ fn set_defender_preference(
     })
 }
 
+/// Opens the native file picker for a `.wotwmod` or `.zip` and scans that one file with
+/// Windows Defender, removing and installing nothing (the admin portal's "Scan on this PC").
+/// Takes no path: the picker runs in Rust, so no path crosses into the WebView (F13).
+#[tauri::command]
+async fn scan_file(window: tauri::WebviewWindow) -> Result<mods::defender::PickedFileScan, String> {
+    let Some(picked) = rfd::AsyncFileDialog::new()
+        .set_title("Scan a file with Windows Defender")
+        .add_filter("Mod files and ZIP archives", &["wotwmod", "zip"])
+        .set_parent(&window)
+        .pick_file()
+        .await
+    else {
+        return Ok(mods::defender::PickedFileScan::Cancelled);
+    };
+
+    let file_name = picked
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let path = picked.path().to_path_buf();
+    let outcome =
+        tokio::task::spawn_blocking(move || mods::defender::scan_file_with_defender(&path))
+            .await
+            .map_err(|error| format!("The scan could not start: {error}"))?;
+    Ok(mods::defender::picked_file_scan(outcome, file_name))
+}
+
 /// Returns the player's saved auto-update and save-version warning preferences.
 #[tauri::command]
 fn get_update_preferences(app: tauri::AppHandle) -> Result<mods::UpdatePreferences, String> {
@@ -1158,6 +1186,7 @@ pub fn run() {
         launch_game,
         get_defender_preference,
         set_defender_preference,
+        scan_file,
         get_update_preferences,
         set_update_preferences,
         list_bug_reports,
@@ -1204,6 +1233,7 @@ pub fn run() {
         launch_game,
         get_defender_preference,
         set_defender_preference,
+        scan_file,
         get_update_preferences,
         set_update_preferences,
         list_bug_reports,

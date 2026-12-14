@@ -26,6 +26,7 @@ import type {
   QueuedSupportRequest,
   ReportCountsRecord,
   SaveAttachmentResult,
+  ScanFileResult,
   SetupSnapshot,
   SimilarBugReport,
   SubmitBugReportResult,
@@ -104,6 +105,7 @@ export const tauriBridge: Bridge = {
     defenderPreference: () => invoke<DefenderPreference>("get_defender_preference"),
     setDefenderPreference: (enabled) =>
       invoke<DefenderPreference>("set_defender_preference", { enabled }),
+    scanFile: () => invoke<ScanFileResult>("scan_file"),
     updatePreferences: () => invoke<UpdatePreferences>("get_update_preferences"),
     setUpdatePreferences: (prefs) =>
       invoke<UpdatePreferences>("set_update_preferences", { prefs }),
