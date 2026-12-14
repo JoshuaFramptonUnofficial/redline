@@ -37,3 +37,8 @@ npm run check       # type-check, lint and tests for the interface; format, lint
 ## The test catalogue
 
 `fixtures/catalogue/` holds a made-up catalogue and the `dev` key that signs it. Developer builds trust that key and nothing else; a release build never does. `npm run catalogue` rebuilds the file. The real keys are made by hand, outside this repository.
+
+## Diagnostics and file scanning
+
+- **Scan a file…** (in Settings): lets any user pick a local `.wotwmod` or `.zip` file via Rust's native file picker and scan it with Microsoft Defender (`MpCmdRun.exe -Scan -ScanType 3 -DisableRemediation`) without installing or removing anything.
+- **Launcher log:** Redline writes a privacy-sanitized action log to `%APPDATA%\Redline\logs\redline.log` (1 MiB cap, 1 rotated file `redline.log.1`). Profile paths, URLs, emails, Steam IDs, and IPs are stripped on write, and the report scrubber runs again before the log is attached to a bug report. The log leaves the PC only when the player attaches it to a report (ticked by default for reports about Redline itself).
