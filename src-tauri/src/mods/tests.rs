@@ -1502,4 +1502,135 @@ fn bridge_types_serialize_matching_typescript_contract() {
     .expect("serialize pref");
     assert_eq!(pref_json["prompted"], true);
     assert_eq!(pref_json["enabled"], true);
+
+    let cancelled_json = serde_json::to_value(InstallModResult::Cancelled { snapshot })
+        .expect("serialize InstallModResult::Cancelled");
+    assert_eq!(cancelled_json["outcome"], "cancelled");
+}
+
+#[test]
+fn scanner_parses_real_project_05_revive_manifest_with_empty_string_game_build() {
+    let dir = TempDir::new("real-05-manifest");
+    let mods_dir = dir.path().join("Mods");
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    // Mirrors the exact mod.json emitted by Unity JsonUtility in Project-05-Revive-v2.2.1.wotwmod.
+    let real_manifest = r#"{
+    "formatVersion": 1,
+    "id": "legacy05.module3-active-26369083",
+    "displayName": "Project 05 Revive",
+    "version": "2.2.1",
+    "author": "@framptonbtw",
+    "slot": "tripod",
+    "creatureId": "legacy05.module3-active-26369083:tripod",
+    "contentProfileId": "",
+    "bundleSha256": "eedb631b65c1f911c7bc4021de8b954817b3f105ebbbe58927508c49cfbcccfe",
+    "unityVersion": "6000.6.0f1",
+    "gameBuild": "",
+    "saveCompatibleFrom": ""
+}"#;
+    let archive_path = mods_dir.join("Project-05-Revive-v2.2.1.wotwmod");
+    fs::write(&archive_path, build_wotwmod_bytes(real_manifest, b"bundle"))
+        .expect("write real-shaped archive");
+
+    let scanned = scan_mods_dir(&mods_dir).expect("scan_mods_dir");
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].manifest.id, "legacy05.module3-active-26369083");
+    assert_eq!(scanned[0].manifest.display_name, "Project 05 Revive");
+    assert_eq!(scanned[0].manifest.version, "2.2.1");
+    assert_eq!(scanned[0].manifest.slot, "tripod");
+    assert_eq!(scanned[0].manifest.game_build, None);
+
+    // Also accept string-encoded numeric gameBuild.
+    let numeric_str_manifest =
+        r#"{"formatVersion":4,"id":"string.build-mod","version":"1.0.0","gameBuild":"27174492"}"#;
+    let numeric_path = mods_dir.join("string-build.wotwmod");
+    fs::write(
+        &numeric_path,
+        build_wotwmod_bytes(numeric_str_manifest, b"bundle"),
+    )
+    .expect("write numeric string archive");
+    let parsed = read_manifest_from_archive(&numeric_path).expect("parse numeric string gameBuild");
+    assert_eq!(parsed.game_build, Some(27_174_492));
+}
+
+#[test]
+fn installer_cancels_in_progress_download_and_cleans_temp_file() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = TempDir::new("install-cancel");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    let mod_id = "cancel.test-mod";
+    let archive = build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":1,"id":"{mod_id}","version":"1.0.0","gameBuild":""}}"#),
+        &vec![b'x'; 256 * 1024],
+    );
+    let expected_sha = sha256_hex(&archive);
+    let (base_url, server) = spawn_mock_http_server(
+        vec![(
+            "/mod.wotwmod".to_string(),
+            MockResponse {
+                status_line: "200 OK",
+                body: archive.clone(),
+            },
+        )],
+        1,
+    );
+
+    let catalogue = test_catalogue(
+        "2026-12-13T12:00:00Z",
+        mod_id,
+        Version {
+            version: "1.0.0".to_string(),
+            game_build: 27_174_492,
+            date: "2026-12-07".to_string(),
+            notes: String::new(),
+            bundle_sha256: expected_sha,
+            size_bytes: archive.len() as u64,
+            file_url: format!("{base_url}/mod.wotwmod"),
+            fallback_url: None,
+            pulled: None,
+            not_working_on: Vec::new(),
+            start_file: None,
+        },
+    );
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_on_progress = Arc::clone(&cancel_flag);
+    let clean_scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
+
+    let outcome = run_async(super::installer::install_mod_into_dirs_cancellable(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        mod_id,
+        None,
+        true,
+        HostPolicy::LoopbackOnly,
+        Some(cancel_flag.as_ref()),
+        || false,
+        clean_scanner,
+        move |_| {
+            cancel_on_progress.store(true, Ordering::Relaxed);
+        },
+    ));
+    server.join().expect("server thread");
+
+    assert_eq!(outcome, InstallPipelineOutcome::Cancelled);
+    assert!(!mods_dir.join(format!("{mod_id}.wotwmod")).exists());
+    let leftover_tmps: Vec<_> = fs::read_dir(&mods_dir)
+        .expect("read Mods")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "cancelled install must delete temp files"
+    );
 }

@@ -367,6 +367,36 @@ describe("buildInstalledModEntries", () => {
     expect(entries[1].installingPercent).toBeNull();
     expect(entries[1].scanned).toBe(false);
   });
+
+  it("matches local mod artwork by title when its id differs from the catalogue", () => {
+    const catalogueListing = makeListing({
+      id: "legacy05.module3-active-26369083",
+      title: "Project 05 Revive",
+      creator: "Joshua Frampton",
+      screenshots: [
+        "https://files.wotwmods.download/pics/legacy05.module3-active-26369083/1.webp",
+      ],
+    });
+    const ogEdition = makeInstalled({
+      id: "legacy05.module3-active-26369083-og",
+      displayName: "Project 05 Revive - OG Movie Sounds",
+      author: "@framptonbtw",
+      version: "2.2.1",
+    });
+
+    const [entry] = buildInstalledModEntries({
+      mods: [ogEdition],
+      listings: [catalogueListing],
+      gameBuild: 27174492,
+      favourites: new Set(),
+    });
+
+    expect(entry.listing).toBeNull();
+    expect(entry.matchedByMetadata).toBe(true);
+    expect(entry.picture).not.toBe("");
+    expect(entry.title).toBe("Project 05 Revive - OG Movie Sounds");
+    expect(entry.updateWaiting).toBe(false);
+  });
 });
 
 describe("filterInstalledMods", () => {

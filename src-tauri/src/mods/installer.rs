@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -91,6 +92,7 @@ pub enum InstallPipelineOutcome {
         defender_notice: Option<String>,
     },
     GameRunning,
+    Cancelled,
     Failed(String),
 }
 
@@ -445,8 +447,15 @@ enum DownloadAttemptError {
     Transport(String),
     /// Hard check failure (e.g. exceeded size limit) that should report directly.
     SizeMismatch,
+    /// Player cancelled the download before completion.
+    Cancelled,
 }
 
+fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|atom| atom.load(Ordering::Relaxed))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_url_to_temp<F>(
     url: &url::Url,
     allow_github_fallback: bool,
@@ -454,11 +463,16 @@ async fn stream_url_to_temp<F>(
     temp_path: &Path,
     expected_size_bytes: u64,
     mod_id: &str,
+    cancel_flag: Option<&AtomicBool>,
     on_progress: &mut F,
 ) -> Result<(u64, String), DownloadAttemptError>
 where
     F: FnMut(InstallProgressEvent),
 {
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadAttemptError::Cancelled);
+    }
+
     let client = build_http_client(allow_github_fallback, policy)
         .map_err(DownloadAttemptError::Transport)?;
 
@@ -466,6 +480,10 @@ where
         client.get(url.as_str()).send().await.map_err(|error| {
             DownloadAttemptError::Transport(format!("Download failed: {error}"))
         })?;
+
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadAttemptError::Cancelled);
+    }
 
     if !response.status().is_success() {
         return Err(DownloadAttemptError::Transport(format!(
@@ -498,6 +516,9 @@ where
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         DownloadAttemptError::Transport(format!("Download interrupted: {error}"))
     })? {
+        if is_cancelled(cancel_flag) {
+            return Err(DownloadAttemptError::Cancelled);
+        }
         downloaded = downloaded
             .checked_add(chunk.len() as u64)
             .ok_or(DownloadAttemptError::SizeMismatch)?;
@@ -526,6 +547,10 @@ where
             last_percent = percent;
             last_emit = Instant::now();
         }
+    }
+
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadAttemptError::Cancelled);
     }
 
     writer.flush().map_err(|error| {
@@ -564,6 +589,7 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 
 /// Runs the complete Plan 5 mod install pipeline against explicit directories
 /// and injectable game-running / Defender / progress hooks.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub async fn install_mod_into_dirs<F, G>(
     data_dir: &Path,
@@ -577,12 +603,54 @@ pub async fn install_mod_into_dirs<F, G>(
     host_policy: HostPolicy,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_mod_into_dirs_cancellable(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        mod_id,
+        requested_version,
+        scan_enabled,
+        host_policy,
+        None,
+        is_game_running,
+        defender_scanner,
+        on_progress,
+    )
+    .await
+}
+
+/// Runs the complete Plan 5 mod install pipeline with an optional cancellation flag.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_mod_into_dirs_cancellable<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    mod_id: &str,
+    requested_version: Option<&str>,
+    scan_enabled: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
     mut on_progress: F,
 ) -> InstallPipelineOutcome
 where
     F: FnMut(InstallProgressEvent),
     G: Fn() -> bool,
 {
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
     if !is_valid_mod_id(mod_id) {
         return InstallPipelineOutcome::Failed("Invalid mod id.".to_string());
     }
@@ -657,14 +725,19 @@ where
         temp_guard.path(),
         version.size_bytes,
         mod_id,
+        cancel_flag,
         &mut on_progress,
     )
     .await
     {
         Ok(pair) => Ok(pair),
+        Err(DownloadAttemptError::Cancelled) => return InstallPipelineOutcome::Cancelled,
         Err(DownloadAttemptError::SizeMismatch) => Err(RECORD_MISMATCH_MESSAGE.to_string()),
         Err(DownloadAttemptError::Transport(primary_err)) => {
             let _ = fs::remove_file(temp_guard.path());
+            if is_cancelled(cancel_flag) {
+                return InstallPipelineOutcome::Cancelled;
+            }
             if let Some(fb_url) = fallback_url {
                 match stream_url_to_temp(
                     &fb_url,
@@ -673,11 +746,15 @@ where
                     temp_guard.path(),
                     version.size_bytes,
                     mod_id,
+                    cancel_flag,
                     &mut on_progress,
                 )
                 .await
                 {
                     Ok(pair) => Ok(pair),
+                    Err(DownloadAttemptError::Cancelled) => {
+                        return InstallPipelineOutcome::Cancelled;
+                    }
                     Err(DownloadAttemptError::SizeMismatch) => {
                         Err(RECORD_MISMATCH_MESSAGE.to_string())
                     }
@@ -699,6 +776,10 @@ where
         Ok(pair) => pair,
         Err(reason) => return InstallPipelineOutcome::Failed(reason),
     };
+
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
 
     // Check 1: exact size match.
     if downloaded_bytes != version.size_bytes {
@@ -754,6 +835,10 @@ where
     } else {
         (false, None)
     };
+
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
 
     // Step 5: atomic swap-in (never unzip, never switch on).
     on_progress(InstallProgressEvent {

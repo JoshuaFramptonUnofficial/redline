@@ -128,6 +128,7 @@ export type InstallModResult =
       defenderNotice: string | null;
     }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
+  | { outcome: "cancelled"; snapshot: InstalledModsSnapshot }
   | { outcome: "failed"; reason: string; snapshot: InstalledModsSnapshot };
 
 export interface DefenderPreference {
@@ -151,6 +152,7 @@ export interface ModsBridge {
     version?: string | null,
     scanWithDefender?: boolean | null,
   ): Promise<InstallModResult>;
+  cancelInstall(modId: string): Promise<void>;
   remove(modId: string): Promise<ModActionResult>;
   openModsFolder(): Promise<void>;
   closeGame(): Promise<CloseGameResult>;

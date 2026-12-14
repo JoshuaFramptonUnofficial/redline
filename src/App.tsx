@@ -75,6 +75,7 @@ export default function App() {
   const [openListingId, setOpenListingId] = useState<string | null>(null);
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
+  const [refreshingMods, setRefreshingMods] = useState(false);
   const [defenderPref, setDefenderPref] = useState<DefenderPreference>({
     prompted: false,
     enabled: true,
@@ -174,6 +175,8 @@ export default function App() {
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "install", modId, version, scanWithDefender });
+        } else if (result.outcome === "cancelled") {
+          // Player stopped the download; leave the page clean without an error banner.
         } else if (result.outcome === "failed") {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
         } else if (result.defenderNotice) {
@@ -405,6 +408,19 @@ export default function App() {
     setCloseGameError(null);
   }, [gameOpenPrompt]);
 
+  const handleManualRefreshMods = useCallback(async () => {
+    setRefreshingMods(true);
+    try {
+      await refreshMods();
+    } finally {
+      setRefreshingMods(false);
+    }
+  }, [refreshMods]);
+
+  const handleCancelInstall = useCallback((modId: string) => {
+    void bridge.mods.cancelInstall(modId).catch(() => {});
+  }, []);
+
   const handleOpenModsFolder = useCallback(() => {
     void bridge.mods.openModsFolder().catch(() => {});
   }, []);
@@ -479,9 +495,17 @@ export default function App() {
     !isParts && openListingId && !matchedCatalogueListing
       ? (installedById.get(openListingId) ?? null)
       : null;
+  const matchedMetadataListing =
+    matchedLocalMod && loadedCatalogue
+      ? (loadedCatalogue.listings.find((candidate) => {
+          const a = matchedLocalMod.displayName.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const b = candidate.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          return a.length >= 3 && (a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `));
+        }) ?? null)
+      : null;
   const openListing =
     matchedCatalogueListing ??
-    (matchedLocalMod ? createLocalListingFallback(matchedLocalMod) : null);
+    (matchedLocalMod ? createLocalListingFallback(matchedLocalMod, matchedMetadataListing) : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
   const openInstalledEntry = openListing
@@ -567,6 +591,7 @@ export default function App() {
         installing={installingMap[openListing.id] ?? null}
         installError={installErrors[openListing.id] ?? null}
         defenderNotice={defenderNotices[openListing.id] ?? null}
+        onCancelInstall={() => handleCancelInstall(openListing.id)}
         onBack={() => setOpenListingId(null)}
         onToggleFavourite={(next) => handleToggleFavourite(openListing.id, next)}
         onOpenListing={(listingId) => setOpenListingId(listingId)}
@@ -637,6 +662,8 @@ export default function App() {
             onToggleFavourite={handleToggleFavourite}
             onOpenMod={(modId) => setOpenListingId(modId)}
             onOpenModsFolder={handleOpenModsFolder}
+            onRefresh={() => void handleManualRefreshMods()}
+            refreshing={refreshingMods}
             onBrowse={() => setActivePage("browse")}
           />
         ) : activePage === "game" ? (

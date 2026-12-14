@@ -180,6 +180,8 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       };
     },
 
+    async cancelInstall(): Promise<void> {},
+
     async remove(modId: string): Promise<ModActionResult> {
       if (gameRunning) {
         return { outcome: "gameRunning", snapshot: snapshot() };

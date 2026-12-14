@@ -65,6 +65,7 @@ export const tauriBridge: Bridge = {
         version: version ?? null,
         scanWithDefender: scanWithDefender ?? null,
       }),
+    cancelInstall: (modId) => invoke<void>("cancel_install", { modId }),
     remove: (modId) => invoke<ModActionResult>("remove_mod", { modId }),
     openModsFolder: () => invoke<void>("open_mods_folder"),
     closeGame: () => invoke<CloseGameResult>("close_game"),

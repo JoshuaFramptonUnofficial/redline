@@ -142,7 +142,10 @@ export function resolveInstalledVersionMarks(
 export interface InstalledModEntry {
   id: string;
   installed: InstalledModInfo;
+  /** Exact ID catalogue match, if this mod's ID is in the signed catalogue. */
   listing: CatalogueListing | null;
+  /** True when artwork/metadata came from a title fallback match rather than an exact ID match. */
+  matchedByMetadata: boolean;
   title: string;
   creator: string;
   picture: string;
@@ -157,6 +160,38 @@ export interface InstalledModEntry {
   enabled: boolean;
   installingPercent: number | null;
   duplicate: boolean;
+}
+
+function normalizeMatchText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function findMetadataFallbackListing(
+  installed: InstalledModInfo,
+  listings: readonly CatalogueListing[],
+): CatalogueListing | null {
+  const normName = normalizeMatchText(installed.displayName);
+  if (normName.length < 3) return null;
+
+  const exactTitleMatches = listings.filter(
+    (candidate) => normalizeMatchText(candidate.title) === normName,
+  );
+  if (exactTitleMatches.length === 1) {
+    return exactTitleMatches[0];
+  }
+
+  // Fallback for edition variants (e.g. "Project 05 Revive - OG Movie Sounds" matching "Project 05 Revive").
+  const prefixMatches = listings.filter((candidate) => {
+    const candidateTitle = normalizeMatchText(candidate.title);
+    return (
+      candidateTitle.length >= 4 &&
+      (normName.startsWith(`${candidateTitle} `) || candidateTitle.startsWith(`${normName} `))
+    );
+  });
+  return prefixMatches.length === 1 ? prefixMatches[0] : null;
 }
 
 export interface BuildInstalledModEntriesOptions {
@@ -189,31 +224,38 @@ export function buildInstalledModEntries({
   const duplicateSet = new Set(duplicateIds);
 
   const entries: InstalledModEntry[] = mods.map((installed) => {
-    const listing = listingById.get(installed.id) ?? null;
-    const availability = listing
-      ? resolveListingAvailability(listing, gameBuild, listings)
+    const exactListing = listingById.get(installed.id) ?? null;
+    const fallbackListing = exactListing
+      ? null
+      : findMetadataFallbackListing(installed, listings);
+    const matchedByMetadata = exactListing === null && fallbackListing !== null;
+    const displayListing = exactListing ?? fallbackListing;
+    const availability = exactListing
+      ? resolveListingAvailability(exactListing, gameBuild, listings)
       : null;
 
-    const title = listing?.title ?? (installed.displayName.trim() || installed.id);
-    const creator = listing?.creator ?? (installed.author.trim() || "Local mod");
-    const picture = listing ? resolvePictureUrl(listing.screenshots[0]) : "";
+    const title = exactListing?.title ?? (installed.displayName.trim() || installed.id);
+    const creator =
+      exactListing?.creator ??
+      (installed.author.trim() || fallbackListing?.creator || "Local mod");
+    const picture = displayListing ? resolvePictureUrl(displayListing.screenshots[0]) : "";
     const version =
       installed.version.trim() ||
       availability?.recommendedVersion?.version ||
       availability?.latestVersion?.version ||
       "";
-    const kind: ListingKind = listing?.kind ?? "mod";
+    const kind: ListingKind = displayListing?.kind ?? "mod";
 
     const updateStatus = resolveInstalledUpdate(
       installed.version,
-      listing,
+      exactListing,
       gameBuild,
       listings,
       availability ?? undefined,
     );
     const marks = resolveInstalledVersionMarks(
       installed.version,
-      listing,
+      exactListing,
       gameBuild,
     );
 
@@ -222,7 +264,8 @@ export function buildInstalledModEntries({
     return {
       id: installed.id,
       installed,
-      listing,
+      listing: exactListing,
+      matchedByMetadata,
       title,
       creator,
       picture,
@@ -287,23 +330,26 @@ export function countWaitingUpdates(
  */
 export function createLocalListingFallback(
   mod: InstalledModInfo,
+  matchedListing?: CatalogueListing | null,
 ): CatalogueListing {
   const title = mod.displayName.trim() || mod.id;
-  const creator = mod.author.trim() || "Local mod";
+  const creator = mod.author.trim() || matchedListing?.creator || "Local mod";
   const version = mod.version.trim();
 
   return {
     id: mod.id,
-    kind: "mod",
-    category: mod.slot.trim() || "mod",
+    kind: matchedListing?.kind ?? "mod",
+    category: matchedListing?.category ?? (mod.slot.trim() || "mod"),
     title,
     creator,
-    description: "Installed locally on this PC. Not listed in the catalogue.",
-    coOwners: [],
-    screenshots: [],
+    description:
+      matchedListing?.description ??
+      "Installed locally on this PC. Not listed in the catalogue.",
+    coOwners: matchedListing?.coOwners ?? [],
+    screenshots: matchedListing?.screenshots ?? [],
     parts: [],
     addons: [],
-    donationLink: null,
+    donationLink: matchedListing?.donationLink ?? null,
     brokenForBuilds: [],
     versions: version
       ? [

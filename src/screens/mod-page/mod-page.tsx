@@ -87,6 +87,7 @@ export interface ModPageProps {
   installing?: InstallProgressEvent | null;
   installError?: string | null;
   defenderNotice?: string | null;
+  onCancelInstall?: () => void;
   onRetryInstall?: () => void;
   onDismissNotice?: () => void;
   localOnly?: boolean;
@@ -140,6 +141,7 @@ export function ModPage({
   installing = null,
   installError = null,
   defenderNotice = null,
+  onCancelInstall,
   onRetryInstall,
   onDismissNotice,
   localOnly = false,
@@ -371,19 +373,28 @@ export function ModPage({
       const percent = clampInstallPercent(installing.percent);
       const stageLabel = formatInstallStage(installing.stage);
       return (
-        <div
-          className="inline-flex h-(--button-height) items-center gap-2.5 rounded-full border border-line bg-raised px-3.5 text-body text-text"
-          aria-live="polite"
-        >
-          <ProgressRing
-            value={percent}
-            size={20}
-            label={`${stageLabel} ${percent}%`}
-          />
-          <span className="headline text-label leading-none tracking-label">
-            {stageLabel}
-          </span>
-          <span className="numeral text-small text-second">{percent}%</span>
+        <div className="inline-flex items-center gap-2">
+          <div
+            className="inline-flex h-(--button-height) items-center gap-2.5 rounded-full border border-line bg-raised px-3.5 text-body text-text"
+            aria-live="polite"
+          >
+            <ProgressRing
+              value={percent}
+              size={20}
+              label={`${stageLabel} ${percent}%`}
+            />
+            <span className="headline text-label leading-none tracking-label">
+              {stageLabel}
+            </span>
+            <span className="numeral text-small text-second">{percent}%</span>
+          </div>
+          {onCancelInstall && (
+            <IconButton
+              icon={X}
+              label="Cancel install"
+              onClick={onCancelInstall}
+            />
+          )}
         </div>
       );
     }

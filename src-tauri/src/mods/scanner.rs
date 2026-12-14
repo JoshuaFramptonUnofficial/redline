@@ -33,6 +33,28 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Unity's `JsonUtility` serializes `gameBuild` as a string (often `""` or `"27174492"`),
+/// while other manifests may omit it, set `null`, or write a JSON integer. Accept all of
+/// them without failing to read an otherwise valid `mod.json`.
+fn deserialize_optional_game_build<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(num)) => num.as_u64().filter(|&n| n > 0),
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok().filter(|&n| n > 0)
+            }
+        }
+        _ => None,
+    })
+}
+
 /// Subset of `mod.json` fields needed by Redline for listing, verification,
 /// and exact `profile.json` slot routing.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -55,7 +77,7 @@ pub struct ModManifest {
     pub unity_version: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bundle_sha256: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_game_build")]
     pub game_build: Option<u64>,
 }
 

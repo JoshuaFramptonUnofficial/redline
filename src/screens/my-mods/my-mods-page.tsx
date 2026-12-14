@@ -3,6 +3,7 @@ import {
   Folder,
   LayoutGrid,
   LayoutList,
+  RefreshCw,
   Search,
   TriangleAlert,
 } from "lucide-react";
@@ -44,6 +45,8 @@ export interface MyModsPageProps {
   onToggleFavourite: (modId: string, favourite: boolean) => void;
   onOpenMod: (modId: string) => void;
   onOpenModsFolder: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   onBrowse: () => void;
 }
 
@@ -60,6 +63,8 @@ export function MyModsPage({
   onToggleFavourite,
   onOpenMod,
   onOpenModsFolder,
+  onRefresh,
+  refreshing = false,
   onBrowse,
 }: MyModsPageProps) {
   const [search, setSearch] = useState("");
@@ -99,6 +104,16 @@ export function MyModsPage({
             aria-label="Search mods"
             className="w-[220px] sm:w-[260px]"
           />
+
+          {onRefresh && (
+            <IconButton
+              icon={RefreshCw}
+              label="Refresh mods"
+              onClick={onRefresh}
+              disabled={refreshing}
+              className={refreshing ? "[&_svg]:animate-spin" : undefined}
+            />
+          )}
 
           <IconButton
             icon={Folder}

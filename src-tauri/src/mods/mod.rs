@@ -13,11 +13,14 @@ pub mod scanner;
 mod tests;
 
 use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 
@@ -49,10 +52,11 @@ pub const STEAM_LAUNCH_URI: &str = "steam://rungameid/5266200";
 /// Message returned when launching a manual (non-Steam) copy of the game.
 pub const MANUAL_LAUNCH_MESSAGE: &str = "Start the game from its folder.";
 
-/// Tracks in-flight mod installations so double-clicking Install cannot race.
+/// Tracks in-flight mod installations so double-clicking Install cannot race
+/// and an active download can be cancelled cleanly by mod ID.
 #[derive(Default)]
 pub struct ModsRuntime {
-    installing: Mutex<HashSet<String>>,
+    installing: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// RAII guard that clears an active install entry when the command exits.
@@ -62,20 +66,42 @@ pub struct InstallSlotGuard<'a> {
 }
 
 impl ModsRuntime {
-    /// Reserves `mod_id` for an active install, returning an error if it is
-    /// already being installed.
-    pub fn acquire_install(&self, mod_id: &str) -> Result<InstallSlotGuard<'_>, String> {
+    /// Reserves `mod_id` for an active install and returns a guard plus a shared
+    /// cancellation flag, or an error if it is already being installed.
+    pub fn acquire_install(
+        &self,
+        mod_id: &str,
+    ) -> Result<(InstallSlotGuard<'_>, Arc<AtomicBool>), String> {
         let mut active = self
             .installing
             .lock()
             .map_err(|_| "Install state lock failed.".to_string())?;
-        if !active.insert(mod_id.to_string()) {
+        if active.contains_key(mod_id) {
             return Err("This mod is already installing.".to_string());
         }
-        Ok(InstallSlotGuard {
-            runtime: self,
-            mod_id: mod_id.to_string(),
-        })
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        active.insert(mod_id.to_string(), Arc::clone(&cancel_flag));
+        Ok((
+            InstallSlotGuard {
+                runtime: self,
+                mod_id: mod_id.to_string(),
+            },
+            cancel_flag,
+        ))
+    }
+
+    /// Signals an in-flight install for `mod_id` to stop cleanly.
+    pub fn cancel_install(&self, mod_id: &str) -> Result<bool, String> {
+        let active = self
+            .installing
+            .lock()
+            .map_err(|_| "Install state lock failed.".to_string())?;
+        if let Some(flag) = active.get(mod_id) {
+            flag.store(true, Ordering::Relaxed);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -158,6 +184,9 @@ pub enum InstallModResult {
         defender_notice: Option<String>,
     },
     GameRunning {
+        snapshot: InstalledModsSnapshot,
+    },
+    Cancelled {
         snapshot: InstalledModsSnapshot,
     },
     Failed {

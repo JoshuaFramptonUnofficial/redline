@@ -440,8 +440,8 @@ async fn install_mod(
     let data_dir = mods::resolve_default_data_dir()?;
     let saved = state::load_state(&dir);
 
-    let _slot_guard = match mods_runtime.acquire_install(&mod_id) {
-        Ok(guard) => guard,
+    let (_slot_guard, cancel_flag) = match mods_runtime.acquire_install(&mod_id) {
+        Ok(pair) => pair,
         Err(reason) => {
             let snapshot = mods::build_installed_snapshot(
                 &data_dir,
@@ -470,7 +470,7 @@ async fn install_mod(
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
     let emit_app = app.clone();
 
-    let outcome = mods::installer::install_mod_into_dirs(
+    let outcome = mods::installer::install_mod_into_dirs_cancellable(
         &data_dir,
         &dir,
         &catalogue,
@@ -480,6 +480,7 @@ async fn install_mod(
         version.as_deref(),
         scan_enabled,
         mods::installer::HostPolicy::Strict,
+        Some(cancel_flag.as_ref()),
         mods::process::is_game_running,
         scanner,
         move |event| {
@@ -507,10 +508,26 @@ async fn install_mod(
         mods::installer::InstallPipelineOutcome::GameRunning => {
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
+        mods::installer::InstallPipelineOutcome::Cancelled => {
+            Ok(mods::InstallModResult::Cancelled { snapshot })
+        }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
             Ok(mods::InstallModResult::Failed { reason, snapshot })
         }
     }
+}
+
+/// Signals an in-progress install for `mod_id` to stop and clean up its temp file.
+#[tauri::command]
+fn cancel_install(
+    mod_id: String,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<(), String> {
+    if !catalogue::is_valid_mod_id(&mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    let _ = mods_runtime.cancel_install(&mod_id)?;
+    Ok(())
 }
 
 /// Disables an installed mod in `profile.json` and deletes it from `Mods\`.
@@ -596,6 +613,7 @@ pub fn run() {
         list_installed_mods,
         set_mod_enabled,
         install_mod,
+        cancel_install,
         remove_mod,
         open_mods_folder,
         close_game,
@@ -618,6 +636,7 @@ pub fn run() {
         list_installed_mods,
         set_mod_enabled,
         install_mod,
+        cancel_install,
         remove_mod,
         open_mods_folder,
         close_game,
