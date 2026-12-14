@@ -1,0 +1,363 @@
+import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
+import { kindLabel } from "./kinds";
+
+export const APPROVED_IMAGE_ORIGIN = "https://files.wotwmods.download";
+
+const HOURS_MS = 60 * 60 * 1000;
+
+/** Accepts only HTTPS image URLs served from the approved catalogue host. */
+export function isApprovedImageUrl(url: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.origin === APPROVED_IMAGE_ORIGIN &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** True when `generatedAt` cannot be parsed or is older than `maxAgeHours` (default 24). */
+export function isCatalogueStale(
+  generatedAt: string,
+  now: Date = new Date(),
+  maxAgeHours = 24,
+): boolean {
+  const generatedMs = Date.parse(generatedAt);
+  if (!Number.isFinite(generatedMs)) return true;
+
+  const nowMs = now.getTime();
+  if (!Number.isFinite(nowMs)) return true;
+
+  return nowMs - generatedMs > maxAgeHours * HOURS_MS;
+}
+
+/**
+ * Returns a new array sorted descending by ISO date string, breaking same-day ties
+ * by placing later entries in the original catalogue array first.
+ */
+export function sortVersionsNewestFirst(
+  versions: readonly CatalogueVersion[],
+): CatalogueVersion[] {
+  return versions
+    .map((version, index) => ({ version, index }))
+    .sort((a, b) => {
+      if (a.version.date !== b.version.date) {
+        return a.version.date < b.version.date ? 1 : -1;
+      }
+      return b.index - a.index;
+    })
+    .map((entry) => entry.version);
+}
+
+/**
+ * True when a version is not pulled and can be installed on `gameBuild`
+ * (or on any build when `gameBuild` is null).
+ */
+export function isVersionDownloadableOnBuild(
+  version: CatalogueVersion,
+  gameBuild: number | null,
+): boolean {
+  return (
+    version.pulled === null &&
+    (gameBuild === null ||
+      (version.gameBuild <= gameBuild && !version.notWorkingOn.includes(gameBuild)))
+  );
+}
+
+export interface ListingAvailability {
+  hiddenForBuild: boolean;
+  latestVersion: CatalogueVersion | null;
+  recommendedVersion: CatalogueVersion | null;
+  needsNewerGame: boolean;
+  requiredBuild: number | null;
+  marked: boolean;
+  latestIsMarked: boolean;
+  latestNeedsNewerGame: boolean;
+  worksOnGame: boolean;
+}
+
+function resolveListingAvailabilityInternal(
+  listing: CatalogueListing,
+  gameBuild: number | null,
+  allListings: readonly CatalogueListing[] | undefined,
+  visited: ReadonlySet<string>,
+): ListingAvailability {
+  const hiddenForBuild = gameBuild !== null && listing.brokenForBuilds.includes(gameBuild);
+  const sorted = sortVersionsNewestFirst(listing.versions);
+  const nonPulled = sorted.filter((version) => version.pulled === null);
+
+  const latestVersion = nonPulled[0] ?? null;
+  const ownRecommended =
+    nonPulled.find((version) => isVersionDownloadableOnBuild(version, gameBuild)) ?? null;
+
+  const latestIsMarked =
+    latestVersion !== null &&
+    gameBuild !== null &&
+    latestVersion.notWorkingOn.includes(gameBuild);
+  const latestNeedsNewerGame =
+    latestVersion !== null && gameBuild !== null && latestVersion.gameBuild > gameBuild;
+
+  const hasCompatibleBuildVersion =
+    gameBuild === null
+      ? nonPulled.length > 0
+      : nonPulled.some((version) => version.gameBuild <= gameBuild);
+  const tooNewVersions =
+    gameBuild === null ? [] : nonPulled.filter((version) => version.gameBuild > gameBuild);
+
+  const ownNeedsNewerGame =
+    ownRecommended === null && tooNewVersions.length > 0 && !hasCompatibleBuildVersion;
+  const ownRequiredBuild = ownNeedsNewerGame
+    ? Math.min(...tooNewVersions.map((version) => version.gameBuild))
+    : null;
+  const ownMarked =
+    !ownNeedsNewerGame &&
+    ownRecommended === null &&
+    gameBuild !== null &&
+    nonPulled.some(
+      (version) => version.gameBuild <= gameBuild && version.notWorkingOn.includes(gameBuild),
+    );
+
+  let recommendedVersion = ownRecommended;
+  let needsNewerGame = ownNeedsNewerGame;
+  let requiredBuild = ownRequiredBuild;
+  let marked = ownMarked;
+
+  if (listing.kind === "pack" && allListings !== undefined) {
+    const requiredParts = listing.parts.filter((part) => part.required);
+    if (requiredParts.length > 0) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(listing.id);
+
+      let partFailed = false;
+      let partNeedsNewerGame = false;
+      let partMarked = false;
+      let blockingBuild: number | null = ownRequiredBuild;
+
+      for (const part of requiredParts) {
+        const partListing = allListings.find((item) => item.id === part.modId);
+        if (!partListing || nextVisited.has(partListing.id)) {
+          partFailed = true;
+          continue;
+        }
+
+        const partAvailability = resolveListingAvailabilityInternal(
+          partListing,
+          gameBuild,
+          allListings,
+          nextVisited,
+        );
+
+        if (partAvailability.hiddenForBuild || partAvailability.recommendedVersion === null) {
+          partFailed = true;
+          if (partAvailability.needsNewerGame) {
+            partNeedsNewerGame = true;
+            if (partAvailability.requiredBuild !== null) {
+              blockingBuild =
+                blockingBuild === null
+                  ? partAvailability.requiredBuild
+                  : Math.max(blockingBuild, partAvailability.requiredBuild);
+            }
+          } else if (partAvailability.marked) {
+            partMarked = true;
+          }
+        }
+      }
+
+      if (partFailed) {
+        recommendedVersion = null;
+        needsNewerGame = ownNeedsNewerGame || partNeedsNewerGame;
+        requiredBuild = needsNewerGame ? blockingBuild : null;
+        marked = !needsNewerGame && (ownMarked || partMarked);
+      }
+    }
+  }
+
+  const worksOnGame =
+    !hiddenForBuild && !needsNewerGame && !marked && recommendedVersion !== null;
+
+  return {
+    hiddenForBuild,
+    latestVersion,
+    recommendedVersion,
+    needsNewerGame,
+    requiredBuild,
+    marked,
+    latestIsMarked,
+    latestNeedsNewerGame,
+    worksOnGame,
+  };
+}
+
+/**
+ * Resolves compatibility and recommended version for one listing on `gameBuild`.
+ * When `allListings` is supplied, packs also validate every required part.
+ */
+export function resolveListingAvailability(
+  listing: CatalogueListing,
+  gameBuild: number | null,
+  allListings?: readonly CatalogueListing[],
+): ListingAvailability {
+  return resolveListingAvailabilityInternal(listing, gameBuild, allListings, new Set());
+}
+
+export type BrowseSort = "popular" | "downloads" | "newest" | "updated";
+export type BrowseViewMode = "tiles" | "list";
+
+export interface BrowseFilters {
+  worksOnMyGame: boolean;
+  favouritesOnly: boolean;
+  kinds: string[];
+  search: string;
+  sort: BrowseSort;
+}
+
+export const DEFAULT_BROWSE_FILTERS: BrowseFilters = {
+  worksOnMyGame: true,
+  favouritesOnly: false,
+  kinds: [],
+  search: "",
+  sort: "popular",
+};
+
+export type DownloadCountsMap = Record<string, { total: number; recent7d: number }>;
+
+export interface ResolvedBrowseListing {
+  listing: CatalogueListing;
+  availability: ListingAvailability;
+  favourite: boolean;
+}
+
+export interface FilterListingsOptions {
+  gameBuild: number | null;
+  favourites: ReadonlySet<string>;
+  downloadCounts?: DownloadCountsMap;
+}
+
+function latestVersionDate(listing: CatalogueListing): string {
+  const sorted = sortVersionsNewestFirst(listing.versions);
+  const nonPulled = sorted.find((version) => version.pulled === null);
+  return nonPulled?.date ?? sorted[0]?.date ?? "";
+}
+
+function earliestVersionDate(listing: CatalogueListing): string {
+  let earliest = "";
+  for (const version of listing.versions) {
+    if (earliest === "" || version.date < earliest) {
+      earliest = version.date;
+    }
+  }
+  return earliest;
+}
+
+function compareDateDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
+function compareTitleAsc(a: CatalogueListing, b: CatalogueListing): number {
+  const diff = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  return diff !== 0 ? diff : a.id.localeCompare(b.id);
+}
+
+function matchesKind(listing: CatalogueListing, kinds: readonly string[]): boolean {
+  if (kinds.length === 0) return true;
+  if (kinds.includes("tool") && listing.kind === "tool") return true;
+  return kinds.includes(listing.category);
+}
+
+function matchesSearch(listing: CatalogueListing, query: string): boolean {
+  if (!query) return true;
+  if (listing.title.toLowerCase().includes(query)) return true;
+  if (listing.creator.toLowerCase().includes(query)) return true;
+  if (listing.coOwners.some((owner) => owner.toLowerCase().includes(query))) return true;
+  if (listing.description.toLowerCase().includes(query)) return true;
+  if (listing.category.toLowerCase().includes(query)) return true;
+  if (kindLabel(listing.category, listing.kind).toLowerCase().includes(query)) return true;
+  return false;
+}
+
+/**
+ * Filters and sorts catalogue listings for Browse.
+ * Always hides `brokenForBuilds` listings and always pins favourites to the top
+ * while preserving the chosen sort order within favourites and non-favourites.
+ */
+export function filterAndSortListings(
+  listings: readonly CatalogueListing[],
+  filters: BrowseFilters,
+  options: FilterListingsOptions,
+): ResolvedBrowseListing[] {
+  const query = filters.search.trim().toLowerCase();
+  const counts = options.downloadCounts ?? {};
+
+  const resolved: ResolvedBrowseListing[] = [];
+  for (const listing of listings) {
+    const availability = resolveListingAvailability(listing, options.gameBuild, listings);
+    if (availability.hiddenForBuild) continue;
+    if (filters.worksOnMyGame && !availability.worksOnGame) continue;
+
+    const favourite = options.favourites.has(listing.id);
+    if (filters.favouritesOnly && !favourite) continue;
+    if (!matchesKind(listing, filters.kinds)) continue;
+    if (!matchesSearch(listing, query)) continue;
+
+    resolved.push({ listing, availability, favourite });
+  }
+
+  resolved.sort((a, b) => {
+    if (a.favourite !== b.favourite) {
+      return a.favourite ? -1 : 1;
+    }
+
+    switch (filters.sort) {
+      case "popular": {
+        const recentDiff = (counts[b.listing.id]?.recent7d ?? 0) - (counts[a.listing.id]?.recent7d ?? 0);
+        if (recentDiff !== 0) return recentDiff;
+        const dateDiff = compareDateDesc(
+          latestVersionDate(a.listing),
+          latestVersionDate(b.listing),
+        );
+        return dateDiff !== 0 ? dateDiff : compareTitleAsc(a.listing, b.listing);
+      }
+      case "downloads": {
+        const totalDiff = (counts[b.listing.id]?.total ?? 0) - (counts[a.listing.id]?.total ?? 0);
+        if (totalDiff !== 0) return totalDiff;
+        const dateDiff = compareDateDesc(
+          latestVersionDate(a.listing),
+          latestVersionDate(b.listing),
+        );
+        return dateDiff !== 0 ? dateDiff : compareTitleAsc(a.listing, b.listing);
+      }
+      case "newest": {
+        const dateDiff = compareDateDesc(
+          earliestVersionDate(a.listing),
+          earliestVersionDate(b.listing),
+        );
+        return dateDiff !== 0 ? dateDiff : compareTitleAsc(a.listing, b.listing);
+      }
+      case "updated": {
+        const dateDiff = compareDateDesc(
+          latestVersionDate(a.listing),
+          latestVersionDate(b.listing),
+        );
+        return dateDiff !== 0 ? dateDiff : compareTitleAsc(a.listing, b.listing);
+      }
+    }
+  });
+
+  return resolved;
+}
+
+/** True when any filter differs from its default state (sort does not count as an active filter). */
+export function hasActiveFilters(filters: BrowseFilters): boolean {
+  return (
+    filters.worksOnMyGame !== DEFAULT_BROWSE_FILTERS.worksOnMyGame ||
+    filters.favouritesOnly !== DEFAULT_BROWSE_FILTERS.favouritesOnly ||
+    filters.kinds.length > 0 ||
+    filters.search.trim().length > 0
+  );
+}

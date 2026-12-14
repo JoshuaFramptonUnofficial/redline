@@ -102,4 +102,18 @@ describe("createMockBridge", () => {
     expect(reset?.termsAcceptedVersion).toBe(0);
     expect(reset?.game.status).toBe("unset");
   });
+
+  it("tracks favourites and refreshes the catalogue in memory", async () => {
+    const load = vi.fn(async () => ({ payload: samplePayload(), signature: "ed25519:abc" }));
+    const bridge = createMockBridge(load);
+
+    expect(await bridge.favourites.list()).toEqual([]);
+    expect(await bridge.favourites.set("example-core", true)).toEqual(["example-core"]);
+    expect(await bridge.favourites.set("example-core", true)).toEqual(["example-core"]);
+    expect(await bridge.favourites.set("example-core", false)).toEqual([]);
+
+    const refreshed = await bridge.refreshCatalogue();
+    expect(refreshed.state).toBe("mock");
+    expect(load).toHaveBeenCalledTimes(1);
+  });
 });

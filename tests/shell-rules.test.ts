@@ -78,6 +78,22 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     expect(devCsp).toContain("ws://localhost:1420");
   });
 
+  it("allow remote pictures only from the approved files host over HTTPS", () => {
+    const { csp, devCsp } = tauri.app.security;
+    for (const policy of [csp, devCsp]) {
+      const match = policy.match(/(?:^|;\s*)img-src\s+([^;]+)/);
+      expect(match, "img-src directive is missing").not.toBeNull();
+      const sources = (match?.[1] ?? "").trim().split(/\s+/).sort();
+      expect(sources).toEqual([
+        "'self'",
+        "asset:",
+        "data:",
+        "http://asset.localhost",
+        "https://files.wotwmods.download",
+      ]);
+    }
+  });
+
   it("give the interface nothing beyond Tauri's core permissions", () => {
     for (const permission of capabilityPermissions()) {
       expect(permission.startsWith("core:"), `${permission} is not a core permission`).toBe(true);

@@ -275,3 +275,158 @@ fn a_signature_of_the_wrong_length_is_refused() {
     let error = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap_err();
     assert!(matches!(error, CatalogueError::BadSignature));
 }
+
+#[test]
+fn mod_id_validation_accepts_valid_ids() {
+    assert!(is_valid_mod_id("abc"));
+    assert!(is_valid_mod_id("legacy05.module3-active-26369083"));
+    assert!(is_valid_mod_id("a_b-c.09"));
+    assert!(is_valid_mod_id("com0"));
+    assert!(is_valid_mod_id("com10"));
+    assert!(is_valid_mod_id("lpt0"));
+    assert!(is_valid_mod_id("console"));
+    assert!(is_valid_mod_id("mod.con"));
+    assert!(is_valid_mod_id(&"a".repeat(96)));
+}
+
+#[test]
+fn mod_id_validation_rejects_bad_lengths_chars_and_dots() {
+    assert!(!is_valid_mod_id(""));
+    assert!(!is_valid_mod_id("ab"));
+    assert!(!is_valid_mod_id(&"a".repeat(97)));
+    assert!(!is_valid_mod_id("Abc"));
+    assert!(!is_valid_mod_id("legacy05.Mod"));
+    assert!(!is_valid_mod_id("mod id"));
+    assert!(!is_valid_mod_id("a/b"));
+    assert!(!is_valid_mod_id(r"a\b"));
+    assert!(!is_valid_mod_id("a:b"));
+    assert!(!is_valid_mod_id("mod-é"));
+    assert!(!is_valid_mod_id(".abc"));
+    assert!(!is_valid_mod_id("abc."));
+    assert!(!is_valid_mod_id("a..b"));
+    assert!(!is_valid_mod_id("..."));
+}
+
+#[test]
+fn mod_id_validation_rejects_windows_reserved_device_names() {
+    let reserved = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    for name in reserved {
+        assert!(!is_valid_mod_id(name), "should reject {name}");
+        let dotted = format!("{name}.mod");
+        assert!(!is_valid_mod_id(&dotted), "should reject {dotted}");
+        let upper = name.to_ascii_uppercase();
+        assert!(!is_valid_mod_id(&upper), "should reject {upper}");
+    }
+}
+
+struct TempDir {
+    path: std::path::PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("redline-catalogue-test-{label}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn cached_catalogue_loads_valid_signed_file() {
+    let dir = TempDir::new("valid");
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let envelope = signed_envelope(&signing, &full_payload_text(), "dev");
+    fs::write(dir.path().join(CACHE_FILE_NAME), envelope).expect("write cache");
+
+    let loaded = load_cached_catalogue(dir.path(), &trusted, Some(7))
+        .expect("valid cache should verify")
+        .expect("cache file exists");
+    assert_eq!(loaded.number, 7);
+    assert_eq!(loaded.listings.len(), 4);
+}
+
+#[test]
+fn cached_catalogue_returns_none_when_missing() {
+    let dir = TempDir::new("missing");
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+
+    let loaded =
+        load_cached_catalogue(dir.path(), &trusted, None).expect("missing cache should not error");
+    assert!(loaded.is_none());
+}
+
+#[test]
+fn cached_catalogue_rejects_tampered_file() {
+    let dir = TempDir::new("tampered");
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let envelope = signed_envelope(&signing, &payload_with_number(7), "dev");
+    let tampered = envelope.replace("\"number\":7", "\"number\":8");
+    fs::write(dir.path().join(CACHE_FILE_NAME), tampered).expect("write tampered cache");
+
+    let error = load_cached_catalogue(dir.path(), &trusted, None).unwrap_err();
+    assert!(matches!(error, CatalogueError::BadSignature));
+}
+
+#[test]
+fn cached_catalogue_rejects_older_number() {
+    let dir = TempDir::new("older");
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let envelope = signed_envelope(&signing, &payload_with_number(5), "dev");
+    fs::write(dir.path().join(CACHE_FILE_NAME), envelope).expect("write older cache");
+
+    let error = load_cached_catalogue(dir.path(), &trusted, Some(6)).unwrap_err();
+    assert!(matches!(
+        error,
+        CatalogueError::OldCatalogue { seen: 6, got: 5 }
+    ));
+}
+
+#[test]
+fn cached_catalogue_rejects_oversized_file() {
+    let dir = TempDir::new("oversized");
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let file = fs::File::create(dir.path().join(CACHE_FILE_NAME)).expect("create oversized cache");
+    file.set_len(MAX_CATALOGUE_BYTES + 1)
+        .expect("set oversized length");
+
+    let error = load_cached_catalogue(dir.path(), &trusted, None).unwrap_err();
+    assert!(matches!(error, CatalogueError::Malformed(_)));
+}
+
+#[cfg(dev)]
+#[test]
+fn dev_browse_fixture_verifies_and_holds_only_project_05_revive() {
+    let catalogue = dev_catalogue::load_dev_catalogue().expect("dev-browse.json should verify");
+    assert_eq!(catalogue.schema_version, 1);
+    assert_eq!(catalogue.listings.len(), 1);
+    assert_eq!(catalogue.listings[0].id, "legacy05.module3-active-26369083");
+    assert_eq!(catalogue.listings[0].title, "Project 05 Revive");
+    assert!(is_valid_mod_id(&catalogue.listings[0].id));
+    let builds: Vec<u64> = catalogue.builds.iter().map(|entry| entry.build).collect();
+    assert_eq!(builds, vec![26_369_083, 26_748_874, 27_174_492]);
+}

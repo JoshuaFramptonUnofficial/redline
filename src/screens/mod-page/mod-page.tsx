@@ -1,0 +1,1031 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Calendar,
+  ChevronLeft,
+  Download,
+  Folder,
+  HardDrive,
+  Heart,
+  ImageOff,
+  Layers,
+  Lock,
+  MessageSquare,
+  MoreHorizontal,
+  RefreshCw,
+  ShieldCheck,
+  TriangleAlert,
+} from "lucide-react";
+import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
+import { cn } from "@/lib/utils";
+import {
+  EmptyState,
+  PictureGallery,
+  StatCell,
+  type GalleryPicture,
+} from "@/parts/blocks";
+import {
+  Button,
+  HoverText,
+  IconButton,
+  Menu,
+  Switch,
+  Tabs,
+  TickBox,
+  type TabOption,
+} from "@/parts/controls";
+import {
+  kindLabel,
+  resolveListingAvailability,
+  resolvePictureUrls,
+  sortVersionsNewestFirst,
+} from "@/screens/browse";
+import {
+  areAllOptionalPartsSelected,
+  formatBytes,
+  formatCount,
+  formatShortDate,
+  initialOptionalParts,
+  selectedPackPartIds,
+  toggleAllOptionalParts,
+} from "./format";
+
+export interface ModInstalledState {
+  version: string;
+  on: boolean;
+  scanned: boolean;
+  updateWaiting: boolean;
+  gameRunning: boolean;
+}
+
+export interface ModPageProps {
+  listing: CatalogueListing;
+  allListings: readonly CatalogueListing[];
+  gameBuild: number | null;
+  favourite: boolean;
+  onBack: () => void;
+  onToggleFavourite: (favourite: boolean) => void;
+  onOpenListing: (listingId: string) => void;
+  downloadCounts?: {
+    total: number;
+    recent7d: number;
+    byVersion?: Record<string, number>;
+  };
+  reportCount?: number;
+  installed?: ModInstalledState | null;
+  onInstall?: (version: string, selectedPartIds?: string[]) => void;
+  onToggle?: (on: boolean) => void;
+  onUpdate?: () => void;
+  onRemove?: () => void;
+  onOpenFolder?: () => void;
+  onOpenTool?: () => void;
+}
+
+type ModTabId =
+  | "about"
+  | "pictures"
+  | "patch-notes"
+  | "numbers"
+  | "versions"
+  | "pack";
+
+function isModTabId(value: string): value is ModTabId {
+  return (
+    value === "about" ||
+    value === "pictures" ||
+    value === "patch-notes" ||
+    value === "numbers" ||
+    value === "versions" ||
+    value === "pack"
+  );
+}
+
+const PLAN_FIVE_INSTALL_HOVER = "Installing mods arrives in the next step.";
+const CHOOSE_BUILD_HOVER = "Choose your game build first.";
+const NEWER_GAME_HOVER = "Made for a newer game build than yours.";
+const MARKED_NOT_WORKING_HOVER =
+  "The maker says this version does not work on your game.";
+const SCANNED_HOVER =
+  "Defender found nothing known on this PC; mods are made by players.";
+const PULLED_UNSAFE_HOVER = "Pulled as unsafe; cannot be installed.";
+
+export function ModPage({
+  listing,
+  allListings,
+  gameBuild,
+  favourite,
+  onBack,
+  onToggleFavourite,
+  onOpenListing,
+  downloadCounts,
+  reportCount,
+  installed,
+  onInstall,
+  onToggle,
+  onUpdate,
+  onRemove,
+  onOpenFolder,
+  onOpenTool,
+}: ModPageProps) {
+  const [trackedListingId, setTrackedListingId] = useState(listing.id);
+  const [activeTab, setActiveTab] = useState<ModTabId>("about");
+  const [selectedPicture, setSelectedPicture] = useState(0);
+  const [selectedOptional, setSelectedOptional] = useState<Set<string>>(() =>
+    initialOptionalParts(listing.parts),
+  );
+  const [failedPictures, setFailedPictures] = useState<Record<string, true>>({});
+
+  if (trackedListingId !== listing.id) {
+    setTrackedListingId(listing.id);
+    setActiveTab("about");
+    setSelectedPicture(0);
+    setSelectedOptional(initialOptionalParts(listing.parts));
+    setFailedPictures({});
+  }
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+        if (
+          target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')
+        ) {
+          return;
+        }
+      }
+
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      onBack();
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onBack]);
+
+  const availability = useMemo(
+    () => resolveListingAvailability(listing, gameBuild, allListings),
+    [listing, gameBuild, allListings],
+  );
+
+  const sortedVersions = useMemo(
+    () => sortVersionsNewestFirst(listing.versions),
+    [listing.versions],
+  );
+
+  const installedVersionRecord = useMemo(
+    () =>
+      installed
+        ? listing.versions.find((version) => version.version === installed.version)
+        : undefined,
+    [installed, listing.versions],
+  );
+
+  const displayVersion =
+    installedVersionRecord ??
+    availability.recommendedVersion ??
+    availability.latestVersion ??
+    sortedVersions[0] ??
+    null;
+
+  const toolVersion =
+    installedVersionRecord ??
+    availability.latestVersion ??
+    sortedVersions[0] ??
+    null;
+  const hasStartFile = Boolean(
+    toolVersion?.startFile && toolVersion.startFile.trim().length > 0,
+  );
+
+  const galleryPictures = useMemo<GalleryPicture[]>(
+    () =>
+      resolvePictureUrls(listing.screenshots).map((src, index) => ({
+        src,
+        alt: `${listing.title} picture ${index + 1}`,
+      })),
+    [listing.screenshots, listing.title],
+  );
+
+  const categoryLabel = kindLabel(listing.category, listing.kind);
+
+  const tabs = useMemo<TabOption[]>(() => {
+    const items: TabOption[] = [
+      { id: "about", label: "About" },
+      {
+        id: "pictures",
+        label: "Pictures",
+        count: galleryPictures.length > 0 ? galleryPictures.length : undefined,
+      },
+      { id: "patch-notes", label: "Patch notes", count: sortedVersions.length },
+      { id: "numbers", label: "Numbers" },
+      {
+        id: "versions",
+        label: "Version history",
+        count: sortedVersions.length,
+      },
+    ];
+
+    if (listing.kind === "pack") {
+      items.push({
+        id: "pack",
+        label: "In this pack",
+        count: listing.parts.length,
+      });
+    }
+
+    return items;
+  }, [
+    galleryPictures.length,
+    listing.kind,
+    listing.parts.length,
+    sortedVersions.length,
+  ]);
+
+  const perVersionDownloads = useMemo(() => {
+    const byVersion = downloadCounts?.byVersion;
+    if (!byVersion) return [];
+
+    const seen = new Set<string>();
+    const rows: Array<{ version: string; count: number }> = [];
+
+    for (const version of sortedVersions) {
+      if (Object.prototype.hasOwnProperty.call(byVersion, version.version)) {
+        seen.add(version.version);
+        rows.push({
+          version: version.version,
+          count: byVersion[version.version],
+        });
+      }
+    }
+
+    for (const [version, count] of Object.entries(byVersion)) {
+      if (!seen.has(version)) {
+        rows.push({ version, count });
+      }
+    }
+
+    return rows;
+  }, [downloadCounts, sortedVersions]);
+
+  const optionalParts = useMemo(
+    () => listing.parts.filter((part) => !part.required),
+    [listing.parts],
+  );
+
+  const allOptionalSelected = useMemo(
+    () => areAllOptionalPartsSelected(listing.parts, selectedOptional),
+    [listing.parts, selectedOptional],
+  );
+
+  function toggleOptionalPart(modId: string, checked: boolean) {
+    setSelectedOptional((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        next.add(modId);
+      } else {
+        next.delete(modId);
+      }
+      return next;
+    });
+  }
+
+  function triggerInstall(version: string) {
+    if (!onInstall) return;
+    onInstall(
+      version,
+      listing.kind === "pack"
+        ? selectedPackPartIds(listing.parts, selectedOptional)
+        : undefined,
+    );
+  }
+
+  function markPictureFailed(src: string) {
+    setFailedPictures((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
+  }
+
+  function renderPrimaryAction() {
+    if (installed) {
+      return (
+        <>
+          {installed.updateWaiting && (
+            <Button
+              variant="primary"
+              icon={RefreshCw}
+              onClick={onUpdate}
+              disabled={!onUpdate}
+            >
+              Update
+            </Button>
+          )}
+
+          {listing.kind === "tool" ? (
+            hasStartFile && (
+              <Button
+                variant={installed.updateWaiting ? "plain" : "primary"}
+                onClick={onOpenTool}
+                disabled={!onOpenTool}
+              >
+                Open
+              </Button>
+            )
+          ) : installed.gameRunning ? (
+            <HoverText text="Close the game first">
+              <span
+                className="inline-flex size-(--icon-button-size) items-center justify-center rounded-full border border-line bg-raised text-second"
+                aria-label="Close the game first"
+              >
+                <Lock className="size-4" aria-hidden="true" />
+              </span>
+            </HoverText>
+          ) : (
+            <Switch
+              checked={installed.on}
+              onChange={(next) => onToggle?.(next)}
+              label={listing.title}
+              disabled={!onToggle}
+            />
+          )}
+
+          <Menu
+            trigger={<IconButton icon={MoreHorizontal} label="More" />}
+            items={[
+              { id: "open-folder", label: "Open folder", icon: Folder },
+              { id: "remove", label: "Remove", danger: true },
+            ]}
+            onSelect={(id) => {
+              if (id === "open-folder") onOpenFolder?.();
+              if (id === "remove") onRemove?.();
+            }}
+          />
+        </>
+      );
+    }
+
+    if (gameBuild === null) {
+      return (
+        <HoverText text={CHOOSE_BUILD_HOVER}>
+          <span>
+            <Button variant="plain" icon={Lock} disabled>
+              Install
+            </Button>
+          </span>
+        </HoverText>
+      );
+    }
+
+    if (availability.needsNewerGame) {
+      return (
+        <HoverText text={NEWER_GAME_HOVER}>
+          <span>
+            <Button variant="plain" icon={Lock} disabled>
+              {availability.requiredBuild
+                ? `Needs game ${availability.requiredBuild}`
+                : "Needs newer game"}
+            </Button>
+          </span>
+        </HoverText>
+      );
+    }
+
+    if (availability.marked) {
+      return (
+        <HoverText text={MARKED_NOT_WORKING_HOVER}>
+          <span>
+            <Button variant="plain" icon={TriangleAlert} disabled>
+              Not working
+            </Button>
+          </span>
+        </HoverText>
+      );
+    }
+
+    if (availability.recommendedVersion) {
+      const recommended = availability.recommendedVersion;
+      const installLabel =
+        availability.latestIsMarked || availability.latestNeedsNewerGame
+          ? `Install ${recommended.version}`
+          : "Install";
+
+      if (onInstall) {
+        return (
+          <Button
+            variant="primary"
+            icon={Download}
+            onClick={() => triggerInstall(recommended.version)}
+          >
+            {installLabel}
+          </Button>
+        );
+      }
+
+      return (
+        <HoverText text={PLAN_FIVE_INSTALL_HOVER}>
+          <span>
+            <Button variant="primary" icon={Download} disabled>
+              {installLabel}
+            </Button>
+          </span>
+        </HoverText>
+      );
+    }
+
+    return null;
+  }
+
+  function renderVersionInstallButton(version: CatalogueVersion) {
+    if (gameBuild === null) {
+      return (
+        <HoverText text={CHOOSE_BUILD_HOVER}>
+          <span>
+            <Button variant="plain" icon={Lock} disabled>
+              Install
+            </Button>
+          </span>
+        </HoverText>
+      );
+    }
+
+    if (onInstall) {
+      return (
+        <Button
+          variant="plain"
+          icon={Download}
+          onClick={() => triggerInstall(version.version)}
+        >
+          Install
+        </Button>
+      );
+    }
+
+    return (
+      <HoverText text={PLAN_FIVE_INSTALL_HOVER}>
+        <span>
+          <Button variant="plain" icon={Download} disabled>
+            Install
+          </Button>
+        </span>
+      </HoverText>
+    );
+  }
+
+  const showStatusRow =
+    Boolean(installed?.scanned) ||
+    downloadCounts !== undefined ||
+    reportCount !== undefined;
+
+  const showLatestNote =
+    !installed &&
+    availability.recommendedVersion !== null &&
+    availability.latestVersion !== null &&
+    (availability.latestNeedsNewerGame || availability.latestIsMarked);
+
+  return (
+    <div className="flex flex-col gap-6 pb-16">
+      <header className="rounded-2xl border border-line bg-card p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            <IconButton
+              icon={ChevronLeft}
+              label="Back"
+              onClick={onBack}
+              className="mt-0.5 shrink-0"
+            />
+
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
+                {listing.title}
+              </h1>
+
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
+                <span className="text-body text-text">{listing.creator}</span>
+                {listing.coOwners.length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>with {listing.coOwners.join(", ")}</span>
+                  </>
+                )}
+                {displayVersion && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="numeral">{displayVersion.version}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="numeral">
+                      {formatShortDate(displayVersion.date)}
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span>{categoryLabel}</span>
+              </div>
+
+              {showStatusRow && (
+                <div className="flex flex-wrap items-center gap-4 text-body text-second">
+                  {installed?.scanned && (
+                    <HoverText text={SCANNED_HOVER}>
+                      <span
+                        className="inline-flex items-center text-green"
+                        aria-label="Scanned"
+                      >
+                        <ShieldCheck className="size-4" aria-hidden="true" />
+                      </span>
+                    </HoverText>
+                  )}
+
+                  {downloadCounts !== undefined && (
+                    <span className="inline-flex items-center gap-1.5 numeral">
+                      <Download className="size-4" aria-hidden="true" />
+                      <span>{formatCount(downloadCounts.total)}</span>
+                    </span>
+                  )}
+
+                  {reportCount !== undefined && (
+                    <span className="inline-flex items-center gap-1.5 numeral">
+                      <MessageSquare className="size-4" aria-hidden="true" />
+                      <span>{formatCount(reportCount)}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-col items-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <IconButton
+                icon={Heart}
+                label={favourite ? "Favourited" : "Favourite"}
+                active={favourite}
+                onClick={() => onToggleFavourite(!favourite)}
+                className={favourite ? "[&_svg]:fill-current" : undefined}
+              />
+              {renderPrimaryAction()}
+            </div>
+
+            {showLatestNote && availability.latestVersion && (
+              <div
+                className={cn(
+                  "inline-flex items-center gap-1.5 text-small",
+                  availability.latestNeedsNewerGame
+                    ? "text-second"
+                    : "text-amber",
+                )}
+              >
+                {availability.latestNeedsNewerGame ? (
+                  <>
+                    <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="numeral">
+                      Latest {availability.latestVersion.version} needs game{" "}
+                      {availability.latestVersion.gameBuild}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <TriangleAlert
+                      className="size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="numeral">
+                      {availability.latestVersion.version} marked not working
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <PictureGallery
+        pictures={galleryPictures}
+        selected={selectedPicture}
+        onSelect={setSelectedPicture}
+        className="max-w-[880px]"
+      />
+
+      <Tabs
+        label="Mod sections"
+        tabs={tabs}
+        value={activeTab}
+        onChange={(id) => {
+          if (isModTabId(id)) setActiveTab(id);
+        }}
+      />
+
+      <div role="tabpanel">
+        {activeTab === "about" && (
+          <div className="flex max-w-[720px] flex-col gap-6">
+            <p className="whitespace-pre-line text-body leading-[21px] text-text">
+              {listing.description}
+            </p>
+
+            {(listing.coOwners.length > 0 || listing.donationLink) && (
+              <dl className="flex flex-col gap-3 border-t border-line pt-4">
+                {listing.coOwners.length > 0 && (
+                  <div className="flex flex-col gap-0.5">
+                    <dt className="text-small text-second">Co-owners</dt>
+                    <dd className="whitespace-pre-line text-body text-text">
+                      {listing.coOwners.join(", ")}
+                    </dd>
+                  </div>
+                )}
+
+                {listing.donationLink && (
+                  <div className="flex flex-col gap-0.5">
+                    <dt className="text-small text-second">Support</dt>
+                    <dd className="break-all whitespace-pre-line text-body text-text select-text">
+                      {listing.donationLink}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            )}
+          </div>
+        )}
+
+        {activeTab === "pictures" &&
+          (galleryPictures.length === 0 ? (
+            <EmptyState title="No pictures" />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {galleryPictures.map((picture, index) => {
+                const isSelected = index === selectedPicture;
+                const failed = Boolean(failedPictures[picture.src]);
+                return (
+                  <button
+                    key={`${picture.src}-${index}`}
+                    type="button"
+                    aria-label={picture.alt}
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedPicture(index)}
+                    className={cn(
+                      "relative aspect-video w-full cursor-pointer overflow-hidden rounded-2xl border bg-window transition-colors duration-(--time-state) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                      isSelected
+                        ? "border-text ring-1 ring-inset ring-text"
+                        : "border-line hover:border-second",
+                    )}
+                  >
+                    {failed ? (
+                      <span className="flex size-full flex-col items-center justify-center gap-2 bg-raised/50 text-second">
+                        <ImageOff className="size-5" aria-hidden="true" />
+                        <span className="text-small">No picture</span>
+                      </span>
+                    ) : (
+                      <img
+                        src={picture.src}
+                        alt={picture.alt}
+                        draggable={false}
+                        onError={() => markPictureFailed(picture.src)}
+                        className="size-full object-cover select-none"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+
+        {activeTab === "patch-notes" &&
+          (sortedVersions.length === 0 ? (
+            <EmptyState title="No patch notes" />
+          ) : (
+            <div className="flex max-w-[720px] flex-col gap-4">
+              {sortedVersions.map((version) => {
+                const isMarked =
+                  gameBuild !== null && version.notWorkingOn.includes(gameBuild);
+                return (
+                  <article
+                    key={version.version}
+                    className="flex flex-col gap-2 rounded-lg border border-line bg-raised/40 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="numeral text-name font-semibold text-text">
+                          {version.version}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="text-small text-second"
+                        >
+                          ·
+                        </span>
+                        <span className="numeral text-small text-second">
+                          {formatShortDate(version.date)}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="text-small text-second"
+                        >
+                          ·
+                        </span>
+                        <span className="numeral text-small text-second">
+                          Build {version.gameBuild}
+                        </span>
+                      </div>
+
+                      {version.pulled === "unsafe" ? (
+                        <HoverText text={PULLED_UNSAFE_HOVER}>
+                          <span className="inline-flex items-center gap-1.5 text-small text-amber">
+                            <TriangleAlert
+                              className="size-4"
+                              aria-hidden="true"
+                            />
+                            <span>Pulled</span>
+                          </span>
+                        </HoverText>
+                      ) : version.pulled === "removed" ? (
+                        <span className="text-small text-second">Removed</span>
+                      ) : isMarked ? (
+                        <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                          <span className="inline-flex items-center gap-1.5 text-small text-amber">
+                            <TriangleAlert
+                              className="size-4"
+                              aria-hidden="true"
+                            />
+                            <span>Not working</span>
+                          </span>
+                        </HoverText>
+                      ) : null}
+                    </div>
+
+                    <p className="whitespace-pre-line text-body leading-[21px] text-text">
+                      {version.notes.trim().length > 0 ? (
+                        version.notes
+                      ) : (
+                        <span className="text-second">No notes</span>
+                      )}
+                    </p>
+                  </article>
+                );
+              })}
+            </div>
+          ))}
+
+        {activeTab === "numbers" && (
+          <div className="flex flex-col gap-6">
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <StatCell
+                icon={Download}
+                value={
+                  downloadCounts ? formatCount(downloadCounts.total) : "—"
+                }
+                unit="Downloads"
+              />
+              <StatCell
+                icon={Calendar}
+                value={
+                  displayVersion ? formatShortDate(displayVersion.date) : "—"
+                }
+                unit="Last updated"
+              />
+              <StatCell
+                icon={HardDrive}
+                value={
+                  displayVersion ? formatBytes(displayVersion.sizeBytes) : "—"
+                }
+                unit="File size"
+              />
+              <StatCell
+                icon={Layers}
+                value={displayVersion ? String(displayVersion.gameBuild) : "—"}
+                unit="Game build"
+              />
+            </div>
+
+            {perVersionDownloads.length > 0 && (
+              <div className="flex max-w-[720px] flex-col gap-2">
+                <h2 className="headline text-label tracking-label text-second">
+                  By version
+                </h2>
+                <div className="flex flex-col gap-2">
+                  {perVersionDownloads.map((row) => (
+                    <div
+                      key={row.version}
+                      className="flex items-center justify-between gap-4 rounded-lg border border-line bg-raised/40 px-4 py-2.5"
+                    >
+                      <span className="numeral text-body text-text">
+                        {row.version}
+                      </span>
+                      <span className="numeral text-body text-second">
+                        {formatCount(row.count)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === "versions" &&
+          (sortedVersions.length === 0 ? (
+            <EmptyState title="No versions" />
+          ) : (
+            <div className="flex flex-col gap-2">
+              {sortedVersions.map((version) => {
+                const isTooNew =
+                  gameBuild !== null && version.gameBuild > gameBuild;
+                const isMarked =
+                  gameBuild !== null && version.notWorkingOn.includes(gameBuild);
+
+                return (
+                  <div
+                    key={version.version}
+                    className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-line bg-raised/40 px-4 py-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="numeral text-name font-medium text-text">
+                        {version.version}
+                      </span>
+                      <span className="numeral text-small text-second">
+                        {formatShortDate(version.date)}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="text-small text-second"
+                      >
+                        ·
+                      </span>
+                      <span className="numeral text-small text-second">
+                        Build {version.gameBuild}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="text-small text-second"
+                      >
+                        ·
+                      </span>
+                      <span className="numeral text-small text-second">
+                        {formatBytes(version.sizeBytes)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      {version.pulled === "unsafe" ? (
+                        <HoverText text={PULLED_UNSAFE_HOVER}>
+                          <span className="inline-flex items-center gap-1.5 text-small text-amber">
+                            <TriangleAlert
+                              className="size-4"
+                              aria-hidden="true"
+                            />
+                            <span>Pulled</span>
+                          </span>
+                        </HoverText>
+                      ) : version.pulled === "removed" ? (
+                        <span className="text-small text-second">Removed</span>
+                      ) : isTooNew ? (
+                        <HoverText text={NEWER_GAME_HOVER}>
+                          <span className="inline-flex items-center gap-1.5 numeral text-small text-second">
+                            <Lock className="size-4" aria-hidden="true" />
+                            <span>Needs game {version.gameBuild}</span>
+                          </span>
+                        </HoverText>
+                      ) : isMarked ? (
+                        <>
+                          <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                            <span
+                              className="inline-flex items-center text-amber"
+                              aria-label="Not working"
+                            >
+                              <TriangleAlert
+                                className="size-4"
+                                aria-hidden="true"
+                              />
+                            </span>
+                          </HoverText>
+                          {renderVersionInstallButton(version)}
+                        </>
+                      ) : (
+                        renderVersionInstallButton(version)
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+
+        {activeTab === "pack" &&
+          listing.kind === "pack" &&
+          (listing.parts.length === 0 ? (
+            <EmptyState title="No parts" />
+          ) : (
+            <div className="flex flex-col gap-3">
+              {optionalParts.length > 0 && (
+                <div>
+                  <TickBox
+                    checked={allOptionalSelected}
+                    onChange={(next) =>
+                      setSelectedOptional(
+                        toggleAllOptionalParts(listing.parts, next),
+                      )
+                    }
+                    label="Select all"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                {listing.parts.map((part) => {
+                  const partListing = allListings.find(
+                    (item) => item.id === part.modId,
+                  );
+                  const partAvailability = partListing
+                    ? resolveListingAvailability(
+                        partListing,
+                        gameBuild,
+                        allListings,
+                      )
+                    : null;
+                  const partTitle = partListing?.title ?? part.modId;
+                  const partVersion =
+                    partAvailability?.recommendedVersion ??
+                    partAvailability?.latestVersion ??
+                    null;
+                  const checked =
+                    part.required || selectedOptional.has(part.modId);
+
+                  return (
+                    <div
+                      key={part.modId}
+                      className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-line bg-raised/40 px-4 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+                        <TickBox
+                          checked={checked}
+                          disabled={part.required}
+                          label={partTitle}
+                          onChange={(next) =>
+                            toggleOptionalPart(part.modId, next)
+                          }
+                        />
+                        <span className="text-small text-second">
+                          {part.required ? "Required" : "Optional"}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        {partVersion && (
+                          <span className="numeral text-small text-second">
+                            {partVersion.version}
+                          </span>
+                        )}
+
+                        {partAvailability?.needsNewerGame ? (
+                          <HoverText text={NEWER_GAME_HOVER}>
+                            <span
+                              className="inline-flex items-center text-second"
+                              aria-label="Needs newer game"
+                            >
+                              <Lock className="size-4" aria-hidden="true" />
+                            </span>
+                          </HoverText>
+                        ) : partAvailability?.marked ? (
+                          <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                            <span
+                              className="inline-flex items-center text-amber"
+                              aria-label="Not working"
+                            >
+                              <TriangleAlert
+                                className="size-4"
+                                aria-hidden="true"
+                              />
+                            </span>
+                          </HoverText>
+                        ) : null}
+
+                        {partListing && (
+                          <Button
+                            variant="plain"
+                            onClick={() => onOpenListing(part.modId)}
+                          >
+                            Open
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+      </div>
+    </div>
+  );
+}

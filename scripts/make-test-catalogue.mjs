@@ -33,6 +33,7 @@ import { fileURLToPath } from "node:url";
 // ---------------------------------------------------------------------------
 
 const CATALOGUE_FILE_NAME = "catalogue.json";
+const DEV_BROWSE_FILE_NAME = "dev-browse.json";
 const KEY_FILE_NAME = "dev.key.json";
 const PUB_FILE_NAME = "dev.pub";
 
@@ -428,6 +429,66 @@ const LISTING_SPECS = [
   },
 ];
 
+// Real-only developer window catalogue: Project 05 Revive alone, using its real
+// description, version history and screenshot slots from 2005/wotw-mods-site.
+// No made-up mod is shown in the real window (docs/PLAN-04-BROWSE-AND-MOD-PAGE.md, D1).
+const DEV_BROWSE_BUILDS = [
+  { build: 26369083, date: "2026-11-03", label: null },
+  { build: 26748874, date: "2026-11-20", label: null },
+  { build: CURRENT_BUILD, date: "2026-11-30", label: "current" },
+];
+
+const DEV_BROWSE_LISTINGS = [
+  {
+    id: "legacy05.module3-active-26369083",
+    kind: "mod",
+    category: "creature",
+    title: "Project 05 Revive",
+    creator: "Joshua Frampton",
+    description:
+      "A mod for bringing back the original 2005 tripods from previous versions, completely overhauled to include all the features requested and more!\n\n" +
+      "Model credit: EldeBH and Flipswitch Games from a previous game build. Screenshots by @tripodzzzz.\n\n" +
+      "Requires Windows x64 and game build 26748874 or newer, tested on build 27174492. " +
+      "This mod is not officially endorsed by the game or Paramount.",
+    screenshotCount: 4,
+    versions: [
+      {
+        version: "2.0.0",
+        gameBuild: 26748874,
+        date: "2026-11-20",
+        notes:
+          "Lightning-storm arrival and ground-rise sequence.\n" +
+          "Original drain needle, cages and tentacles.\n" +
+          "Original 2005 aliens with hatch emergence and crawling.\n" +
+          "2005 probe visuals, original blue heat rays, and 2005 horn options (H).",
+        sizeBytes: 0,
+        fallback: false,
+      },
+      {
+        version: "2.2.0",
+        gameBuild: CURRENT_BUILD,
+        date: "2026-12-06",
+        notes:
+          "Bigger storm before a tripod rises, cracking ground hole with dust and smoke, and the rising music is back.\n" +
+          "2005 tripods can rise out of both lakes and vary rise spots; probes can grab people inside houses; alien lunge deals damage; brighter first-person spotlights.\n" +
+          "Fixed the giant head and red cap after rising, Uberpod death freezes, probe control lag, tentacle bindings, footprints, and heat ray tubes.",
+        sizeBytes: 0,
+        fallback: false,
+      },
+      {
+        version: "2.2.1",
+        gameBuild: CURRENT_BUILD,
+        date: "2026-12-07",
+        notes:
+          "Tripods that rose can move and be piloted again. They walk after the rise, and the rise horn now sounds just before they start moving.\n" +
+          "The tripod's idle animation after the rise is a bit slower.",
+        sizeBytes: 0,
+        fallback: false,
+      },
+    ],
+  },
+];
+
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
@@ -438,6 +499,7 @@ function resolvePaths() {
   return {
     dir: fixtureDir,
     catalogue: join(fixtureDir, CATALOGUE_FILE_NAME),
+    devBrowse: join(fixtureDir, DEV_BROWSE_FILE_NAME),
     key: join(fixtureDir, KEY_FILE_NAME),
     publicKey: join(fixtureDir, PUB_FILE_NAME),
   };
@@ -602,6 +664,18 @@ function buildPayload() {
   };
 }
 
+function buildDevBrowsePayload() {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    generatedAt: GENERATED_AT,
+    number: 1,
+    status: [],
+    news: [],
+    builds: DEV_BROWSE_BUILDS,
+    listings: DEV_BROWSE_LISTINGS.map(toListing),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Signing and verification
 // ---------------------------------------------------------------------------
@@ -651,25 +725,25 @@ function findPayloadEnd(text) {
 
 // Checks catalogue.json the way a reader would: split the envelope, keep the
 // payload bytes exact, and verify the Ed25519 signature over them.
-function verifyCatalogueFile(paths, expectedPublicKeyBase64) {
-  const text = readFileSync(paths.catalogue, "utf8");
+function verifyCatalogueFile(filePath, fileName, expectedPublicKeyBase64) {
+  const text = readFileSync(filePath, "utf8");
   if (!text.startsWith(ENVELOPE_PREFIX)) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: does not start with ${ENVELOPE_PREFIX}`);
+    throw new Error(`${fileName}: does not start with ${ENVELOPE_PREFIX}`);
   }
   if (text.includes("\r")) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: contains CR; line endings must be LF`);
+    throw new Error(`${fileName}: contains CR; line endings must be LF`);
   }
   if (!text.endsWith("\n") || text.endsWith("\n\n")) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: must end with exactly one LF`);
+    throw new Error(`${fileName}: must end with exactly one LF`);
   }
 
   const payloadEnd = findPayloadEnd(text);
   const payloadText = text.slice(ENVELOPE_PREFIX.length, payloadEnd);
   if (JSON.stringify(JSON.parse(payloadText)) !== payloadText) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: payload is not compact JSON.stringify output`);
+    throw new Error(`${fileName}: payload is not compact JSON.stringify output`);
   }
   if (text[payloadEnd] !== ",") {
-    throw new Error(`${CATALOGUE_FILE_NAME}: payload is not followed by the signature object`);
+    throw new Error(`${fileName}: payload is not followed by the signature object`);
   }
 
   // The trailer must be exactly `,"signature":{"keyId":"dev","value":"<base64>"}}\n`.
@@ -677,39 +751,40 @@ function verifyCatalogueFile(paths, expectedPublicKeyBase64) {
     .slice(payloadEnd)
     .match(/^,"signature":\{"keyId":"dev","value":"([A-Za-z0-9+/]+={0,2})"\}\}\n$/);
   if (!trailerMatch) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: trailer must be ,"signature":{{"keyId":"${KEY_ID}","value":"<base64>"}}`);
+    throw new Error(`${fileName}: trailer must be ,"signature":{{"keyId":"${KEY_ID}","value":"<base64>"}}`);
   }
   const signatureValue = trailerMatch[1];
   if (!isBase64OfByteLength(signatureValue, ED25519_SIGNATURE_BYTES)) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: signature value must be base64 of ${ED25519_SIGNATURE_BYTES} bytes`);
+    throw new Error(`${fileName}: signature value must be base64 of ${ED25519_SIGNATURE_BYTES} bytes`);
   }
 
   const payloadBytes = Buffer.from(payloadText, "utf8");
   const signatureBytes = Buffer.from(signatureValue, "base64");
   const verified = verify(null, payloadBytes, publicKeyObjectFor(expectedPublicKeyBase64), signatureBytes);
   if (!verified) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: signature does not verify against the dev public key`);
+    throw new Error(`${fileName}: signature does not verify against the dev public key`);
   }
 
   const payload = JSON.parse(payloadText);
   if (payload.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: unexpected schemaVersion`);
+    throw new Error(`${fileName}: unexpected schemaVersion`);
   }
   if (!Array.isArray(payload.listings)) {
-    throw new Error(`${CATALOGUE_FILE_NAME}: listings must be an array`);
+    throw new Error(`${fileName}: listings must be an array`);
   }
   return payload;
 }
 
-// Verifies all three files against each other, exactly as a reader would.
+// Verifies every output file against the key, exactly as a reader would.
 function verifyOutputs(paths) {
   const key = readKeyPairFile(paths.key);
   const published = readFileSync(paths.publicKey, "utf8");
   if (published !== key.publicKey) {
     throw new Error(`${PUB_FILE_NAME}: does not match the publicKey in ${KEY_FILE_NAME}`);
   }
-  const payload = verifyCatalogueFile(paths, key.publicKey);
-  return { key, payload };
+  const payload = verifyCatalogueFile(paths.catalogue, CATALOGUE_FILE_NAME, key.publicKey);
+  const devBrowsePayload = verifyCatalogueFile(paths.devBrowse, DEV_BROWSE_FILE_NAME, key.publicKey);
+  return { key, payload, devBrowsePayload };
 }
 
 // ---------------------------------------------------------------------------
@@ -728,17 +803,19 @@ function generate(paths) {
   mkdirSync(paths.dir, { recursive: true });
   const { key, generated } = loadOrCreateKeys(paths);
   writeFileSync(paths.catalogue, envelopeTextFor(buildPayload(), key), "utf8");
+  writeFileSync(paths.devBrowse, envelopeTextFor(buildDevBrowsePayload(), key), "utf8");
 
   // Check the written files the way a reader would; a broken file must never
   // be left behind.
-  const { payload } = verifyOutputs(paths);
+  const { payload, devBrowsePayload } = verifyOutputs(paths);
   const byKind = countListingsByKind(payload);
   if (generated) {
     console.log(`Generated a new Ed25519 test key at ${paths.key}`);
   }
   console.log(`Wrote ${paths.catalogue}`);
   console.log(`  ${byKind.mod} mods, ${byKind.pack} pack, ${byKind.tool} tools`);
-  console.log("Self-check passed: the written catalogue verifies against dev.pub.");
+  console.log(`Wrote ${paths.devBrowse} (${devBrowsePayload.listings.length} real listing)`);
+  console.log("Self-check passed: both catalogues verify against dev.pub.");
 }
 
 function checkOnly(paths) {

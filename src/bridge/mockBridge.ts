@@ -2,6 +2,7 @@ import { validateCatalogue } from "@/catalogue/validate";
 import type {
   Bridge,
   CatalogueStatus,
+  FavouritesBridge,
   FolderPickResult,
   SetupBridge,
   SetupSnapshot,
@@ -23,6 +24,25 @@ const tabWindow: WindowBridge = {
   maximized: async () => false,
   onMaximizedChange: () => () => {},
 };
+
+function createMockFavourites(): FavouritesBridge {
+  let items: string[] = [];
+  return {
+    async list(): Promise<string[]> {
+      return [...items];
+    },
+    async set(modId: string, favourite: boolean): Promise<string[]> {
+      if (favourite) {
+        if (!items.includes(modId)) {
+          items = [...items, modId];
+        }
+      } else {
+        items = items.filter((id) => id !== modId);
+      }
+      return [...items];
+    },
+  };
+}
 
 function createMockSetup(load: () => Promise<unknown>): SetupBridge {
   let termsAcceptedVersion = 0;
@@ -109,35 +129,45 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
 }
 
 export function createMockBridge(load: () => Promise<unknown>): Bridge {
+  async function loadCatalogue(): Promise<CatalogueStatus> {
+    let envelope: unknown;
+    try {
+      envelope = await load();
+    } catch {
+      return { state: "failed", reason: "Can't reach the mods list." };
+    }
+    const payload =
+      typeof envelope === "object" && envelope !== null
+        ? (envelope as { payload?: unknown }).payload
+        : undefined;
+    try {
+      return {
+        state: "mock",
+        catalogue: validateCatalogue(payload),
+        stale: false,
+        source: "mock",
+      };
+    } catch (error) {
+      return {
+        state: "failed",
+        reason: error instanceof Error ? error.message : "The mods list is not valid.",
+      };
+    }
+  }
+
   return {
     kind: "mock",
     setup: createMockSetup(load),
+    favourites: createMockFavourites(),
     window: tabWindow,
-    async catalogue(): Promise<CatalogueStatus> {
-      let envelope: unknown;
-      try {
-        envelope = await load();
-      } catch {
-        return { state: "failed", reason: "Can't reach the mods list." };
-      }
-      const payload =
-        typeof envelope === "object" && envelope !== null
-          ? (envelope as { payload?: unknown }).payload
-          : undefined;
-      try {
-        return { state: "mock", catalogue: validateCatalogue(payload) };
-      } catch (error) {
-        return {
-          state: "failed",
-          reason: error instanceof Error ? error.message : "The mods list is not valid.",
-        };
-      }
-    },
+    catalogue: loadCatalogue,
+    refreshCatalogue: loadCatalogue,
   };
 }
 
 async function loadFixture(): Promise<unknown> {
-  const response = await fetch("/fixtures/catalogue/catalogue.json");
+  // Real-only developer browse catalogue (Project 05 Revive alone; no made-up mods).
+  const response = await fetch("/fixtures/catalogue/dev-browse.json");
   if (!response.ok) throw new Error(`The server answered ${response.status}.`);
   return response.json();
 }

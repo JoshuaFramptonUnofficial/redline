@@ -14,25 +14,37 @@ import type {
 // Asked for when it is used, not when this file loads: in a browser there is no window.
 const own = () => getCurrentWindow();
 
-export const tauriBridge: Bridge = {
-  kind: "tauri",
-  async catalogue(): Promise<CatalogueStatus> {
-    try {
-      const answer = await invoke<CatalogueStatus>("get_catalogue");
-      if (answer.state === "verified") {
-        return { state: "verified", catalogue: validateCatalogue(answer.catalogue) };
-      }
-      if (answer.state === "failed" && typeof answer.reason === "string") {
-        return answer;
-      }
-      return { state: "failed", reason: "The mods list could not be read." };
-    } catch (error) {
-      // Command rejections from Rust arrive as plain strings; anything else is ours to describe.
+async function fetchCatalogueCommand(command: "get_catalogue" | "refresh_catalogue"): Promise<CatalogueStatus> {
+  try {
+    const answer = await invoke<CatalogueStatus>(command);
+    if (answer.state === "verified") {
       return {
-        state: "failed",
-        reason: typeof error === "string" ? error : "The mods list could not be read.",
+        state: "verified",
+        catalogue: validateCatalogue(answer.catalogue),
+        stale: Boolean(answer.stale),
+        source: answer.source,
       };
     }
+    if (answer.state === "failed" && typeof answer.reason === "string") {
+      return answer;
+    }
+    return { state: "failed", reason: "The mods list could not be read." };
+  } catch (error) {
+    // Command rejections from Rust arrive as plain strings; anything else is ours to describe.
+    return {
+      state: "failed",
+      reason: typeof error === "string" ? error : "The mods list could not be read.",
+    };
+  }
+}
+
+export const tauriBridge: Bridge = {
+  kind: "tauri",
+  catalogue: () => fetchCatalogueCommand("get_catalogue"),
+  refreshCatalogue: () => fetchCatalogueCommand("refresh_catalogue"),
+  favourites: {
+    list: () => invoke<string[]>("get_favourites"),
+    set: (modId, favourite) => invoke<string[]>("set_favourite", { modId, favourite }),
   },
   setup: {
     state: () => invoke<SetupSnapshot>("get_setup_state"),

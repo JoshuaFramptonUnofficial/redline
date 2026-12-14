@@ -1,0 +1,270 @@
+import { useMemo, useState } from "react";
+import { LayoutGrid, LayoutList, Search } from "lucide-react";
+import type { CatalogueStatus } from "@/bridge/types";
+import { EmptyState, SectionTitle } from "@/parts/blocks";
+import {
+  Chips,
+  Segmented,
+  Switch,
+  TextField,
+  type SegmentedOption,
+} from "@/parts/controls";
+import { Tile, TileGrid, TileList, TileRow } from "@/parts/tile";
+import {
+  DEFAULT_BROWSE_FILTERS,
+  filterAndSortListings,
+  hasActiveFilters,
+  type BrowseFilters,
+  type BrowseSort,
+  type BrowseViewMode,
+  type DownloadCountsMap,
+} from "./catalogue-logic";
+import { resolvePictureUrl } from "./dev-pictures";
+import { MOD_KINDS } from "./kinds";
+
+const VIEW_OPTIONS: SegmentedOption[] = [
+  { id: "tiles", label: "", icon: LayoutGrid, ariaLabel: "Tiles view" },
+  { id: "list", label: "", icon: LayoutList, ariaLabel: "List view" },
+];
+
+const SORT_OPTIONS: SegmentedOption[] = [
+  { id: "popular", label: "Popular" },
+  { id: "downloads", label: "Downloads" },
+  { id: "newest", label: "Newest" },
+  { id: "updated", label: "Updated" },
+];
+
+function isBrowseSort(value: string): value is BrowseSort {
+  return (
+    value === "popular" ||
+    value === "downloads" ||
+    value === "newest" ||
+    value === "updated"
+  );
+}
+
+export interface BrowsePageProps {
+  catalogueStatus: CatalogueStatus | null;
+  gameBuild: number | null;
+  favourites: ReadonlySet<string>;
+  viewMode: BrowseViewMode;
+  onViewModeChange: (mode: BrowseViewMode) => void;
+  onToggleFavourite: (modId: string, favourite: boolean) => void;
+  onOpenListing: (listingId: string) => void;
+  onRetryCatalogue: () => void;
+  downloadCounts?: DownloadCountsMap;
+}
+
+export function BrowsePage({
+  catalogueStatus,
+  gameBuild,
+  favourites,
+  viewMode,
+  onViewModeChange,
+  onToggleFavourite,
+  onOpenListing,
+  onRetryCatalogue,
+  downloadCounts,
+}: BrowsePageProps) {
+  const [filters, setFilters] = useState<BrowseFilters>(DEFAULT_BROWSE_FILTERS);
+
+  const listings =
+    catalogueStatus !== null && catalogueStatus.state !== "failed"
+      ? catalogueStatus.catalogue.listings
+      : null;
+
+  const results = useMemo(() => {
+    if (!listings) return [];
+    return filterAndSortListings(listings, filters, {
+      gameBuild,
+      favourites,
+      downloadCounts,
+    });
+  }, [listings, filters, gameBuild, favourites, downloadCounts]);
+
+  if (catalogueStatus === null) {
+    return <div className="min-h-full" aria-busy="true" />;
+  }
+
+  if (catalogueStatus.state === "failed") {
+    return (
+      <EmptyState
+        title="Can't reach the mods list."
+        action={{ label: "Retry", onClick: onRetryCatalogue }}
+      />
+    );
+  }
+
+  const filtersActive = hasActiveFilters(filters);
+
+  function handleReset() {
+    setFilters(DEFAULT_BROWSE_FILTERS);
+  }
+
+  return (
+    <div className="flex min-h-full gap-6">
+      <aside
+        aria-label="Filter"
+        className="flex w-(--filter-width) shrink-0 flex-col gap-5 border-r border-line pr-6"
+      >
+        <SectionTitle>Filter</SectionTitle>
+
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-body text-text">Works on my game</span>
+            <Switch
+              checked={filters.worksOnMyGame}
+              onChange={(worksOnMyGame) =>
+                setFilters((prev) => ({ ...prev, worksOnMyGame }))
+              }
+              label="Works on my game"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-body text-text">Favourites</span>
+            <Switch
+              checked={filters.favouritesOnly}
+              onChange={(favouritesOnly) =>
+                setFilters((prev) => ({ ...prev, favouritesOnly }))
+              }
+              label="Favourites"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-col items-start gap-1.5">
+            <h3 className="headline text-label leading-none tracking-label text-second">
+              Kind
+            </h3>
+            <span
+              aria-hidden="true"
+              className="block h-(--line-red) w-(--line-section) bg-red"
+            />
+          </div>
+
+          <Chips
+            label="Kind"
+            options={MOD_KINDS}
+            value={filters.kinds}
+            onChange={(kinds) => setFilters((prev) => ({ ...prev, kinds }))}
+          />
+        </div>
+
+        <div>
+          <button
+            type="button"
+            onClick={handleReset}
+            disabled={!filtersActive}
+            className="cursor-pointer text-body text-second underline-offset-4 transition-colors duration-(--time-state) hover:text-text hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-40"
+          >
+            Reset
+          </button>
+        </div>
+      </aside>
+
+      <section aria-label="Mods" className="flex min-w-0 flex-1 flex-col gap-5 pb-16">
+        <div className="flex flex-wrap items-center gap-3">
+          <TextField
+            value={filters.search}
+            onChange={(search) => setFilters((prev) => ({ ...prev, search }))}
+            leadingIcon={Search}
+            placeholder="Search mods"
+            aria-label="Search mods"
+            className="min-w-[200px] flex-1"
+          />
+
+          <Segmented
+            label="View"
+            options={VIEW_OPTIONS}
+            value={viewMode}
+            onChange={(id) => {
+              if (id === "tiles" || id === "list") onViewModeChange(id);
+            }}
+          />
+
+          <Segmented
+            label="Sort"
+            options={SORT_OPTIONS}
+            value={filters.sort}
+            onChange={(id) => {
+              if (isBrowseSort(id)) {
+                setFilters((prev) => ({ ...prev, sort: id }));
+              }
+            }}
+          />
+        </div>
+
+        {results.length === 0 ? (
+          filtersActive ? (
+            <EmptyState
+              title="No mods match"
+              action={{ label: "Reset filters", onClick: handleReset }}
+            />
+          ) : (
+            <EmptyState title="No mods yet" />
+          )
+        ) : viewMode === "tiles" ? (
+          <TileGrid>
+            {results.map(({ listing, availability, favourite }) => (
+              <Tile
+                key={listing.id}
+                title={listing.title}
+                creator={listing.creator}
+                picture={resolvePictureUrl(listing.screenshots[0])}
+                version={
+                  availability.recommendedVersion?.version ??
+                  availability.latestVersion?.version
+                }
+                state={{
+                  installed: false,
+                  on: false,
+                  kind: listing.kind,
+                  update: false,
+                  marked: availability.marked,
+                  needsNewerGame: availability.needsNewerGame,
+                  installing: null,
+                  favourite,
+                  scanned: false,
+                  gameRunning: false,
+                }}
+                onOpen={() => onOpenListing(listing.id)}
+                onFavourite={(next) => onToggleFavourite(listing.id, next)}
+              />
+            ))}
+          </TileGrid>
+        ) : (
+          <TileList>
+            {results.map(({ listing, availability, favourite }) => (
+              <TileRow
+                key={listing.id}
+                title={listing.title}
+                creator={listing.creator}
+                picture={resolvePictureUrl(listing.screenshots[0])}
+                version={
+                  availability.recommendedVersion?.version ??
+                  availability.latestVersion?.version
+                }
+                state={{
+                  installed: false,
+                  on: false,
+                  kind: listing.kind,
+                  update: false,
+                  marked: availability.marked,
+                  needsNewerGame: availability.needsNewerGame,
+                  installing: null,
+                  favourite,
+                  scanned: false,
+                  gameRunning: false,
+                }}
+                onOpen={() => onOpenListing(listing.id)}
+                onFavourite={(next) => onToggleFavourite(listing.id, next)}
+              />
+            ))}
+          </TileList>
+        )}
+      </section>
+    </div>
+  );
+}

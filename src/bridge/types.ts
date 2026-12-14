@@ -6,9 +6,20 @@ import type { Catalogue, GameBuild } from "@/catalogue/types";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
-  | { state: "verified"; catalogue: Catalogue }
+  | {
+      state: "verified";
+      catalogue: Catalogue;
+      /** True when the cached catalogue is older than the freshness window or loaded offline. */
+      stale?: boolean;
+      source?: "cache" | "dev";
+    }
   | { state: "failed"; reason: string }
-  | { state: "mock"; catalogue: Catalogue };
+  | {
+      state: "mock";
+      catalogue: Catalogue;
+      stale?: boolean;
+      source?: "mock";
+    };
 
 /** A validated game folder and what Redline learned about its build. */
 export interface GameFolderValid {
@@ -54,10 +65,20 @@ export interface SetupBridge {
   resetFirstRun?(): Promise<SetupSnapshot>;
 }
 
+/** Persisted favourite mod IDs; commands take only a mod ID and boolean (F13). */
+export interface FavouritesBridge {
+  list(): Promise<string[]>;
+  set(modId: string, favourite: boolean): Promise<string[]>;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
   catalogue(): Promise<CatalogueStatus>;
+  /** Re-checks the cached/signed catalogue (and fetches from the API once Plan 7 lands). */
+  refreshCatalogue(): Promise<CatalogueStatus>;
+  /** Persisted favourited listing IDs. */
+  readonly favourites: FavouritesBridge;
   /** First-run terms, folder picker and game build detection. */
   readonly setup: SetupBridge;
   /** The window the interface is shown in. */

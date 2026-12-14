@@ -23,16 +23,30 @@ struct SetupRuntime {
     pending_folder: Mutex<Option<PathBuf>>,
 }
 
+/// Where a verified catalogue came from.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CatalogueSource {
+    /// Loaded from the local signed cache once the production signing key arrives (Plan 7).
+    #[allow(dead_code)]
+    Cache,
+    /// Loaded from the real-only developer catalogue signed with the dev key.
+    #[cfg_attr(not(dev), allow(dead_code))]
+    Dev,
+}
+
 /// What the shell hands the interface when it asks for the mods list. The interface
 /// only ever receives a catalogue that passed every check.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 enum CatalogueStatus {
-    /// A release build has no catalogue to check until the download and the cache
-    /// exist (Plan 4), so until then only a developer build constructs this.
+    /// A release build has no catalogue source until the server and production
+    /// signing key exist (Plan 7), so until then only a developer build constructs this.
     #[cfg_attr(not(dev), allow(dead_code))]
     Verified {
         catalogue: catalogue::Catalogue,
+        stale: bool,
+        source: CatalogueSource,
     },
     Failed {
         reason: String,
@@ -89,15 +103,20 @@ enum FolderPickResult {
 
 /// The mods list, checked before anything else sees it.
 ///
-/// A developer build carries the test catalogue, signed with the public test key,
-/// because there is no server yet. Any other build has no catalogue source until the
-/// download and the cache exist (Plan 4), and never trusts the test key.
+/// A developer build carries the real-only dev catalogue (`dev-browse.json`),
+/// signed with the public dev key, because there is no server yet. Any release
+/// build has no server or production signing key until Plan 7, and never trusts
+/// the dev key or embeds the dev catalogue.
 #[tauri::command]
 fn get_catalogue() -> CatalogueStatus {
     #[cfg(dev)]
     {
-        match test_catalogue() {
-            Ok(catalogue) => CatalogueStatus::Verified { catalogue },
+        match catalogue::dev_catalogue::load_dev_catalogue() {
+            Ok(catalogue) => CatalogueStatus::Verified {
+                catalogue,
+                stale: false,
+                source: CatalogueSource::Dev,
+            },
             Err(error) => CatalogueStatus::Failed {
                 reason: error.to_string(),
             },
@@ -106,40 +125,22 @@ fn get_catalogue() -> CatalogueStatus {
     #[cfg(not(dev))]
     {
         CatalogueStatus::Failed {
-            reason: "The mods list is not available yet.".to_string(),
+            reason: "Can't reach the mods list.".to_string(),
         }
     }
 }
 
-/// The test catalogue, put through the same check a downloaded one will get.
-#[cfg(dev)]
-fn test_catalogue() -> Result<catalogue::Catalogue, catalogue::CatalogueError> {
-    use base64::Engine as _;
-
-    const TEST_CATALOGUE: &str = include_str!("../../fixtures/catalogue/catalogue.json");
-    const TEST_KEY: &str = include_str!("../../fixtures/catalogue/dev.pub");
-
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(TEST_KEY.trim())
-        .map_err(|_| catalogue::CatalogueError::BadSignature)?;
-    let public_key: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| catalogue::CatalogueError::BadSignature)?;
-    catalogue::parse_and_verify(
-        TEST_CATALOGUE.as_bytes(),
-        &catalogue::TrustedKey {
-            key_id: "dev".to_string(),
-            public_key,
-        },
-        None,
-    )
+/// Re-checks the mods list on demand (delegates to [`get_catalogue`] until Plan 7 HTTP fetch).
+#[tauri::command]
+fn refresh_catalogue() -> CatalogueStatus {
+    get_catalogue()
 }
 
 /// Known builds from the verified signed catalogue, newest first.
 fn known_builds() -> Vec<catalogue::GameBuild> {
     #[cfg(dev)]
     {
-        match test_catalogue() {
+        match catalogue::dev_catalogue::load_dev_catalogue() {
             Ok(catalogue) => game::sort_known_builds(&catalogue.builds),
             Err(_) => Vec::new(),
         }
@@ -328,6 +329,36 @@ fn confirm_game_folder(
     build_setup_snapshot(&app, &runtime)
 }
 
+/// Returns the saved list of favourited mod IDs.
+#[tauri::command]
+fn get_favourites(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let dir = state_dir(&app)?;
+    Ok(state::load_state(&dir).favourites)
+}
+
+/// Adds or removes a validated mod ID from saved favourites and returns the updated list.
+#[tauri::command]
+fn set_favourite(
+    mod_id: String,
+    favourite: bool,
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    if !catalogue::is_valid_mod_id(&mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+    if favourite {
+        if !saved.favourites.iter().any(|existing| existing == &mod_id) {
+            saved.favourites.push(mod_id);
+        }
+    } else {
+        saved.favourites.retain(|existing| existing != &mod_id);
+    }
+    state::save_state(&dir, &saved)?;
+    Ok(saved.favourites)
+}
+
 /// Re-checks the saved game folder and Steam manifest on demand.
 #[tauri::command]
 fn recheck_game(
@@ -362,6 +393,9 @@ pub fn run() {
     #[cfg(dev)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         get_catalogue,
+        refresh_catalogue,
+        get_favourites,
+        set_favourite,
         get_setup_state,
         accept_terms,
         pick_game_folder,
@@ -373,6 +407,9 @@ pub fn run() {
     #[cfg(not(dev))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         get_catalogue,
+        refresh_catalogue,
+        get_favourites,
+        set_favourite,
         get_setup_state,
         accept_terms,
         pick_game_folder,

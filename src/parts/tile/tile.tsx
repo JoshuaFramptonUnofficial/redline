@@ -52,7 +52,7 @@ export function Tile({
   return (
     <article
       className={cn(
-        "group relative aspect-video overflow-hidden rounded-2xl bg-card select-none has-[[data-tile-open]:focus-visible]:outline-2 has-[[data-tile-open]:focus-visible]:outline-offset-2 has-[[data-tile-open]:focus-visible]:outline-ring",
+        "group relative isolate aspect-video overflow-hidden rounded-2xl bg-card select-none has-[[data-tile-open]:focus-visible]:outline-2 has-[[data-tile-open]:focus-visible]:outline-offset-2 has-[[data-tile-open]:focus-visible]:outline-ring",
         className,
       )}
     >

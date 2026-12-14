@@ -17,6 +17,18 @@ use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::value::RawValue;
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
+
+#[cfg(dev)]
+pub mod dev_catalogue;
+
+/// Name of the cached signed catalogue file inside Redline's local config directory.
+pub const CACHE_FILE_NAME: &str = "catalogue.json";
+
+/// Upper limit on a cached `catalogue.json` file (16 MiB).
+const MAX_CATALOGUE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Standard base64 with mandatory padding, the way the server writes signatures.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -285,6 +297,96 @@ pub fn parse_and_verify(
     }
 
     Ok(catalogue)
+}
+
+/// Returns `true` if `name` is a Windows reserved device name (case-insensitive).
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    RESERVED
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Checks whether `id` follows the SDK mod-ID rule (FIRST-BUILD-SPEC §3.2):
+/// - 3 to 96 ASCII characters drawn from `a-z`, `0-9`, `.`, `_`, `-`
+/// - must not start or end with `.` and must not contain `..`
+/// - must not match a Windows reserved device name (either as a whole or before
+///   the first `.`).
+pub fn is_valid_mod_id(id: &str) -> bool {
+    if !(3..=96).contains(&id.len()) {
+        return false;
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    if id.starts_with('.') || id.ends_with('.') || id.contains("..") {
+        return false;
+    }
+    if is_windows_reserved_device_name(id) {
+        return false;
+    }
+    if let Some(first_segment) = id.split('.').next()
+        && is_windows_reserved_device_name(first_segment)
+    {
+        return false;
+    }
+    true
+}
+
+/// Reads and verifies `dir/catalogue.json` if present.
+///
+/// Returns `Ok(None)` when no cached catalogue exists yet. Rejects files larger
+/// than 16 MiB or unreadable files as [`CatalogueError::Malformed`], and
+/// verifies the file via [`parse_and_verify`].
+pub fn load_cached_catalogue(
+    dir: &Path,
+    trusted: &TrustedKey,
+    last_seen_number: Option<u64>,
+) -> Result<Option<Catalogue>, CatalogueError> {
+    let path = dir.join(CACHE_FILE_NAME);
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CatalogueError::Malformed(format!(
+                "could not open cached catalogue: {error}"
+            )));
+        }
+    };
+
+    let metadata = file.metadata().map_err(|error| {
+        CatalogueError::Malformed(format!("could not inspect cached catalogue: {error}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(CatalogueError::Malformed(
+            "cached catalogue path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_CATALOGUE_BYTES {
+        return Err(CatalogueError::Malformed(format!(
+            "cached catalogue exceeds the {MAX_CATALOGUE_BYTES}-byte limit"
+        )));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_CATALOGUE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            CatalogueError::Malformed(format!("could not read cached catalogue: {error}"))
+        })?;
+    if bytes.len() as u64 > MAX_CATALOGUE_BYTES {
+        return Err(CatalogueError::Malformed(format!(
+            "cached catalogue exceeds the {MAX_CATALOGUE_BYTES}-byte limit"
+        )));
+    }
+
+    parse_and_verify(&bytes, trusted, last_seen_number).map(Some)
 }
 
 #[cfg(test)]

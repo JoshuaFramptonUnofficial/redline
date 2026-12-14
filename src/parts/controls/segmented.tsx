@@ -5,6 +5,7 @@ export interface SegmentedOption {
   id: string;
   label: string;
   icon?: LucideIcon;
+  ariaLabel?: string;
 }
 
 export interface SegmentedProps {
@@ -36,6 +37,7 @@ export function Segmented({ label, options, value, onChange }: SegmentedProps) {
           <ToggleGroupItem
             key={option.id}
             value={option.id}
+            aria-label={option.ariaLabel ?? (option.label || undefined)}
             className="h-full min-w-0 cursor-pointer gap-1.5 rounded-none bg-transparent px-2 font-normal text-second transition-colors duration-(--time-state) hover:bg-hover hover:text-text active:bg-raised-press aria-pressed:bg-raised-hover aria-pressed:text-text aria-pressed:hover:bg-raised-hover data-[state=on]:bg-raised-hover disabled:pointer-events-none disabled:opacity-45"
           >
             {Icon && <Icon className="size-4" aria-hidden="true" />}

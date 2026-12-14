@@ -3,6 +3,7 @@ import { bridge } from "@/bridge";
 import type { StatusLevel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import backdropUrl from "./backdrop.png";
+import { BlurredBackdrop } from "./blurred-backdrop";
 import { NavStrip, type PageEntry } from "./nav-strip";
 import { PlayDisc } from "./play-disc";
 import { TitleBar } from "./title-bar";
@@ -17,6 +18,8 @@ export interface FrameProps {
   play: { ready: boolean; onPlay(): void };
   playMenu?: ReactNode;
   glass?: boolean;
+  /** Optional mod cover picture, baked onto a small blurred dark canvas behind the gutters. */
+  backdrop?: string | null;
   pushed?: ReactNode;
   className?: string;
   children?: ReactNode;
@@ -32,6 +35,7 @@ export function Frame({
   play,
   playMenu,
   glass = true,
+  backdrop,
   pushed,
   className,
   children,
@@ -69,13 +73,16 @@ export function Frame({
       {/* The picture is small and already dark; stretched to the window it is soft without
           a live blur, which would be redrawn on every frame of a resize. */}
       {glass ? (
-        <img
-          src={backdropUrl}
-          alt=""
-          aria-hidden="true"
-          draggable={false}
-          className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none"
-        />
+        <>
+          <img
+            src={backdropUrl}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none"
+          />
+          {backdrop ? <BlurredBackdrop src={backdrop} /> : null}
+        </>
       ) : null}
 
       <TitleBar notice={notice} offline={offline} className="relative z-20 col-span-2" />

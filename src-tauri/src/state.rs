@@ -45,6 +45,10 @@ pub struct LauncherState {
     pub game_folder: Option<String>,
     #[serde(default)]
     pub manual_build: Option<u64>,
+    #[serde(default)]
+    pub favourites: Vec<String>,
+    #[serde(default)]
+    pub last_seen_catalogue_number: Option<u64>,
 }
 
 impl Default for LauncherState {
@@ -55,6 +59,8 @@ impl Default for LauncherState {
             crash_reports: false,
             game_folder: None,
             manual_build: None,
+            favourites: Vec::new(),
+            last_seen_catalogue_number: None,
         }
     }
 }
@@ -189,12 +195,39 @@ mod tests {
             crash_reports: true,
             game_folder: Some(r"C:\Games\Red Horizon".to_string()),
             manual_build: Some(27_174_492),
+            favourites: vec![
+                "legacy05.module3-active-26369083".to_string(),
+                "community.sound-pack".to_string(),
+            ],
+            last_seen_catalogue_number: Some(42),
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");
         let loaded = load_state(dir.path());
         assert_eq!(loaded, saved);
         assert!(!dir.path().join(STATE_TEMP_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn loads_legacy_plan3_state_without_favourites_or_catalogue_number() {
+        let dir = TempDir::new("legacy-plan3");
+        let legacy_json = r#"{
+  "schemaVersion": 1,
+  "termsAcceptedVersion": 1,
+  "crashReports": true,
+  "gameFolder": "C:\\Games\\Red Horizon",
+  "manualBuild": 27174492
+}"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), legacy_json).expect("write legacy state");
+
+        let loaded = load_state(dir.path());
+        assert_eq!(loaded.schema_version, 1);
+        assert_eq!(loaded.terms_accepted_version, 1);
+        assert!(loaded.crash_reports);
+        assert_eq!(loaded.game_folder.as_deref(), Some(r"C:\Games\Red Horizon"));
+        assert_eq!(loaded.manual_build, Some(27_174_492));
+        assert!(loaded.favourites.is_empty());
+        assert_eq!(loaded.last_seen_catalogue_number, None);
     }
 
     #[test]
