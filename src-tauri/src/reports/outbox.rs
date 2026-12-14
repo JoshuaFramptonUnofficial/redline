@@ -21,10 +21,12 @@ use serde::Serialize;
 use crate::catalogue::fetch::ApiHostPolicy;
 use crate::state;
 
+use super::BugReport;
 use super::FlushOutboxResult;
 use super::QueuedBugReport;
 use super::QueuedSubmissionsSnapshot;
 use super::QueuedSupportRequest;
+use super::ReportStatus;
 use super::SubmitBugReportInput;
 use super::SubmitSupportInput;
 use super::SupportTopic;
@@ -35,6 +37,7 @@ use super::api::send_support_request;
 use super::attachments::MAX_CLIP_BYTES;
 use super::attachments::MultipartFile;
 use super::attachments::sanitize_file_name;
+use super::cache;
 
 /// Maximum combined queued bug reports + support requests stored offline.
 pub const MAX_OUTBOX_ITEMS: usize = 10;
@@ -508,11 +511,35 @@ pub async fn flush_outbox(
         };
 
         match send_bug_report(api_base, policy, &input, &files).await {
-            ApiSubmitReportOutcome::Submitted { id, .. } => {
+            ApiSubmitReportOutcome::Submitted { id, created_at, .. } => {
                 sent_reports += 1;
                 let mut saved = state::load_state(state_dir);
                 saved.record_my_report_id(&id);
                 let _ = state::save_state(state_dir, &saved);
+                cache::upsert_reports(
+                    state_dir,
+                    &[BugReport {
+                        id,
+                        mod_id: item.mod_id.clone(),
+                        version: item.version.clone(),
+                        game_build: item.game_build,
+                        title: item.title.clone(),
+                        description: item.description.clone(),
+                        steps: item.steps.clone(),
+                        reporter_discord: item.reporter_discord.clone(),
+                        status: ReportStatus::Open,
+                        known_kind: None,
+                        fixed_in_version: None,
+                        is_game_bug: false,
+                        not_working_on_build: item.not_working_on_build,
+                        creator_reply: None,
+                        creator_reply_at: None,
+                        me_too_count: 0,
+                        created_at: created_at.clone(),
+                        updated_at: created_at,
+                        attachments: Vec::new(),
+                    }],
+                );
                 if is_valid_safe_segment(&item.queue_id) {
                     let blob_dir = blobs_dir_for(state_dir, &item.queue_id);
                     if blob_dir.exists() {

@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod attachments;
+pub mod cache;
 pub mod outbox;
 pub mod scrub;
 
@@ -656,6 +657,30 @@ pub async fn submit_bug_report_with_outbox(
             saved.record_my_report_id(&id);
             let _ = state::save_state(state_dir, &saved);
             let _ = runtime.consume_draft_items(&input.attachment_ids, has_log);
+            cache::upsert_reports(
+                state_dir,
+                &[BugReport {
+                    id: id.clone(),
+                    mod_id: input.mod_id.clone(),
+                    version: input.version.clone(),
+                    game_build: input.game_build,
+                    title: input.title.clone(),
+                    description: input.description.clone(),
+                    steps: input.steps.clone(),
+                    reporter_discord: input.reporter_discord.clone(),
+                    status: ReportStatus::Open,
+                    known_kind: None,
+                    fixed_in_version: None,
+                    is_game_bug: false,
+                    not_working_on_build: input.not_working_on_build,
+                    creator_reply: None,
+                    creator_reply_at: None,
+                    me_too_count: 0,
+                    created_at: created_at.clone(),
+                    updated_at: created_at.clone(),
+                    attachments: Vec::new(),
+                }],
+            );
             Ok(SubmitBugReportResult::Submitted {
                 id,
                 status,
@@ -752,9 +777,25 @@ pub async fn submit_support_with_outbox(
     }
 }
 
+/// Lists public bug reports from the API, updating the local offline cache on
+/// success and falling back to filtered cached reports when offline.
+pub async fn list_reports_with_cache(
+    state_dir: &Path,
+    api_base: &str,
+    policy: ApiHostPolicy,
+    filter: &ListReportsFilter,
+) -> PagedBugReports {
+    let page = api::list_reports(api_base, policy, filter).await;
+    if page.offline {
+        return cache::load_filtered_reports(state_dir, filter);
+    }
+    cache::upsert_reports(state_dir, &page.items);
+    page
+}
+
 /// Builds the "My reports" snapshot by fetching live report statuses for
-/// `state.my_report_ids` (chunked <= 50 per `GET /reports/batch`) and merging
-/// locally queued reports from the durable outbox.
+/// `state.my_report_ids` (chunked <= 50 per `GET /reports/batch`), caching them
+/// locally, and falling back to cached reports + locally queued reports offline.
 pub async fn build_my_reports_snapshot(
     state_dir: &Path,
     api_base: &str,
@@ -778,15 +819,18 @@ pub async fn build_my_reports_snapshot(
     }
 
     match api::fetch_reports_batch(api_base, policy, &saved.my_report_ids).await {
-        Ok(reports) => MyReportsSnapshot {
-            reports,
-            queued,
-            me_too_ids: saved.me_too_report_ids,
-            flagged_ids: saved.flagged_report_ids,
-            offline: false,
-        },
+        Ok(reports) => {
+            cache::upsert_reports(state_dir, &reports);
+            MyReportsSnapshot {
+                reports,
+                queued,
+                me_too_ids: saved.me_too_report_ids,
+                flagged_ids: saved.flagged_report_ids,
+                offline: false,
+            }
+        }
         Err(_) => MyReportsSnapshot {
-            reports: Vec::new(),
+            reports: cache::load_reports_by_ids(state_dir, &saved.my_report_ids),
             queued,
             me_too_ids: saved.me_too_report_ids,
             flagged_ids: saved.flagged_report_ids,

@@ -705,6 +705,12 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
                 .push(format!("{} {}", req.method, req.target));
             let current = mode_clone.lock().unwrap().clone();
 
+            if current == "down" && req.method == "GET" && req.target.starts_with("/reports") {
+                return MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-g503"}}"#,
+                );
+            }
             if req.method == "GET" && req.target.starts_with("/reports/counts") {
                 return MockResponse::json(
                     200,
@@ -1037,6 +1043,36 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
         assert_eq!(my_reports.reports.len(), 1);
         assert_eq!(my_reports.reports[0].id, "rep-created-1");
         assert_eq!(my_reports.queued.len(), 1);
+
+        // 8. When the server goes offline, cached board & My reports stay visible locally.
+        let live_board = super::list_reports_with_cache(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &ListReportsFilter::default(),
+        )
+        .await;
+        assert!(!live_board.offline);
+        assert_eq!(live_board.items.len(), 1);
+
+        *mode.lock().unwrap() = "down".to_string();
+        let offline_my =
+            build_my_reports_snapshot(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert!(offline_my.offline);
+        assert_eq!(offline_my.reports.len(), 1);
+        assert_eq!(offline_my.reports[0].id, "rep-created-1");
+        assert_eq!(offline_my.queued.len(), 1);
+
+        let offline_board = super::list_reports_with_cache(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &ListReportsFilter::default(),
+        )
+        .await;
+        assert!(offline_board.offline);
+        assert!(offline_board.items.iter().any(|r| r.id == "rep-1"));
+        assert!(offline_board.items.iter().any(|r| r.id == "rep-created-1"));
 
         // Verify expected query parameter encoding happened via query_pairs_mut.
         let targets = seen_targets.lock().unwrap();

@@ -860,12 +860,19 @@ fn set_update_preferences(
     Ok(prefs)
 }
 
-/// Fetches public bug reports via `GET /reports` or `GET /reports/:modId`.
+/// Fetches public bug reports via `GET /reports` or `GET /reports/:modId`,
+/// caching them locally and returning cached entries when offline.
 #[tauri::command]
-async fn list_bug_reports(filter: Option<reports::ListReportsFilter>) -> reports::PagedBugReports {
+async fn list_bug_reports(
+    filter: Option<reports::ListReportsFilter>,
+    app: tauri::AppHandle,
+) -> reports::PagedBugReports {
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     let effective = filter.unwrap_or_default();
-    reports::api::list_reports(&api_base, policy, &effective).await
+    match state_dir(&app) {
+        Ok(dir) => reports::list_reports_with_cache(&dir, &api_base, policy, &effective).await,
+        Err(_) => reports::api::list_reports(&api_base, policy, &effective).await,
+    }
 }
 
 /// Fetches public open + known report counts per listing (`GET /reports/counts`).
