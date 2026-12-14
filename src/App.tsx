@@ -1,19 +1,23 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Home, LayoutGrid, SlidersHorizontal } from "lucide-react";
+import { Compass, Home, LayoutGrid, LifeBuoy, MessageSquare, SlidersHorizontal } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
+  BugReport,
   CatalogueStatus,
   DefenderPreference,
   DownloadCountsRecord,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstallProgressEvent,
+  MyReportsSnapshot,
+  QueuedSupportRequest,
+  ReportCountsRecord,
   SetupSnapshot,
   UpdatePreferences,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { SectionTitle } from "@/parts/blocks";
-import { Confirm, Sheet, Switch, TickBox } from "@/parts/controls";
+import { Button, Confirm, Sheet, Switch, TickBox } from "@/parts/controls";
 import { Frame, mostSevereNotice, SetupFrame } from "@/parts/frame";
 import type { PageEntry } from "@/parts/frame";
 import type { FrameDemo } from "@/parts/parts-page";
@@ -42,6 +46,14 @@ import {
   resolveInstalledUpdate,
   resolvePackInstalledState,
 } from "@/screens/my-mods";
+import {
+  ReportDetailPage,
+  ReportFormPage,
+  ReportsBoardPage,
+  resolveModTitle,
+  type ReportScope,
+} from "@/screens/reports";
+import { SupportFormPage } from "@/screens/support";
 
 // The parts page shows every part in every state (docs/archive/PLAN-02-THE-PARTS.md, D8).
 // It is a developer's page, so a release build carries neither it nor its pictures.
@@ -66,6 +78,14 @@ const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
   autoUpdateEnabled: false,
   perModOverrides: {},
   saveVersionWarning: false,
+};
+
+const EMPTY_MY_REPORTS: MyReportsSnapshot = {
+  reports: [],
+  queued: [],
+  meTooIds: [],
+  flaggedIds: [],
+  offline: false,
 };
 
 const AUTO_UPDATE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000;
@@ -130,6 +150,22 @@ export default function App() {
   const [openListingId, setOpenListingId] = useState<string | null>(null);
   const [openNewsId, setOpenNewsId] = useState<string | null>(null);
 
+  const [reportCounts, setReportCounts] = useState<ReportCountsRecord>({});
+  const [boardReports, setBoardReports] = useState<BugReport[]>([]);
+  const [boardLoading, setBoardLoading] = useState(false);
+  const [boardOffline, setBoardOffline] = useState(false);
+  const [reportScope, setReportScope] = useState<ReportScope>("all");
+  const [reportSelectedModId, setReportSelectedModId] = useState<string | null>(null);
+  const [myReportsOnly, setMyReportsOnly] = useState(false);
+  const [showGameBugs, setShowGameBugs] = useState(false);
+  const [myReportsSnapshot, setMyReportsSnapshot] = useState<MyReportsSnapshot>(EMPTY_MY_REPORTS);
+  const [queuedSupport, setQueuedSupport] = useState<QueuedSupportRequest[]>([]);
+  const [flushingOutbox, setFlushingOutbox] = useState(false);
+  const [openReport, setOpenReport] = useState<BugReport | null>(null);
+  const [reportFormOpen, setReportFormOpen] = useState(false);
+  const [reportFormInitialModId, setReportFormInitialModId] = useState<string | null>(null);
+  const [supportOpen, setSupportOpen] = useState(false);
+
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
   const [refreshingMods, setRefreshingMods] = useState(false);
   const [defenderPref, setDefenderPref] = useState<DefenderPreference>({
@@ -168,6 +204,9 @@ export default function App() {
   const openListingIdRef = useRef<string | null>(openListingId);
   openListingIdRef.current = openListingId;
   const autoUpdatedAttemptedRef = useRef<Set<string>>(new Set());
+  const outboxFlushInFlightRef = useRef(false);
+  const startupOutboxFlushedRef = useRef(false);
+  const prevNetworkOfflineRef = useRef(networkOffline);
 
   const refreshMods = useCallback(async () => {
     try {
@@ -188,6 +227,9 @@ export default function App() {
       bridge.setup.state(),
       bridge.catalogue(),
       bridge.downloadCounts().catch(() => ({}) as DownloadCountsRecord),
+      bridge.reports.counts().catch(() => ({}) as ReportCountsRecord),
+      bridge.reports.myReports().catch(() => EMPTY_MY_REPORTS),
+      bridge.support.listQueued().catch(() => [] as QueuedSupportRequest[]),
       bridge.favourites.list().catch(() => [] as string[]),
       bridge.mods.list().catch(() => null),
       bridge.mods.defenderPreference().catch(() => ({ prompted: false, enabled: true })),
@@ -197,6 +239,9 @@ export default function App() {
         nextSetup,
         nextCatalogue,
         nextCounts,
+        nextReportCounts,
+        nextMyReports,
+        nextQueuedSupport,
         nextFavourites,
         nextMods,
         nextDefender,
@@ -206,6 +251,9 @@ export default function App() {
         setSnapshot(nextSetup);
         setCatalogueStatus(nextCatalogue);
         setDownloadCounts(nextCounts);
+        setReportCounts(nextReportCounts);
+        setMyReportsSnapshot(nextMyReports);
+        setQueuedSupport(nextQueuedSupport);
         setFavouritesList(nextFavourites);
         if (nextMods) setModsSnapshot(nextMods);
         setDefenderPref(nextDefender);
@@ -213,17 +261,21 @@ export default function App() {
         setUpdatePrefs(nextUpdatePrefs);
 
         // Background live refresh on startup: updates to the latest verified signed
-        // catalogue and download counts without blocking initial render from cache.
+        // catalogue, download counts, and open report counts without blocking initial render.
         void Promise.all([
           bridge.refreshCatalogue(),
           bridge.downloadCounts().catch(() => null),
-        ]).then(([refreshedCatalogue, refreshedCounts]) => {
+          bridge.reports.counts().catch(() => null),
+        ]).then(([refreshedCatalogue, refreshedCounts, refreshedReportCounts]) => {
           if (cancelled) return;
           if (refreshedCatalogue.state === "verified" || nextCatalogue.state === "failed") {
             setCatalogueStatus(refreshedCatalogue);
           }
           if (refreshedCounts) {
             setDownloadCounts(refreshedCounts);
+          }
+          if (refreshedReportCounts) {
+            setReportCounts(refreshedReportCounts);
           }
         });
       },
@@ -750,6 +802,184 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, []);
 
+  const installedModIds = useMemo(
+    () => (modsSnapshot?.mods ?? []).map((mod) => mod.id),
+    [modsSnapshot],
+  );
+
+  const loadReportsBoard = useCallback(async () => {
+    setBoardLoading(true);
+    try {
+      const [mySnap, counts] = await Promise.all([
+        bridge.reports.myReports().catch(() => EMPTY_MY_REPORTS),
+        bridge.reports.counts().catch(() => null),
+      ]);
+      setMyReportsSnapshot(mySnap);
+      if (counts) setReportCounts(counts);
+
+      if (myReportsOnly) {
+        setBoardReports(mySnap.reports);
+        setBoardOffline(mySnap.offline);
+        return;
+      }
+
+      if (reportScope === "installed" && installedModIds.length === 0) {
+        setBoardReports([]);
+        setBoardOffline(networkOffline);
+        return;
+      }
+
+      if (reportScope === "mod" && !reportSelectedModId) {
+        setBoardReports([]);
+        setBoardOffline(networkOffline);
+        return;
+      }
+
+      const page = await bridge.reports.list({
+        modId: reportScope === "mod" ? reportSelectedModId : null,
+        modIds: reportScope === "installed" ? installedModIds : null,
+        includeGameBugs: showGameBugs,
+        sort: "newest",
+        page: 1,
+        pageSize: 50,
+      });
+      setBoardReports(page.items);
+      setBoardOffline(Boolean(page.offline));
+    } catch {
+      setBoardOffline(true);
+    } finally {
+      setBoardLoading(false);
+    }
+  }, [
+    myReportsOnly,
+    reportScope,
+    reportSelectedModId,
+    installedModIds,
+    showGameBugs,
+    networkOffline,
+  ]);
+
+  useEffect(() => {
+    if (activePage !== "reports") return;
+    void loadReportsBoard();
+  }, [activePage, loadReportsBoard]);
+
+  const handleFlushOutbox = useCallback(async () => {
+    if (outboxFlushInFlightRef.current) return;
+    outboxFlushInFlightRef.current = true;
+    setFlushingOutbox(true);
+    try {
+      const result = await bridge.reports.flushOutbox();
+      setQueuedSupport(result.remainingSupport);
+      const [mySnap, counts] = await Promise.all([
+        bridge.reports.myReports().catch(() => null),
+        bridge.reports.counts().catch(() => null),
+      ]);
+      if (mySnap) setMyReportsSnapshot(mySnap);
+      if (counts) setReportCounts(counts);
+      if (activePage === "reports") {
+        await loadReportsBoard();
+      }
+    } finally {
+      outboxFlushInFlightRef.current = false;
+      setFlushingOutbox(false);
+    }
+  }, [activePage, loadReportsBoard]);
+
+  const handleCancelQueuedSubmission = useCallback(async (queueId: string) => {
+    try {
+      const next = await bridge.reports.cancelQueued(queueId);
+      setMyReportsSnapshot((prev) => ({ ...prev, queued: next.reports }));
+      setQueuedSupport(next.support);
+    } catch {
+      // Keep current snapshot on cancellation error.
+    }
+  }, []);
+
+  // Auto-flush queued reports and support requests once on startup (when online)
+  // and whenever the OS transitions from offline back to online (F8, F9, F15).
+  const hasQueuedSubmissions =
+    myReportsSnapshot.queued.length > 0 || queuedSupport.length > 0;
+  useEffect(() => {
+    const cameBackOnline = prevNetworkOfflineRef.current && !networkOffline;
+    prevNetworkOfflineRef.current = networkOffline;
+
+    if (networkOffline || !hasQueuedSubmissions) return;
+
+    if (!startupOutboxFlushedRef.current || cameBackOnline) {
+      startupOutboxFlushedRef.current = true;
+      void handleFlushOutbox();
+    }
+  }, [networkOffline, hasQueuedSubmissions, handleFlushOutbox]);
+
+  const handleOpenSimilarReport = useCallback(
+    (reportId: string) => {
+      const existing =
+        boardReports.find((item) => item.id === reportId) ??
+        myReportsSnapshot.reports.find((item) => item.id === reportId);
+      if (existing) {
+        setOpenReport(existing);
+        return;
+      }
+      void bridge.reports
+        .list({ page: 1, pageSize: 50, includeGameBugs: true })
+        .then((page) => {
+          const found = page.items.find((item) => item.id === reportId);
+          if (found) setOpenReport(found);
+        })
+        .catch(() => {});
+    },
+    [boardReports, myReportsSnapshot.reports],
+  );
+
+  const handleMeTooReport = useCallback(async (reportId: string) => {
+    const result = await bridge.reports.meToo(reportId);
+    setBoardReports((prev) =>
+      prev.map((item) =>
+        item.id === reportId ? { ...item, meTooCount: result.meTooCount } : item,
+      ),
+    );
+    setOpenReport((prev) =>
+      prev && prev.id === reportId ? { ...prev, meTooCount: result.meTooCount } : prev,
+    );
+    setMyReportsSnapshot((prev) => ({
+      ...prev,
+      reports: prev.reports.map((item) =>
+        item.id === reportId ? { ...item, meTooCount: result.meTooCount } : item,
+      ),
+      meTooIds: prev.meTooIds.includes(reportId)
+        ? prev.meTooIds
+        : [...prev.meTooIds, reportId],
+    }));
+  }, []);
+
+  const handleFlagReport = useCallback(async (reportId: string, reason: string) => {
+    const result = await bridge.reports.flag(reportId, reason);
+    if (result.outcome === "flagged") {
+      setMyReportsSnapshot((prev) => ({
+        ...prev,
+        flaggedIds: prev.flaggedIds.includes(reportId)
+          ? prev.flaggedIds
+          : [...prev.flaggedIds, reportId],
+      }));
+    }
+    return result;
+  }, []);
+
+  const handleOpenNewReport = useCallback((modId?: string) => {
+    setOpenReport(null);
+    setSupportOpen(false);
+    setReportFormInitialModId(modId ?? null);
+    setReportFormOpen(true);
+  }, []);
+
+  const handleOpenSupport = useCallback(() => {
+    setSettingsOpen(false);
+    setOpenReport(null);
+    setReportFormOpen(false);
+    setSupportOpen(true);
+  }, []);
+
   const pages: PageEntry[] = useMemo(() => {
     const base: PageEntry[] = [
       { id: "home", name: "Home", icon: Home },
@@ -760,6 +990,7 @@ export default function App() {
         count: waitingUpdateCount > 0 ? waitingUpdateCount : undefined,
       },
       { id: "browse", name: "Browse", icon: Compass },
+      { id: "reports", name: "Reports", icon: MessageSquare },
     ];
     if (import.meta.env.DEV) {
       base.push({ id: "parts", name: "Parts", icon: SlidersHorizontal });
@@ -1030,12 +1261,14 @@ export default function App() {
   const handleRefreshCatalogue = useCallback(async () => {
     setRefreshingCatalogue(true);
     try {
-      const [next, counts] = await Promise.all([
+      const [next, counts, nextReportCounts] = await Promise.all([
         bridge.refreshCatalogue(),
         bridge.downloadCounts().catch(() => null),
+        bridge.reports.counts().catch(() => null),
       ]);
       setCatalogueStatus(next);
       if (counts) setDownloadCounts(counts);
+      if (nextReportCounts) setReportCounts(nextReportCounts);
     } finally {
       setRefreshingCatalogue(false);
     }
@@ -1049,6 +1282,9 @@ export default function App() {
   const handleNavigate = useCallback((pageId: string) => {
     setOpenListingId(null);
     setOpenNewsId(null);
+    setOpenReport(null);
+    setReportFormOpen(false);
+    setSupportOpen(false);
     setActivePage(pageId);
   }, []);
 
@@ -1313,6 +1549,78 @@ export default function App() {
       <Suspense fallback={null}>
         <PushedPage onBack={() => setDemo((current) => ({ ...current, pushed: false }))} />
       </Suspense>
+    ) : supportOpen ? (
+      <SupportFormPage
+        queuedRequests={queuedSupport}
+        flushingOutbox={flushingOutbox}
+        onBack={() => setSupportOpen(false)}
+        onSubmit={async (input) => {
+          const res = await bridge.support.submit(input);
+          if (res.outcome === "queued") {
+            const list = await bridge.support.listQueued().catch(() => null);
+            if (list) setQueuedSupport(list);
+          }
+          return res;
+        }}
+        onFlushOutbox={handleFlushOutbox}
+        onCancelQueued={handleCancelQueuedSubmission}
+      />
+    ) : openReport ? (
+      <ReportDetailPage
+        report={openReport}
+        modTitle={resolveModTitle(openReport.modId, allListings)}
+        alreadyMeToo={myReportsSnapshot.meTooIds.includes(openReport.id)}
+        alreadyFlagged={myReportsSnapshot.flaggedIds.includes(openReport.id)}
+        onBack={() => setOpenReport(null)}
+        onMeToo={handleMeTooReport}
+        onFlag={handleFlagReport}
+        onLoadAttachmentPreview={(attachmentId) =>
+          bridge.reports.getAttachmentPreview(attachmentId)
+        }
+        onSaveAttachment={(attachmentId) => bridge.reports.saveAttachment(attachmentId)}
+      />
+    ) : reportFormOpen ? (
+      <ReportFormPage
+        listings={allListings}
+        installedMods={modsSnapshot?.mods ?? []}
+        gameBuild={readyGame.build}
+        initialModId={reportFormInitialModId}
+        onBack={() => {
+          void bridge.reports.clearDraftAttachments().catch(() => {});
+          setReportFormOpen(false);
+        }}
+        onFindSimilar={(modId, query) => bridge.reports.findSimilar(modId, query)}
+        onOpenSimilarReport={handleOpenSimilarReport}
+        onPickAttachments={(kind) => bridge.reports.pickAttachments(kind)}
+        onRemoveDraftAttachment={(id) => bridge.reports.removeDraftAttachment(id)}
+        onClearDraftAttachments={() => bridge.reports.clearDraftAttachments()}
+        onPrepareRecentLog={() => bridge.reports.prepareRecentLog()}
+        onSubmit={async (input) => {
+          const res = await bridge.reports.submit(input);
+          if (res.outcome === "submitted" || res.outcome === "queued") {
+            void Promise.all([
+              bridge.reports.myReports().catch(() => null),
+              bridge.reports.counts().catch(() => null),
+            ]).then(([snap, counts]) => {
+              if (snap) setMyReportsSnapshot(snap);
+              if (counts) setReportCounts(counts);
+            });
+          }
+          return res;
+        }}
+        onDone={({ outcome, modId }) => {
+          setReportFormOpen(false);
+          setOpenListingId(null);
+          setOpenNewsId(null);
+          setActivePage("reports");
+          if (outcome === "queued") {
+            setMyReportsOnly(true);
+          } else if (reportScope === "mod" && modId) {
+            setReportSelectedModId(modId);
+          }
+          void loadReportsBoard();
+        }}
+      />
     ) : openNewsPost ? (
       <NewsPage post={openNewsPost} onBack={() => setOpenNewsId(null)} />
     ) : openListing ? (
@@ -1322,6 +1630,22 @@ export default function App() {
         gameBuild={readyGame.build}
         favourite={favourites.has(openListing.id)}
         downloadCounts={downloadCounts[openListing.id]}
+        reportCount={openListingIsLocalOnly ? undefined : (reportCounts[openListing.id] ?? 0)}
+        onOpenReports={
+          openListingIsLocalOnly
+            ? undefined
+            : () => {
+                setOpenListingId(null);
+                setOpenNewsId(null);
+                setMyReportsOnly(false);
+                setReportScope("mod");
+                setReportSelectedModId(openListing.id);
+                setActivePage("reports");
+              }
+        }
+        onReportBug={
+          openListingIsLocalOnly ? undefined : () => handleOpenNewReport(openListing.id)
+        }
         localOnly={openListingIsLocalOnly}
         installed={openInstalledState}
         installedById={installedById}
@@ -1470,9 +1794,40 @@ export default function App() {
               setOpenListingId(modId);
             }}
             onOpenModsFolder={handleOpenModsFolder}
+            onReportBug={() => handleOpenNewReport()}
             onRefresh={() => void handleManualRefreshMods()}
             refreshing={refreshingMods}
             onBrowse={() => handleNavigate("browse")}
+          />
+        ) : activePage === "reports" ? (
+          <ReportsBoardPage
+            listings={allListings}
+            installedModIds={installedModIds}
+            reports={boardReports}
+            queuedReports={myReportsSnapshot.queued}
+            loading={boardLoading}
+            offline={boardOffline || networkOffline}
+            scope={reportScope}
+            selectedModId={reportSelectedModId}
+            myReportsOnly={myReportsOnly}
+            showGameBugs={showGameBugs}
+            onScopeChange={setReportScope}
+            onSelectedModIdChange={setReportSelectedModId}
+            onMyReportsOnlyChange={setMyReportsOnly}
+            onShowGameBugsChange={setShowGameBugs}
+            onRefresh={() => {
+              if (hasQueuedSubmissions && !networkOffline) {
+                void handleFlushOutbox();
+              } else {
+                void loadReportsBoard();
+              }
+            }}
+            onNewReport={handleOpenNewReport}
+            onOpenReport={(report) => setOpenReport(report)}
+            onOpenSupport={handleOpenSupport}
+            onFlushOutbox={() => void handleFlushOutbox()}
+            onCancelQueued={(queueId) => void handleCancelQueuedSubmission(queueId)}
+            flushingOutbox={flushingOutbox}
           />
         ) : (
           <BrowsePage
@@ -1555,6 +1910,20 @@ export default function App() {
                   label="Warn about save versions"
                 />
               </div>
+            </div>
+          </section>
+          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
+            <SectionTitle>Support</SectionTitle>
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-raised/40 p-5">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-body text-text">Need help or want to appeal?</span>
+                <span className="text-small text-second">
+                  Send a support request directly to the Redline admin.
+                </span>
+              </div>
+              <Button variant="plain" icon={LifeBuoy} onClick={handleOpenSupport}>
+                Contact support
+              </Button>
             </div>
           </section>
         </div>

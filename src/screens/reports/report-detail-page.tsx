@@ -1,0 +1,573 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Check,
+  ChevronLeft,
+  Download,
+  Film,
+  Flag,
+  ImageOff,
+  TriangleAlert,
+  Users,
+} from "lucide-react";
+import type {
+  AttachmentPreviewResult,
+  BugReport,
+  FlagReportResult,
+  PublicReportAttachment,
+  SaveAttachmentResult,
+} from "@/bridge/types";
+import { SectionTitle } from "@/parts/blocks";
+import {
+  Button,
+  Confirm,
+  Field,
+  IconButton,
+  Sheet,
+  TextArea,
+} from "@/parts/controls";
+import {
+  FLAG_REASON_MAX,
+  formatBytes,
+  formatCount,
+  formatReportStatusLabel,
+  formatRetryAfter,
+  formatShortDate,
+  validateFlagReason,
+} from "./reports-logic";
+
+export interface ReportDetailPageProps {
+  report: BugReport;
+  modTitle: string;
+  alreadyMeToo: boolean;
+  alreadyFlagged: boolean;
+  onBack: () => void;
+  onMeToo: (reportId: string) => Promise<void>;
+  onFlag: (reportId: string, reason: string) => Promise<FlagReportResult>;
+  onLoadAttachmentPreview: (
+    attachmentId: string,
+  ) => Promise<AttachmentPreviewResult | null>;
+  onSaveAttachment: (attachmentId: string) => Promise<SaveAttachmentResult>;
+}
+
+type PreviewState =
+  | { status: "loading" }
+  | { status: "ready"; dataUrl: string }
+  | { status: "unavailable" };
+
+export function ReportDetailPage({
+  report,
+  modTitle,
+  alreadyMeToo,
+  alreadyFlagged,
+  onBack,
+  onMeToo,
+  onFlag,
+  onLoadAttachmentPreview,
+  onSaveAttachment,
+}: ReportDetailPageProps) {
+  const [meTooBusy, setMeTooBusy] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const [flagDialogOpen, setFlagDialogOpen] = useState(false);
+  const [flagReason, setFlagReason] = useState("");
+  const [flagError, setFlagError] = useState<string | null>(null);
+  const [flagSubmitting, setFlagSubmitting] = useState(false);
+
+  const [previews, setPreviews] = useState<Record<string, PreviewState>>({});
+  const [enlargedImage, setEnlargedImage] =
+    useState<PublicReportAttachment | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<
+    Record<string, { text: string; isError: boolean }>
+  >({});
+
+  const imageAttachments = useMemo(
+    () => report.attachments.filter((att) => att.kind === "image"),
+    [report.attachments],
+  );
+
+  const clipAttachments = useMemo(
+    () => report.attachments.filter((att) => att.kind === "clip"),
+    [report.attachments],
+  );
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+        if (
+          target.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')
+        ) {
+          return;
+        }
+      }
+
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      onBack();
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onBack]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    setPreviews(() => {
+      const initial: Record<string, PreviewState> = {};
+      for (const att of imageAttachments) {
+        initial[att.id] = { status: "loading" };
+      }
+      return initial;
+    });
+
+    for (const att of imageAttachments) {
+      void onLoadAttachmentPreview(att.id)
+        .then((result) => {
+          if (cancelled) return;
+          setPreviews((prev) => ({
+            ...prev,
+            [att.id]:
+              result && result.dataUrl
+                ? { status: "ready", dataUrl: result.dataUrl }
+                : { status: "unavailable" },
+          }));
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setPreviews((prev) => ({
+            ...prev,
+            [att.id]: { status: "unavailable" },
+          }));
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [imageAttachments, onLoadAttachmentPreview]);
+
+  async function handleMeToo() {
+    if (meTooBusy || alreadyMeToo) return;
+    setMeTooBusy(true);
+    setActionNotice(null);
+    try {
+      await onMeToo(report.id);
+    } catch {
+      setActionNotice("Could not update count right now.");
+    } finally {
+      setMeTooBusy(false);
+    }
+  }
+
+  function handleOpenFlagDialog() {
+    if (alreadyFlagged) return;
+    setFlagReason("");
+    setFlagError(null);
+    setFlagDialogOpen(true);
+  }
+
+  async function handleConfirmFlag() {
+    const validation = validateFlagReason(flagReason);
+    if (validation) {
+      setFlagError(validation);
+      return;
+    }
+
+    setFlagSubmitting(true);
+    setFlagError(null);
+    try {
+      const result = await onFlag(report.id, flagReason.trim());
+      if (result.outcome === "flagged") {
+        setFlagDialogOpen(false);
+        setFlagReason("");
+        setActionNotice("Post reported for review.");
+      } else if (result.outcome === "rateLimited") {
+        setFlagError(
+          `${result.message} ${formatRetryAfter(result.retryAfterSecs)}`,
+        );
+      } else {
+        setFlagError(result.message || "Could not report this post.");
+      }
+    } catch {
+      setFlagError("Could not report this post.");
+    } finally {
+      setFlagSubmitting(false);
+    }
+  }
+
+  async function handleSaveAttachment(att: PublicReportAttachment) {
+    setSavingId(att.id);
+    setSaveFeedback((prev) => {
+      const next = { ...prev };
+      delete next[att.id];
+      return next;
+    });
+
+    try {
+      const result = await onSaveAttachment(att.id);
+      if (result.outcome === "saved") {
+        setSaveFeedback((prev) => ({
+          ...prev,
+          [att.id]: { text: `Saved as ${result.fileName}`, isError: false },
+        }));
+      } else if (result.outcome === "failed") {
+        setSaveFeedback((prev) => ({
+          ...prev,
+          [att.id]: {
+            text: result.message || "Could not save file.",
+            isError: true,
+          },
+        }));
+      }
+    } catch {
+      setSaveFeedback((prev) => ({
+        ...prev,
+        [att.id]: { text: "Could not save file.", isError: true },
+      }));
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  const statusLabel = formatReportStatusLabel(report);
+  const enlargedPreview = enlargedImage ? previews[enlargedImage.id] : null;
+  const hasSteps = report.steps.trim().length > 0;
+  const hasCreatorReply =
+    report.creatorReply !== null && report.creatorReply.trim().length > 0;
+
+  return (
+    <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3 pb-16">
+      <header className="rounded-2xl border border-line bg-card p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            <IconButton
+              icon={ChevronLeft}
+              label="Back"
+              onClick={onBack}
+              className="mt-0.5 shrink-0"
+            />
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-name leading-snug font-semibold whitespace-pre-wrap break-words text-text">
+                  {report.title}
+                </h1>
+                <span className="shrink-0 rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
+                  {statusLabel}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-small text-second">
+                <span>{modTitle}</span>
+                {report.version && report.version.trim().length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="numeral">{report.version}</span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="numeral">Build {report.gameBuild}</span>
+                <span aria-hidden="true">·</span>
+                <span className="numeral">
+                  {formatShortDate(report.createdAt)}
+                </span>
+                {report.reporterDiscord &&
+                  report.reporterDiscord.trim().length > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="whitespace-pre-wrap break-words">
+                        Discord: {report.reporterDiscord}
+                      </span>
+                    </>
+                  )}
+              </div>
+
+              {report.notWorkingOnBuild && (
+                <div className="flex items-center gap-1.5 text-small text-second">
+                  <TriangleAlert
+                    className="size-3.5 shrink-0 text-amber"
+                    aria-hidden="true"
+                  />
+                  <span>Reported not working on this game build</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              variant="plain"
+              icon={alreadyMeToo ? Check : Users}
+              onClick={handleMeToo}
+              disabled={meTooBusy || alreadyMeToo}
+            >
+              {`Me too · ${formatCount(report.meTooCount)}`}
+            </Button>
+            <Button
+              variant="plain"
+              icon={Flag}
+              onClick={handleOpenFlagDialog}
+              disabled={alreadyFlagged}
+            >
+              {alreadyFlagged ? "Reported" : "Report this post"}
+            </Button>
+          </div>
+        </div>
+
+        {actionNotice && (
+          <div
+            role="status"
+            className="mt-4 rounded-lg border border-line bg-raised px-3.5 py-2 text-small text-text"
+          >
+            {actionNotice}
+          </div>
+        )}
+      </header>
+
+      <section className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6">
+        <div className="flex max-w-[720px] flex-col gap-2.5">
+          <SectionTitle>Description</SectionTitle>
+          <p className="text-body whitespace-pre-wrap break-words text-text">
+            {report.description}
+          </p>
+        </div>
+
+        {hasSteps && (
+          <div className="flex max-w-[720px] flex-col gap-2.5 border-t border-line pt-6">
+            <SectionTitle>Steps</SectionTitle>
+            <p className="text-body whitespace-pre-wrap break-words text-text">
+              {report.steps}
+            </p>
+          </div>
+        )}
+      </section>
+
+      {report.attachments.length > 0 && (
+        <section className="flex flex-col gap-5 rounded-2xl border border-line bg-card p-6">
+          <SectionTitle>Attachments</SectionTitle>
+
+          {imageAttachments.length > 0 && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {imageAttachments.map((att) => {
+                const state = previews[att.id] ?? { status: "loading" };
+                const feedback = saveFeedback[att.id];
+
+                return (
+                  <div
+                    key={att.id}
+                    className="flex flex-col gap-2.5 rounded-xl border border-line bg-raised p-3"
+                  >
+                    {state.status === "ready" ? (
+                      <button
+                        type="button"
+                        onClick={() => setEnlargedImage(att)}
+                        className="group relative aspect-video w-full cursor-pointer overflow-hidden rounded-lg border border-line bg-window focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+                        aria-label={`View ${att.fileName}`}
+                      >
+                        <img
+                          src={state.dataUrl}
+                          alt={att.fileName}
+                          className="size-full object-contain"
+                        />
+                      </button>
+                    ) : state.status === "loading" ? (
+                      <div
+                        className="flex aspect-video w-full items-center justify-center rounded-lg border border-line bg-window text-small text-second"
+                        aria-busy="true"
+                      >
+                        Loading preview
+                      </div>
+                    ) : (
+                      <div className="flex aspect-video w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-window text-small text-second">
+                        <ImageOff className="size-5" aria-hidden="true" />
+                        <span>Preview unavailable</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-small text-text">
+                          {att.fileName}
+                        </p>
+                        <p className="numeral text-small text-second">
+                          {formatBytes(att.sizeBytes)}
+                        </p>
+                      </div>
+                      <Button
+                        variant="plain"
+                        icon={Download}
+                        onClick={() => handleSaveAttachment(att)}
+                        disabled={savingId === att.id}
+                      >
+                        Save
+                      </Button>
+                    </div>
+
+                    {feedback && (
+                      <p className="text-small text-second">{feedback.text}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {clipAttachments.length > 0 && (
+            <div className="flex flex-col gap-3">
+              {clipAttachments.map((att) => {
+                const feedback = saveFeedback[att.id];
+
+                return (
+                  <div
+                    key={att.id}
+                    className="flex flex-col gap-2 rounded-xl border border-line bg-raised p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-card text-second">
+                          <Film className="size-4" aria-hidden="true" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-body text-text">
+                            {att.fileName}
+                          </p>
+                          <p className="numeral text-small text-second">
+                            {formatBytes(att.sizeBytes)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <Button
+                        variant="plain"
+                        icon={Download}
+                        onClick={() => handleSaveAttachment(att)}
+                        disabled={savingId === att.id}
+                      >
+                        Save clip
+                      </Button>
+                    </div>
+
+                    {feedback && (
+                      <p className="text-small text-second">{feedback.text}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {hasCreatorReply && (
+        <section className="flex flex-col gap-4 rounded-2xl border border-line bg-card p-6">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <SectionTitle>Creator reply</SectionTitle>
+            {report.creatorReplyAt && (
+              <span className="numeral text-small text-second">
+                {formatShortDate(report.creatorReplyAt)}
+              </span>
+            )}
+          </div>
+          <p className="max-w-[720px] text-body whitespace-pre-wrap break-words text-text">
+            {report.creatorReply}
+          </p>
+        </section>
+      )}
+
+      <Confirm
+        title="Report this post"
+        open={flagDialogOpen}
+        confirmLabel={flagSubmitting ? "Sending" : "Send report"}
+        cancelLabel="Cancel"
+        confirmDisabled={flagSubmitting}
+        onConfirm={handleConfirmFlag}
+        onCancel={() => {
+          if (!flagSubmitting) {
+            setFlagDialogOpen(false);
+          }
+        }}
+        extra={
+          <Field
+            label="Reason"
+            required
+            htmlFor="flag-report-reason"
+            error={flagError}
+          >
+            <TextArea
+              id="flag-report-reason"
+              value={flagReason}
+              onChange={(next) => {
+                setFlagReason(next);
+                if (flagError) setFlagError(null);
+              }}
+              placeholder="Explain why this post should be reviewed"
+              rows={3}
+              maxLength={FLAG_REASON_MAX}
+              disabled={flagSubmitting}
+            />
+          </Field>
+        }
+      >
+        This sends the report to moderation for review.
+      </Confirm>
+
+      <Sheet
+        title={enlargedImage?.fileName ?? "Screenshot"}
+        open={enlargedImage !== null}
+        onClose={() => setEnlargedImage(null)}
+        footer={
+          enlargedImage ? (
+            <Button
+              variant="plain"
+              icon={Download}
+              onClick={() => handleSaveAttachment(enlargedImage)}
+              disabled={savingId === enlargedImage.id}
+            >
+              Save image
+            </Button>
+          ) : undefined
+        }
+      >
+        <div className="flex h-full flex-col gap-3 p-6 pt-12">
+          {enlargedImage && (
+            <p className="truncate text-small text-second">
+              {enlargedImage.fileName}
+            </p>
+          )}
+          {enlargedPreview && enlargedPreview.status === "ready" && enlargedImage ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-line bg-window p-2">
+              <img
+                src={enlargedPreview.dataUrl}
+                alt={enlargedImage.fileName}
+                className="max-h-full max-w-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-line bg-window text-small text-second">
+              Preview unavailable
+            </div>
+          )}
+        </div>
+      </Sheet>
+    </div>
+  );
+}

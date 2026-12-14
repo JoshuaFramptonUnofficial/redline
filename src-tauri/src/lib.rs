@@ -7,6 +7,7 @@
 pub mod catalogue;
 pub mod game;
 pub mod mods;
+pub mod reports;
 pub mod state;
 mod window;
 
@@ -859,11 +860,266 @@ fn set_update_preferences(
     Ok(prefs)
 }
 
+/// Fetches public bug reports via `GET /reports` or `GET /reports/:modId`.
+#[tauri::command]
+async fn list_bug_reports(filter: Option<reports::ListReportsFilter>) -> reports::PagedBugReports {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let effective = filter.unwrap_or_default();
+    reports::api::list_reports(&api_base, policy, &effective).await
+}
+
+/// Fetches public open + known report counts per listing (`GET /reports/counts`).
+#[tauri::command]
+async fn get_report_counts() -> reports::ReportCountsRecord {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::api::fetch_report_counts(&api_base, policy).await
+}
+
+/// Searches similar open/known bug reports for `mod_id` (`GET /reports/:modId/similar`).
+#[tauri::command]
+async fn find_similar_reports(
+    mod_id: String,
+    query: String,
+    limit: Option<u32>,
+) -> Vec<reports::SimilarBugReport> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::api::find_similar_reports(&api_base, policy, &mod_id, &query, limit).await
+}
+
+/// Fetches live statuses for bug reports submitted from this PC and merges locally
+/// queued offline reports plus local "Me too" and flagged IDs.
+#[tauri::command]
+async fn get_my_reports(app: tauri::AppHandle) -> Result<reports::MyReportsSnapshot, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    Ok(reports::build_my_reports_snapshot(&dir, &api_base, policy).await)
+}
+
+/// Opens the native Windows file picker modal to the main window, validates magic
+/// bytes / size / count limits, stages bytes under opaque IDs in Rust memory,
+/// and never exposes local paths to the WebView (F13).
+#[tauri::command]
+async fn pick_report_attachments(
+    kind: reports::DraftAttachmentKind,
+    window: tauri::WebviewWindow,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::PickAttachmentsResult, String> {
+    let chosen_paths: Vec<PathBuf> = match kind {
+        reports::DraftAttachmentKind::Image => {
+            let handles = rfd::AsyncFileDialog::new()
+                .set_title("Choose screenshots")
+                .add_filter("Images (PNG, JPEG, WebP)", &["png", "jpg", "jpeg", "webp"])
+                .set_parent(&window)
+                .pick_files()
+                .await;
+            match handles {
+                Some(list) => list.into_iter().map(|h| h.path().to_path_buf()).collect(),
+                None => {
+                    return Ok(reports::PickAttachmentsResult {
+                        attachments: reports_runtime.list_draft_attachments()?,
+                        rejected_reason: None,
+                    });
+                }
+            }
+        }
+        reports::DraftAttachmentKind::Clip => {
+            let handle = rfd::AsyncFileDialog::new()
+                .set_title("Choose a short clip")
+                .add_filter("Video clips (MP4, WebM)", &["mp4", "webm"])
+                .set_parent(&window)
+                .pick_file()
+                .await;
+            match handle {
+                Some(picked) => vec![picked.path().to_path_buf()],
+                None => {
+                    return Ok(reports::PickAttachmentsResult {
+                        attachments: reports_runtime.list_draft_attachments()?,
+                        rejected_reason: None,
+                    });
+                }
+            }
+        }
+    };
+
+    reports::attachments::stage_attachment_files_from_paths(&reports_runtime, kind, &chosen_paths)
+}
+
+/// Removes one staged draft attachment by its opaque ID.
+#[tauri::command]
+fn remove_draft_attachment(
+    attachment_id: String,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<Vec<reports::DraftAttachment>, String> {
+    reports_runtime.remove_draft_attachment(&attachment_id)
+}
+
+/// Clears all staged draft attachments and any staged game log from Rust memory.
+#[tauri::command]
+fn clear_draft_attachments(
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<(), String> {
+    reports_runtime.clear_draft_attachments()
+}
+
+/// Reads `Player.log` (or `Player-prev.log`), scrubs personal identifiers, stages
+/// the scrubbed bytes in Rust memory, and returns a capped preview summary (F9).
+#[tauri::command]
+fn prepare_recent_log(
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::PreparedLogSummary, String> {
+    let data_dir = mods::resolve_default_data_dir()?;
+    reports::scrub::prepare_recent_log_in_dir(&data_dir, &reports_runtime)
+}
+
+/// Submits an anonymous bug report (or durably queues it offline if unreachable).
+#[tauri::command]
+async fn submit_bug_report(
+    input: reports::SubmitBugReportInput,
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::SubmitBugReportResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::submit_bug_report_with_outbox(&dir, &api_base, policy, &reports_runtime, input).await
+}
+
+/// Records "Me too" on a bug report and persists the report ID in local `state.json`.
+#[tauri::command]
+async fn me_too_report(
+    report_id: String,
+    app: tauri::AppHandle,
+) -> Result<reports::MeTooResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let result = reports::api::send_me_too(&api_base, policy, &report_id).await?;
+    let mut saved = state::load_state(&dir);
+    saved.record_me_too_report_id(&result.report_id);
+    let _ = state::save_state(&dir, &saved);
+    Ok(result)
+}
+
+/// Flags a bug report for moderator review and records the flagged ID locally on success.
+#[tauri::command]
+async fn flag_report(
+    report_id: String,
+    reason: String,
+    app: tauri::AppHandle,
+) -> Result<reports::FlagReportResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let result = reports::api::send_flag_report(&api_base, policy, &report_id, &reason).await;
+    if matches!(result, reports::FlagReportResult::Flagged) {
+        let mut saved = state::load_state(&dir);
+        saved.record_flagged_report_id(&report_id);
+        let _ = state::save_state(&dir, &saved);
+    }
+    Ok(result)
+}
+
+/// Fetches a public image attachment via Rust, validates magic bytes + 5 MiB limit,
+/// and returns a `data:` URI so images render safely under the locked F13 CSP.
+#[tauri::command]
+async fn get_report_attachment_preview(
+    attachment_id: String,
+) -> Option<reports::AttachmentPreviewResult> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::api::fetch_attachment_preview(&api_base, policy, &attachment_id).await
+}
+
+/// Downloads a public attachment (<= 15 MiB) and opens a native Save As dialog
+/// modal to the window so no local path ever crosses the WebView boundary (F13).
+#[tauri::command]
+async fn save_report_attachment(
+    attachment_id: String,
+    window: tauri::WebviewWindow,
+) -> reports::SaveAttachmentResult {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let fetched =
+        match reports::api::fetch_attachment_for_save(&api_base, policy, &attachment_id).await {
+            Ok(fetched) => fetched,
+            Err(message) => return reports::SaveAttachmentResult::Failed { message },
+        };
+
+    let suggested_name = fetched.file_name.clone();
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Save attachment")
+        .set_file_name(&suggested_name)
+        .set_parent(&window)
+        .save_file()
+        .await;
+
+    let Some(destination) = handle else {
+        return reports::SaveAttachmentResult::Cancelled;
+    };
+
+    let target_path = destination.path().to_path_buf();
+    let bytes = fetched.bytes;
+    let write_outcome = tokio::task::spawn_blocking(move || std::fs::write(&target_path, &bytes))
+        .await
+        .map_err(|error| format!("Could not save attachment: {error}"));
+
+    match write_outcome {
+        Ok(Ok(())) => reports::SaveAttachmentResult::Saved {
+            file_name: suggested_name,
+        },
+        Ok(Err(error)) => reports::SaveAttachmentResult::Failed {
+            message: format!("Could not save attachment: {error}"),
+        },
+        Err(message) => reports::SaveAttachmentResult::Failed { message },
+    }
+}
+
+/// Flushes queued offline bug reports and support requests sequentially.
+#[tauri::command]
+async fn flush_queued_submissions(
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::FlushOutboxResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let _guard = reports_runtime.lock_outbox().await;
+    Ok(reports::outbox::flush_outbox(&dir, &api_base, policy).await)
+}
+
+/// Cancels a queued offline bug report or support request and removes its blobs.
+#[tauri::command]
+async fn cancel_queued_submission(
+    queue_id: String,
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::QueuedSubmissionsSnapshot, String> {
+    let dir = state_dir(&app)?;
+    let _guard = reports_runtime.lock_outbox().await;
+    reports::outbox::cancel_queued_submission(&dir, &queue_id)
+}
+
+/// Submits a support request (or durably queues it offline if unreachable).
+#[tauri::command]
+async fn submit_support_request(
+    input: reports::SubmitSupportInput,
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::SubmitSupportResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::submit_support_with_outbox(&dir, &api_base, policy, &reports_runtime, input).await
+}
+
+/// Lists locally queued offline support requests.
+#[tauri::command]
+fn list_queued_support_requests(
+    app: tauri::AppHandle,
+) -> Result<Vec<reports::QueuedSupportRequest>, String> {
+    let dir = state_dir(&app)?;
+    Ok(reports::outbox::snapshot_outbox(&dir).support)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(SetupRuntime::default())
         .manage(mods::ModsRuntime::default())
+        .manage(reports::ReportsRuntime::default())
         .setup(|app| {
             window::create(app)?;
             Ok(())
@@ -896,7 +1152,24 @@ pub fn run() {
         get_defender_preference,
         set_defender_preference,
         get_update_preferences,
-        set_update_preferences
+        set_update_preferences,
+        list_bug_reports,
+        get_report_counts,
+        find_similar_reports,
+        get_my_reports,
+        pick_report_attachments,
+        remove_draft_attachment,
+        clear_draft_attachments,
+        prepare_recent_log,
+        submit_bug_report,
+        me_too_report,
+        flag_report,
+        get_report_attachment_preview,
+        save_report_attachment,
+        flush_queued_submissions,
+        cancel_queued_submission,
+        submit_support_request,
+        list_queued_support_requests
     ]);
 
     #[cfg(not(dev))]
@@ -925,7 +1198,24 @@ pub fn run() {
         get_defender_preference,
         set_defender_preference,
         get_update_preferences,
-        set_update_preferences
+        set_update_preferences,
+        list_bug_reports,
+        get_report_counts,
+        find_similar_reports,
+        get_my_reports,
+        pick_report_attachments,
+        remove_draft_attachment,
+        clear_draft_attachments,
+        prepare_recent_log,
+        submit_bug_report,
+        me_too_report,
+        flag_report,
+        get_report_attachment_preview,
+        save_report_attachment,
+        flush_queued_submissions,
+        cancel_queued_submission,
+        submit_support_request,
+        list_queued_support_requests
     ]);
 
     builder

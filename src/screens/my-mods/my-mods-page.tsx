@@ -3,6 +3,7 @@ import {
   Folder,
   LayoutGrid,
   LayoutList,
+  MessageSquarePlus,
   RefreshCw,
   Search,
   TriangleAlert,
@@ -46,6 +47,7 @@ export interface MyModsPageProps {
   onToggleFavourite: (modId: string, favourite: boolean) => void;
   onOpenMod: (modId: string) => void;
   onOpenModsFolder: () => void;
+  onReportBug?: () => void;
   onRefresh?: () => void;
   refreshing?: boolean;
   onBrowse: () => void;
@@ -65,6 +67,7 @@ export function MyModsPage({
   onToggleFavourite,
   onOpenMod,
   onOpenModsFolder,
+  onReportBug,
   onRefresh,
   refreshing = false,
   onBrowse,
@@ -114,6 +117,14 @@ export function MyModsPage({
               onClick={onRefresh}
               disabled={refreshing}
               className={refreshing ? "[&_svg]:animate-spin" : undefined}
+            />
+          )}
+
+          {onReportBug && (
+            <IconButton
+              icon={MessageSquarePlus}
+              label="Report a bug"
+              onClick={onReportBug}
             />
           )}
 

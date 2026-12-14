@@ -3,17 +3,33 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
+  AttachmentPreviewResult,
   Bridge,
   CatalogueStatus,
   CloseGameResult,
   DefenderPreference,
   DownloadCountsRecord,
+  DraftAttachment,
+  FlagReportResult,
+  FlushOutboxResult,
   FolderPickResult,
   InstalledModsSnapshot,
   InstallModResult,
   InstallProgressEvent,
+  MeTooResult,
   ModActionResult,
+  MyReportsSnapshot,
+  PagedBugReports,
+  PickAttachmentsResult,
+  PreparedLogSummary,
+  QueuedSubmissionsSnapshot,
+  QueuedSupportRequest,
+  ReportCountsRecord,
+  SaveAttachmentResult,
   SetupSnapshot,
+  SimilarBugReport,
+  SubmitBugReportResult,
+  SubmitSupportResult,
   UpdatePreferences,
 } from "./types";
 
@@ -101,6 +117,41 @@ export const tauriBridge: Bridge = {
         void pending.then((unlisten) => unlisten());
       };
     },
+  },
+  reports: {
+    list: (filter) => invoke<PagedBugReports>("list_bug_reports", { filter: filter ?? null }),
+    counts: () => invoke<ReportCountsRecord>("get_report_counts").catch(() => ({})),
+    findSimilar: (modId, query, limit) =>
+      invoke<SimilarBugReport[]>("find_similar_reports", {
+        modId,
+        query,
+        limit: limit ?? null,
+      }).catch(() => []),
+    myReports: () => invoke<MyReportsSnapshot>("get_my_reports"),
+    pickAttachments: (kind) => invoke<PickAttachmentsResult>("pick_report_attachments", { kind }),
+    removeDraftAttachment: (attachmentId) =>
+      invoke<DraftAttachment[]>("remove_draft_attachment", { attachmentId }),
+    clearDraftAttachments: () => invoke<void>("clear_draft_attachments"),
+    prepareRecentLog: () => invoke<PreparedLogSummary>("prepare_recent_log"),
+    submit: (input) => invoke<SubmitBugReportResult>("submit_bug_report", { input }),
+    meToo: (reportId) => invoke<MeTooResult>("me_too_report", { reportId }),
+    flag: (reportId, reason) => invoke<FlagReportResult>("flag_report", { reportId, reason }),
+    getAttachmentPreview: (attachmentId) =>
+      invoke<AttachmentPreviewResult | null>("get_report_attachment_preview", {
+        attachmentId,
+      }).catch(() => null),
+    saveAttachment: (attachmentId) =>
+      invoke<SaveAttachmentResult>("save_report_attachment", { attachmentId }),
+    flushOutbox: () => invoke<FlushOutboxResult>("flush_queued_submissions"),
+    cancelQueued: (queueId) =>
+      invoke<QueuedSubmissionsSnapshot>("cancel_queued_submission", { queueId }),
+  },
+  support: {
+    submit: (input) => invoke<SubmitSupportResult>("submit_support_request", { input }),
+    listQueued: () => invoke<QueuedSupportRequest[]>("list_queued_support_requests"),
+    flushOutbox: () => invoke<FlushOutboxResult>("flush_queued_submissions"),
+    cancelQueued: (queueId) =>
+      invoke<QueuedSubmissionsSnapshot>("cancel_queued_submission", { queueId }),
   },
   setup: {
     state: () => invoke<SetupSnapshot>("get_setup_state"),

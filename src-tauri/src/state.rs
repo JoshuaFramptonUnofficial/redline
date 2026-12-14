@@ -28,6 +28,12 @@ const SCHEMA_VERSION: u32 = 1;
 /// Upper limit on `state.json` size so a corrupt or hostile file cannot exhaust memory.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
+/// Maximum number of locally submitted bug report IDs tracked in `state.json`.
+pub const MAX_TRACKED_REPORT_IDS: usize = 100;
+
+/// Maximum number of local "me too" / flagged report IDs remembered in `state.json`.
+const MAX_INTERACTION_REPORT_IDS: usize = 500;
+
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
@@ -79,6 +85,12 @@ pub struct LauncherState {
     pub save_version_warning: bool,
     #[serde(default)]
     pub keep_enabled_after_update: BTreeMap<String, String>,
+    #[serde(default)]
+    pub my_report_ids: Vec<String>,
+    #[serde(default)]
+    pub me_too_report_ids: Vec<String>,
+    #[serde(default)]
+    pub flagged_report_ids: Vec<String>,
 }
 
 impl Default for LauncherState {
@@ -99,7 +111,48 @@ impl Default for LauncherState {
             auto_update_overrides: BTreeMap::new(),
             save_version_warning: false,
             keep_enabled_after_update: BTreeMap::new(),
+            my_report_ids: Vec::new(),
+            me_too_report_ids: Vec::new(),
+            flagged_report_ids: Vec::new(),
         }
+    }
+}
+
+impl LauncherState {
+    /// Prepends a server-assigned bug report ID to `my_report_ids`, deduplicating
+    /// and capping the list at [`MAX_TRACKED_REPORT_IDS`] (100).
+    pub fn record_my_report_id(&mut self, report_id: &str) {
+        let trimmed = report_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.my_report_ids.retain(|existing| existing != trimmed);
+        self.my_report_ids.insert(0, trimmed.to_string());
+        self.my_report_ids.truncate(MAX_TRACKED_REPORT_IDS);
+    }
+
+    /// Records a report ID that this PC has clicked "Me too" on (deduplicated).
+    pub fn record_me_too_report_id(&mut self, report_id: &str) {
+        let trimmed = report_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.me_too_report_ids
+            .retain(|existing| existing != trimmed);
+        self.me_too_report_ids.insert(0, trimmed.to_string());
+        self.me_too_report_ids.truncate(MAX_INTERACTION_REPORT_IDS);
+    }
+
+    /// Records a report ID that this PC has flagged (deduplicated).
+    pub fn record_flagged_report_id(&mut self, report_id: &str) {
+        let trimmed = report_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.flagged_report_ids
+            .retain(|existing| existing != trimmed);
+        self.flagged_report_ids.insert(0, trimmed.to_string());
+        self.flagged_report_ids.truncate(MAX_INTERACTION_REPORT_IDS);
     }
 }
 
@@ -266,6 +319,9 @@ mod tests {
             auto_update_overrides,
             save_version_warning: true,
             keep_enabled_after_update,
+            my_report_ids: vec!["rep-1".to_string(), "rep-2".to_string()],
+            me_too_report_ids: vec!["rep-3".to_string()],
+            flagged_report_ids: vec!["rep-4".to_string()],
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");
@@ -358,6 +414,41 @@ mod tests {
         assert!(loaded_plan5.auto_update_overrides.is_empty());
         assert!(!loaded_plan5.save_version_warning);
         assert!(loaded_plan5.keep_enabled_after_update.is_empty());
+        assert!(loaded_plan5.my_report_ids.is_empty());
+        assert!(loaded_plan5.me_too_report_ids.is_empty());
+        assert!(loaded_plan5.flagged_report_ids.is_empty());
+    }
+
+    #[test]
+    fn report_id_tracking_deduplicates_and_caps_at_100() {
+        let mut state = LauncherState::default();
+        for i in 0..120 {
+            state.record_my_report_id(&format!("report-{i}"));
+        }
+        assert_eq!(state.my_report_ids.len(), MAX_TRACKED_REPORT_IDS);
+        assert_eq!(state.my_report_ids[0], "report-119");
+        assert_eq!(state.my_report_ids[99], "report-20");
+
+        // Recording an existing ID moves it to the front without growing the list.
+        state.record_my_report_id("report-50");
+        assert_eq!(state.my_report_ids.len(), MAX_TRACKED_REPORT_IDS);
+        assert_eq!(state.my_report_ids[0], "report-50");
+        assert_eq!(
+            state
+                .my_report_ids
+                .iter()
+                .filter(|id| id.as_str() == "report-50")
+                .count(),
+            1
+        );
+
+        state.record_me_too_report_id("rep-a");
+        state.record_me_too_report_id("rep-a");
+        assert_eq!(state.me_too_report_ids, vec!["rep-a"]);
+
+        state.record_flagged_report_id("rep-b");
+        state.record_flagged_report_id("rep-b");
+        assert_eq!(state.flagged_report_ids, vec!["rep-b"]);
     }
 
     #[test]

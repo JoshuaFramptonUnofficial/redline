@@ -1,19 +1,43 @@
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
+  AttachmentPreviewResult,
   Bridge,
+  BugReport,
   CatalogueStatus,
   CloseGameResult,
   DefenderPreference,
+  DraftAttachment,
   FavouritesBridge,
+  FlagReportResult,
+  FlushOutboxResult,
   FolderPickResult,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstallModResult,
   InstallProgressEvent,
+  ListReportsFilter,
+  MeTooResult,
   ModActionResult,
   ModsBridge,
+  MyReportsSnapshot,
+  PagedBugReports,
+  PickAttachmentsResult,
+  PreparedLogSummary,
+  PublicReportAttachment,
+  QueuedBugReport,
+  QueuedSubmissionsSnapshot,
+  QueuedSupportRequest,
+  ReportCountsRecord,
+  ReportsBridge,
+  SaveAttachmentResult,
   SetupBridge,
   SetupSnapshot,
+  SimilarBugReport,
+  SubmitBugReportInput,
+  SubmitBugReportResult,
+  SubmitSupportInput,
+  SubmitSupportResult,
+  SupportBridge,
   UpdatePreferences,
   WindowBridge,
 } from "./types";
@@ -427,7 +451,431 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
   };
 }
 
+const MOCK_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S0AAAAASUVORK5CYII=";
+
+function normalizeQueryTokens(text: string): string[] {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!cleaned) return [];
+  return [...new Set(cleaned.split(" ").filter((token) => token.length >= 2))];
+}
+
+function createMockReportsAndSupport(): { reports: ReportsBridge; support: SupportBridge } {
+  const reportsList: BugReport[] = [];
+  const myReportIds: string[] = [];
+  const meTooIds = new Set<string>();
+  const flaggedIds = new Set<string>();
+  const queuedReports: QueuedBugReport[] = [];
+  const queuedSupport: QueuedSupportRequest[] = [];
+  const draftAttachments: DraftAttachment[] = [];
+  const publicAttachments = new Map<
+    string,
+    { kind: "image" | "clip"; fileName: string; contentType: string; dataUrl: string | null }
+  >();
+
+  let nextReportSeq = 1;
+  let nextSupportSeq = 1;
+  let nextDraftSeq = 1;
+  let nextAttachmentSeq = 1;
+
+  function cloneReport(report: BugReport): BugReport {
+    return {
+      ...report,
+      attachments: report.attachments.map((att) => ({ ...att })),
+    };
+  }
+
+  function snapshotQueued(): QueuedSubmissionsSnapshot {
+    return {
+      reports: queuedReports.map((item) => ({ ...item })),
+      support: queuedSupport.map((item) => ({ ...item })),
+    };
+  }
+
+  async function flushOutbox(): Promise<FlushOutboxResult> {
+    const sentReports = queuedReports.length;
+    const sentSupport = queuedSupport.length;
+    while (queuedReports.length > 0) {
+      const queued = queuedReports.shift()!;
+      const id = `mock-report-${nextReportSeq++}`;
+      const nowIso = new Date().toISOString();
+      reportsList.unshift({
+        id,
+        modId: queued.modId,
+        version: queued.version,
+        gameBuild: queued.gameBuild,
+        title: queued.title,
+        description: queued.description,
+        steps: queued.steps,
+        reporterDiscord: queued.reporterDiscord,
+        status: "open",
+        knownKind: null,
+        fixedInVersion: null,
+        isGameBug: false,
+        notWorkingOnBuild: queued.notWorkingOnBuild,
+        creatorReply: null,
+        creatorReplyAt: null,
+        meTooCount: 0,
+        createdAt: queued.createdAt,
+        updatedAt: nowIso,
+        attachments: [],
+      });
+      myReportIds.unshift(id);
+    }
+    queuedSupport.length = 0;
+    return {
+      sentReports,
+      sentSupport,
+      remainingReports: [],
+      remainingSupport: [],
+    };
+  }
+
+  async function cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot> {
+    const reportIdx = queuedReports.findIndex((item) => item.queueId === queueId);
+    if (reportIdx >= 0) queuedReports.splice(reportIdx, 1);
+    const supportIdx = queuedSupport.findIndex((item) => item.queueId === queueId);
+    if (supportIdx >= 0) queuedSupport.splice(supportIdx, 1);
+    return snapshotQueued();
+  }
+
+  const reports: ReportsBridge = {
+    async list(filter?: ListReportsFilter): Promise<PagedBugReports> {
+      const page = Math.max(1, filter?.page ?? 1);
+      const pageSize = Math.min(50, Math.max(1, filter?.pageSize ?? 50));
+      const includeGameBugs = Boolean(filter?.includeGameBugs);
+      const sort = filter?.sort ?? "newest";
+
+      let items = reportsList.filter((report) => {
+        if (!includeGameBugs && report.isGameBug) return false;
+        if (filter?.modId && report.modId !== filter.modId) return false;
+        if (!filter?.modId && filter?.modIds) {
+          if (filter.modIds.length === 0 || !filter.modIds.includes(report.modId)) return false;
+        }
+        if (filter?.status && report.status !== filter.status) return false;
+        return true;
+      });
+
+      items = [...items].sort((a, b) => {
+        if (sort === "oldest") return a.createdAt.localeCompare(b.createdAt);
+        if (sort === "me_too") {
+          if (b.meTooCount !== a.meTooCount) return b.meTooCount - a.meTooCount;
+          return b.createdAt.localeCompare(a.createdAt);
+        }
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+
+      const total = items.length;
+      const start = (page - 1) * pageSize;
+      return {
+        items: items.slice(start, start + pageSize).map(cloneReport),
+        total,
+        page,
+        pageSize,
+        offline: false,
+      };
+    },
+
+    async counts(): Promise<ReportCountsRecord> {
+      const counts: ReportCountsRecord = {};
+      for (const report of reportsList) {
+        if (report.isGameBug) continue;
+        if (report.status === "open" || report.status === "known") {
+          counts[report.modId] = (counts[report.modId] ?? 0) + 1;
+        }
+      }
+      return counts;
+    },
+
+    async findSimilar(
+      modId: string,
+      query: string,
+      limit = 5,
+    ): Promise<SimilarBugReport[]> {
+      const normalized = query
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+      if (normalized.length < 2) return [];
+      const tokens = normalizeQueryTokens(normalized);
+      const scored: Array<{ score: number; report: BugReport }> = [];
+
+      for (const report of reportsList) {
+        if (report.modId !== modId) continue;
+        if (report.status !== "open" && report.status !== "known") continue;
+        const normTitle = report.title.toLowerCase();
+        const normDesc = report.description.toLowerCase();
+        let score = 0;
+        if (normTitle.includes(normalized)) score += 5;
+        if (normDesc.includes(normalized)) score += 2;
+        for (const token of tokens) {
+          if (normTitle.includes(token)) score += 2;
+          if (normDesc.includes(token)) score += 1;
+        }
+        if (score > 0) scored.push({ score, report });
+      }
+
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.report.meTooCount !== a.report.meTooCount) {
+          return b.report.meTooCount - a.report.meTooCount;
+        }
+        return b.report.createdAt.localeCompare(a.report.createdAt);
+      });
+
+      return scored.slice(0, Math.min(10, Math.max(1, limit))).map(({ report }) => ({
+        id: report.id,
+        title: report.title,
+        status: report.status,
+        meTooCount: report.meTooCount,
+        createdAt: report.createdAt,
+      }));
+    },
+
+    async myReports(): Promise<MyReportsSnapshot> {
+      const byId = new Map(reportsList.map((report) => [report.id, report]));
+      const reports: BugReport[] = [];
+      for (const id of myReportIds) {
+        const found = byId.get(id);
+        if (found) reports.push(cloneReport(found));
+      }
+      return {
+        reports,
+        queued: queuedReports.map((item) => ({ ...item })),
+        meTooIds: [...meTooIds],
+        flaggedIds: [...flaggedIds],
+        offline: false,
+      };
+    },
+
+    async pickAttachments(kind: "image" | "clip"): Promise<PickAttachmentsResult> {
+      const existingOfKind = draftAttachments.filter((item) => item.kind === kind).length;
+      if (kind === "image" && existingOfKind >= 4) {
+        return {
+          attachments: draftAttachments.map((item) => ({ ...item })),
+          rejectedReason: "You can attach at most 4 screenshots per report.",
+        };
+      }
+      if (kind === "clip" && existingOfKind >= 1) {
+        return {
+          attachments: draftAttachments.map((item) => ({ ...item })),
+          rejectedReason: "You can attach at most 1 clip per report.",
+        };
+      }
+      const seq = nextDraftSeq++;
+      const draft: DraftAttachment =
+        kind === "image"
+          ? {
+              id: `draft-${seq}`,
+              kind: "image",
+              fileName: `screenshot-${seq}.png`,
+              contentType: "image/png",
+              sizeBytes: 68,
+              previewDataUrl: MOCK_PNG_DATA_URL,
+            }
+          : {
+              id: `draft-${seq}`,
+              kind: "clip",
+              fileName: `clip-${seq}.mp4`,
+              contentType: "video/mp4",
+              sizeBytes: 1024,
+              previewDataUrl: null,
+            };
+      draftAttachments.push(draft);
+      return {
+        attachments: draftAttachments.map((item) => ({ ...item })),
+        rejectedReason: null,
+      };
+    },
+
+    async removeDraftAttachment(attachmentId: string): Promise<DraftAttachment[]> {
+      const idx = draftAttachments.findIndex((item) => item.id === attachmentId);
+      if (idx >= 0) draftAttachments.splice(idx, 1);
+      return draftAttachments.map((item) => ({ ...item }));
+    },
+
+    async clearDraftAttachments(): Promise<void> {
+      draftAttachments.length = 0;
+    },
+
+    async prepareRecentLog(): Promise<PreparedLogSummary> {
+      const previewText =
+        "Mono path[0] = 'C:/Users/<user>/AppData/LocalLow/FlipSwitch Games/War of the Worlds'\n" +
+        "Steam session initialized for <steam-id>\n";
+      return {
+        available: true,
+        fileName: "Player.log",
+        sizeBytes: previewText.length,
+        lineCount: 2,
+        truncated: false,
+        redactions: { usernames: 1, steamIds: 1, emails: 0, ips: 0 },
+        previewText,
+      };
+    },
+
+    async submit(input: SubmitBugReportInput): Promise<SubmitBugReportResult> {
+      const title = input.title.trim();
+      const description = input.description.trim();
+      if (!input.modId.trim()) {
+        return { outcome: "failed", message: "Choose a mod before sending.", requestId: null };
+      }
+      if (title.length < 5 || title.length > 160) {
+        return {
+          outcome: "failed",
+          message: "Title must be 5 to 160 characters.",
+          requestId: null,
+        };
+      }
+      if (description.length < 10 || description.length > 8000) {
+        return {
+          outcome: "failed",
+          message: "Description must be 10 to 8000 characters.",
+          requestId: null,
+        };
+      }
+
+      const id = `mock-report-${nextReportSeq++}`;
+      const createdAt = new Date().toISOString();
+      const attached: PublicReportAttachment[] = [];
+
+      for (const draftId of input.attachmentIds) {
+        const draft = draftAttachments.find((item) => item.id === draftId);
+        if (!draft) continue;
+        const attId = `mock-att-${nextAttachmentSeq++}`;
+        attached.push({
+          id: attId,
+          kind: draft.kind,
+          fileName: draft.fileName,
+          contentType: draft.contentType,
+          sizeBytes: draft.sizeBytes,
+          url: `/attachments/${attId}`,
+        });
+        publicAttachments.set(attId, {
+          kind: draft.kind,
+          fileName: draft.fileName,
+          contentType: draft.contentType,
+          dataUrl: draft.previewDataUrl,
+        });
+      }
+
+      // Consume submitted draft attachments.
+      for (let i = draftAttachments.length - 1; i >= 0; i -= 1) {
+        if (input.attachmentIds.includes(draftAttachments[i].id)) {
+          draftAttachments.splice(i, 1);
+        }
+      }
+
+      reportsList.unshift({
+        id,
+        modId: input.modId.trim(),
+        version: input.version?.trim() || null,
+        gameBuild: input.gameBuild,
+        title,
+        description,
+        steps: input.steps.trim(),
+        reporterDiscord: input.reporterDiscord?.trim() || null,
+        status: "open",
+        knownKind: null,
+        fixedInVersion: null,
+        isGameBug: false,
+        notWorkingOnBuild: Boolean(input.notWorkingOnBuild),
+        creatorReply: null,
+        creatorReplyAt: null,
+        meTooCount: 0,
+        createdAt,
+        updatedAt: createdAt,
+        attachments: attached,
+      });
+
+      myReportIds.unshift(id);
+      if (myReportIds.length > 100) myReportIds.length = 100;
+
+      return { outcome: "submitted", id, status: "open", createdAt };
+    },
+
+    async meToo(reportId: string): Promise<MeTooResult> {
+      const target = reportsList.find((report) => report.id === reportId);
+      if (!target) {
+        throw new Error("Report not found.");
+      }
+      const alreadyCounted = meTooIds.has(reportId);
+      if (!alreadyCounted) {
+        meTooIds.add(reportId);
+        target.meTooCount += 1;
+      }
+      return {
+        reportId,
+        meTooCount: target.meTooCount,
+        alreadyCounted,
+      };
+    },
+
+    async flag(reportId: string, reason: string): Promise<FlagReportResult> {
+      const trimmed = reason.trim();
+      if (trimmed.length < 1 || trimmed.length > 500) {
+        return {
+          outcome: "failed",
+          message: "Describe briefly why this post should be reviewed.",
+        };
+      }
+      const target = reportsList.find((report) => report.id === reportId);
+      if (!target) {
+        return { outcome: "failed", message: "Report not found." };
+      }
+      flaggedIds.add(reportId);
+      return { outcome: "flagged" };
+    },
+
+    async getAttachmentPreview(attachmentId: string): Promise<AttachmentPreviewResult | null> {
+      const stored = publicAttachments.get(attachmentId);
+      if (!stored || stored.kind !== "image" || !stored.dataUrl) return null;
+      return { contentType: stored.contentType, dataUrl: stored.dataUrl };
+    },
+
+    async saveAttachment(attachmentId: string): Promise<SaveAttachmentResult> {
+      const stored = publicAttachments.get(attachmentId);
+      if (!stored) {
+        return { outcome: "failed", message: "Attachment not found." };
+      }
+      return { outcome: "saved", fileName: stored.fileName };
+    },
+
+    flushOutbox,
+    cancelQueued,
+  };
+
+  const support: SupportBridge = {
+    async submit(input: SubmitSupportInput): Promise<SubmitSupportResult> {
+      const description = input.description.trim();
+      if (description.length < 10 || description.length > 5000) {
+        return {
+          outcome: "failed",
+          message: "Description must be 10 to 5000 characters.",
+          requestId: null,
+        };
+      }
+      const id = `mock-support-${nextSupportSeq++}`;
+      const createdAt = new Date().toISOString();
+      return { outcome: "submitted", id, status: "new", createdAt };
+    },
+
+    async listQueued(): Promise<QueuedSupportRequest[]> {
+      return queuedSupport.map((item) => ({ ...item }));
+    },
+
+    flushOutbox,
+    cancelQueued,
+  };
+
+  return { reports, support };
+}
+
 export function createMockBridge(load: () => Promise<unknown>): Bridge {
+  const { reports, support } = createMockReportsAndSupport();
+
   async function loadCatalogue(): Promise<CatalogueStatus> {
     let envelope: unknown;
     try {
@@ -460,6 +908,8 @@ export function createMockBridge(load: () => Promise<unknown>): Bridge {
     setup: createMockSetup(load),
     favourites: createMockFavourites(),
     mods: createMockMods(load),
+    reports,
+    support,
     window: tabWindow,
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,

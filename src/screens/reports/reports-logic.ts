@@ -1,0 +1,408 @@
+import type {
+  BugReport,
+  InstalledModInfo,
+  LogRedactionCounts,
+  ReportKnownKind,
+  ReportStatus,
+} from "@/bridge/types";
+import type { CatalogueListing } from "@/catalogue/types";
+import {
+  formatBytes,
+  formatCount,
+  formatShortDate,
+} from "@/screens/mod-page/format";
+
+export { formatBytes, formatCount, formatShortDate };
+
+/** Exact FIRST-BUILD-SPEC F9 game-bug redirect sentence. */
+export const GAME_BUG_REDIRECT_TEXT =
+  "Please report it through the game's own bug report, or in the Bug reports channel on Discord.";
+
+/** Official Discord Bug reports channel URL (rendered as plain copyable text, never a link). */
+export const DISCORD_BUG_REPORTS_URL =
+  "https://discord.com/channels/835184377780502529/1229198182047682682";
+
+/** Sentinel option value for "No mod (game bug)" in the report form mod picker. */
+export const NO_MOD_GAME_BUG_ID = "__game_bug__";
+
+export const REPORT_TITLE_MIN = 5;
+export const REPORT_TITLE_MAX = 160;
+export const REPORT_DESCRIPTION_MIN = 10;
+export const REPORT_DESCRIPTION_MAX = 8000;
+export const REPORT_STEPS_MAX = 4000;
+export const REPORT_DISCORD_MAX = 64;
+export const FLAG_REASON_MIN = 1;
+export const FLAG_REASON_MAX = 500;
+export const MAX_DRAFT_IMAGES = 4;
+export const MAX_DRAFT_CLIPS = 1;
+
+export type ReportScope = "all" | "installed" | "mod";
+
+export interface GroupedReports {
+  open: BugReport[];
+  known: BugReport[];
+  fixed: BugReport[];
+}
+
+export interface ReportModPickerOption {
+  id: string;
+  label: string;
+  kind: "installed" | "catalogue" | "game_bug";
+}
+
+export interface ReportFormDraft {
+  modId: string | null;
+  gameBuildInput: string;
+  title: string;
+  description: string;
+  steps: string;
+  reporterDiscord: string;
+}
+
+export interface ReportFormErrors {
+  modId?: string;
+  gameBuild?: string;
+  title?: string;
+  description?: string;
+  steps?: string;
+  reporterDiscord?: string;
+}
+
+export interface RedactionCategorySummary {
+  key: keyof LogRedactionCounts;
+  label: string;
+  count: number;
+}
+
+export function isReportScope(value: string): value is ReportScope {
+  return value === "all" || value === "installed" || value === "mod";
+}
+
+/** Resolves a mod ID to its catalogue title, installed display name, or raw ID fallback. */
+export function resolveModTitle(
+  modId: string,
+  listings: readonly CatalogueListing[],
+  installedMods?: readonly InstalledModInfo[],
+): string {
+  const listing = listings.find((item) => item.id === modId);
+  if (listing && listing.title.trim().length > 0) {
+    return listing.title;
+  }
+
+  const installed = installedMods?.find((item) => item.id === modId);
+  if (installed && installed.displayName.trim().length > 0) {
+    return installed.displayName;
+  }
+
+  return modId;
+}
+
+/**
+ * Picks the default version to pre-fill for a mod: the installed version if the mod
+ * is installed on this PC, otherwise the newest published version in the catalogue.
+ */
+export function resolveDefaultModVersion(
+  modId: string,
+  listings: readonly CatalogueListing[],
+  installedMods: readonly InstalledModInfo[],
+): string | null {
+  const installed = installedMods.find((item) => item.id === modId);
+  if (installed && installed.version.trim().length > 0) {
+    return installed.version.trim();
+  }
+
+  const listing = listings.find((item) => item.id === modId);
+  if (!listing || listing.versions.length === 0) {
+    return null;
+  }
+
+  const sorted = [...listing.versions].sort((a, b) => {
+    const timeA = Date.parse(a.date);
+    const timeB = Date.parse(b.date);
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+      return timeB - timeA;
+    }
+    return b.gameBuild - a.gameBuild;
+  });
+
+  const newest = sorted[0]?.version.trim();
+  return newest && newest.length > 0 ? newest : null;
+}
+
+/**
+ * Builds mod-picker options for the report form:
+ * 1. Installed mods first (sorted by display title, marked "(Installed)")
+ * 2. Remaining catalogue listings (sorted by title)
+ * 3. "No mod (game bug)" at the end
+ */
+export function buildModPickerOptions(
+  listings: readonly CatalogueListing[],
+  installedMods: readonly InstalledModInfo[],
+): ReportModPickerOption[] {
+  const listingById = new Map<string, CatalogueListing>();
+  for (const listing of listings) {
+    listingById.set(listing.id, listing);
+  }
+
+  const installedIds = new Set<string>();
+  const installedOptions: ReportModPickerOption[] = [];
+
+  for (const mod of installedMods) {
+    if (installedIds.has(mod.id)) continue;
+    installedIds.add(mod.id);
+    const title = listingById.get(mod.id)?.title.trim() || mod.displayName.trim() || mod.id;
+    installedOptions.push({
+      id: mod.id,
+      label: `${title} (Installed)`,
+      kind: "installed",
+    });
+  }
+
+  installedOptions.sort((a, b) => a.label.localeCompare(b.label));
+
+  const catalogueOptions: ReportModPickerOption[] = listings
+    .filter((listing) => !installedIds.has(listing.id))
+    .map((listing) => ({
+      id: listing.id,
+      label: listing.title,
+      kind: "catalogue" as const,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+
+  return [
+    ...installedOptions,
+    ...catalogueOptions,
+    {
+      id: NO_MOD_GAME_BUG_ID,
+      label: "No mod (game bug)",
+      kind: "game_bug",
+    },
+  ];
+}
+
+/** Filters reports for the board columns according to scope, selected mod, and game-bug toggle. */
+export function filterReportsForBoard(
+  reports: readonly BugReport[],
+  options: {
+    scope: ReportScope;
+    selectedModId: string | null;
+    installedModIds: readonly string[];
+    showGameBugs: boolean;
+  },
+): BugReport[] {
+  const installedSet =
+    options.scope === "installed" ? new Set(options.installedModIds) : null;
+
+  return reports.filter((report) => {
+    if (!options.showGameBugs && report.isGameBug) {
+      return false;
+    }
+
+    if (options.scope === "installed" && installedSet) {
+      return installedSet.has(report.modId);
+    }
+
+    if (options.scope === "mod" && options.selectedModId) {
+      return report.modId === options.selectedModId;
+    }
+
+    return true;
+  });
+}
+
+/** Splits reports into the three board columns (Open, Known, Fixed) preserving order. */
+export function groupReportsByStatus(
+  reports: readonly BugReport[],
+): GroupedReports {
+  const grouped: GroupedReports = {
+    open: [],
+    known: [],
+    fixed: [],
+  };
+
+  for (const report of reports) {
+    if (report.status === "open") {
+      grouped.open.push(report);
+    } else if (report.status === "known") {
+      grouped.known.push(report);
+    } else {
+      grouped.fixed.push(report);
+    }
+  }
+
+  return grouped;
+}
+
+/** Player-facing status label for detail headers and pills. */
+export function formatReportStatusLabel(report: {
+  status: ReportStatus;
+  knownKind: ReportKnownKind | null;
+  fixedInVersion: string | null;
+}): string {
+  if (report.status === "open") {
+    return "Open";
+  }
+
+  if (report.status === "known") {
+    if (report.knownKind === "wont_fix") return "Won't fix";
+    if (report.knownKind === "accepted") return "Accepted";
+    return "Known";
+  }
+
+  const fixedVersion = report.fixedInVersion?.trim();
+  return fixedVersion ? `Fixed in ${fixedVersion}` : "Fixed";
+}
+
+/** Optional sub-label displayed on Known and Fixed board cards. */
+export function formatReportCardSubLabel(report: {
+  status: ReportStatus;
+  knownKind: ReportKnownKind | null;
+  fixedInVersion: string | null;
+}): string | null {
+  if (report.status === "known") {
+    if (report.knownKind === "wont_fix") return "Won't fix";
+    if (report.knownKind === "accepted") return "Accepted";
+    return null;
+  }
+
+  if (report.status === "fixed") {
+    const fixedVersion = report.fixedInVersion?.trim();
+    return fixedVersion ? `Fixed in ${fixedVersion}` : null;
+  }
+
+  return null;
+}
+
+/** Parses a positive integer game build string, returning null when invalid. */
+export function parseGameBuild(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
+/** Validates anonymous bug report fields before submission. */
+export function validateReportForm(draft: ReportFormDraft): ReportFormErrors {
+  const errors: ReportFormErrors = {};
+
+  if (!draft.modId || draft.modId === NO_MOD_GAME_BUG_ID) {
+    errors.modId = "Choose a mod.";
+  }
+
+  if (parseGameBuild(draft.gameBuildInput) === null) {
+    errors.gameBuild = "Enter a valid game build number.";
+  }
+
+  const title = draft.title.trim();
+  if (title.length < REPORT_TITLE_MIN) {
+    errors.title = `Title must be at least ${REPORT_TITLE_MIN} characters.`;
+  } else if (title.length > REPORT_TITLE_MAX) {
+    errors.title = `Title must be ${REPORT_TITLE_MAX} characters or fewer.`;
+  }
+
+  const description = draft.description.trim();
+  if (description.length < REPORT_DESCRIPTION_MIN) {
+    errors.description = `Description must be at least ${REPORT_DESCRIPTION_MIN} characters.`;
+  } else if (description.length > REPORT_DESCRIPTION_MAX) {
+    errors.description = `Description must be ${REPORT_DESCRIPTION_MAX} characters or fewer.`;
+  }
+
+  const steps = draft.steps.trim();
+  if (steps.length > REPORT_STEPS_MAX) {
+    errors.steps = `Steps must be ${REPORT_STEPS_MAX} characters or fewer.`;
+  }
+
+  const discord = draft.reporterDiscord.trim();
+  if (discord.length > REPORT_DISCORD_MAX) {
+    errors.reporterDiscord = `Discord handle must be ${REPORT_DISCORD_MAX} characters or fewer.`;
+  }
+
+  return errors;
+}
+
+export function hasReportFormErrors(errors: ReportFormErrors): boolean {
+  return Object.keys(errors).length > 0;
+}
+
+/** Validates the reason entered in the "Report this post" confirm dialog. */
+export function validateFlagReason(reason: string): string | null {
+  const trimmed = reason.trim();
+  if (trimmed.length < FLAG_REASON_MIN) {
+    return "Enter a reason for reporting this post.";
+  }
+  if (trimmed.length > FLAG_REASON_MAX) {
+    return `Reason must be ${FLAG_REASON_MAX} characters or fewer.`;
+  }
+  return null;
+}
+
+/** Returns all four scrubbed log categories with their counts. */
+export function formatRedactionSummary(
+  redactions: LogRedactionCounts,
+): RedactionCategorySummary[] {
+  return [
+    { key: "usernames", label: "User names", count: redactions.usernames },
+    { key: "steamIds", label: "Steam IDs", count: redactions.steamIds },
+    { key: "emails", label: "Emails", count: redactions.emails },
+    { key: "ips", label: "IP addresses", count: redactions.ips },
+  ];
+}
+
+export function totalRedactions(redactions: LogRedactionCounts): number {
+  return (
+    redactions.usernames +
+    redactions.steamIds +
+    redactions.emails +
+    redactions.ips
+  );
+}
+
+/** Formats a calm retry-after hint for 429 rate-limit responses. */
+export function formatRetryAfter(retryAfterSecs: number | null): string {
+  if (retryAfterSecs === null || !Number.isFinite(retryAfterSecs) || retryAfterSecs <= 0) {
+    return "Try again shortly.";
+  }
+  const secs = Math.ceil(retryAfterSecs);
+  if (secs < 60) {
+    return `Try again in ${secs} ${secs === 1 ? "second" : "seconds"}.`;
+  }
+  const mins = Math.ceil(secs / 60);
+  return `Try again in ${mins} ${mins === 1 ? "minute" : "minutes"}.`;
+}
+
+/** Copies plain text to the clipboard with a graceful DOM fallback. */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to legacy copy fallback.
+  }
+
+  if (typeof document === "undefined") {
+    return false;
+  }
+
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}

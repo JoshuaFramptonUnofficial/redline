@@ -12,6 +12,7 @@ import {
   Layers,
   Lock,
   MessageSquare,
+  MessageSquarePlus,
   MoreHorizontal,
   RefreshCw,
   ShieldCheck,
@@ -86,6 +87,8 @@ export interface ModPageProps {
     byVersion?: Record<string, number>;
   };
   reportCount?: number;
+  onOpenReports?: () => void;
+  onReportBug?: () => void;
   installed?: ModInstalledState | null;
   installedById?: ReadonlyMap<string, InstalledModInfo>;
   onInstall?: (version: string, selectedPartIds?: string[]) => void;
@@ -150,6 +153,8 @@ export function ModPage({
   onOpenListing,
   downloadCounts,
   reportCount,
+  onOpenReports,
+  onReportBug,
   installed,
   installedById,
   onInstall,
@@ -869,12 +874,24 @@ export function ModPage({
                     </span>
                   )}
 
-                  {reportCount !== undefined && (
-                    <span className="inline-flex items-center gap-1.5 numeral">
-                      <MessageSquare className="size-4" aria-hidden="true" />
-                      <span>{formatCount(reportCount)}</span>
-                    </span>
-                  )}
+                  {reportCount !== undefined &&
+                    (onOpenReports ? (
+                      <HoverText text="View bug reports">
+                        <button
+                          type="button"
+                          onClick={onOpenReports}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-second transition-colors duration-(--time-state) hover:bg-hover hover:text-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text numeral"
+                        >
+                          <MessageSquare className="size-4" aria-hidden="true" />
+                          <span>{formatCount(reportCount)}</span>
+                        </button>
+                      </HoverText>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 numeral">
+                        <MessageSquare className="size-4" aria-hidden="true" />
+                        <span>{formatCount(reportCount)}</span>
+                      </span>
+                    ))}
                 </div>
               )}
             </div>
@@ -882,6 +899,13 @@ export function ModPage({
 
           <div className="flex shrink-0 flex-col items-end gap-2">
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {onReportBug && !localOnly && (
+                <IconButton
+                  icon={MessageSquarePlus}
+                  label="Report a bug"
+                  onClick={onReportBug}
+                />
+              )}
               <IconButton
                 icon={Heart}
                 label={favourite ? "Favourited" : "Favourite"}

@@ -27,6 +27,7 @@ import {
   Select,
   Sheet,
   Switch,
+  TextArea,
   TextField,
   TickBox,
 } from "@/parts/controls";
@@ -216,6 +217,7 @@ export function PartsPage({ demo, onDemoChange, className }: PartsPageProps) {
   const [view, setView] = useState("tiles");
   const [sort, setSort] = useState("popular");
   const [contact, setContact] = useState("");
+  const [notes, setNotes] = useState("");
   const [mail, setMail] = useState("");
   const [search, setSearch] = useState("");
   const [startOn, setStartOn] = useState<string | null>("home");
@@ -437,6 +439,15 @@ export function PartsPage({ demo, onDemoChange, className }: PartsPageProps) {
               ]}
               value={startOn}
               onChange={setStartOn}
+            />
+          </Field>
+          <Field label="Notes" htmlFor="parts-notes">
+            <TextArea
+              id="parts-notes"
+              value={notes}
+              onChange={setNotes}
+              placeholder="What happened?"
+              rows={3}
             />
           </Field>
         </div>

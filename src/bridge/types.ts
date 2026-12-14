@@ -195,6 +195,292 @@ export interface DownloadCountSummary {
 
 export type DownloadCountsRecord = Record<string, DownloadCountSummary>;
 
+export type ReportStatus = "open" | "known" | "fixed";
+export type ReportKnownKind = "accepted" | "wont_fix";
+export type ReportSort = "newest" | "oldest" | "me_too";
+
+export interface PublicReportAttachment {
+  id: string;
+  kind: "image" | "clip";
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  url: string;
+}
+
+export interface BugReport {
+  id: string;
+  modId: string;
+  version: string | null;
+  gameBuild: number;
+  title: string;
+  description: string;
+  steps: string;
+  reporterDiscord: string | null;
+  status: ReportStatus;
+  knownKind: ReportKnownKind | null;
+  fixedInVersion: string | null;
+  isGameBug: boolean;
+  notWorkingOnBuild: boolean;
+  creatorReply: string | null;
+  creatorReplyAt: string | null;
+  meTooCount: number;
+  createdAt: string;
+  updatedAt: string;
+  attachments: PublicReportAttachment[];
+}
+
+export interface PagedBugReports {
+  items: BugReport[];
+  total: number;
+  page: number;
+  pageSize: number;
+  /** True when the server could not be reached and results could not be refreshed. */
+  offline?: boolean;
+}
+
+export interface SimilarBugReport {
+  id: string;
+  title: string;
+  status: ReportStatus;
+  meTooCount: number;
+  createdAt: string;
+}
+
+export interface ListReportsFilter {
+  /** Single mod ID (mutually exclusive with `modIds`). */
+  modId?: string | null;
+  /** Multiple mod IDs (for example, installed mods). */
+  modIds?: string[] | null;
+  status?: ReportStatus | null;
+  sort?: ReportSort;
+  includeGameBugs?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+export type ReportCountsRecord = Record<string, number>;
+
+export interface DraftAttachment {
+  /** Opaque Rust-generated ID; never a local filesystem path (F13). */
+  id: string;
+  kind: "image" | "clip";
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  /** Inline `data:` URI preview for images only (null for clips). */
+  previewDataUrl: string | null;
+}
+
+export interface PickAttachmentsResult {
+  attachments: DraftAttachment[];
+  /** Non-null when one or more chosen files failed validation (wrong type, too large, over limit). */
+  rejectedReason: string | null;
+}
+
+export interface LogRedactionCounts {
+  usernames: number;
+  steamIds: number;
+  emails: number;
+  ips: number;
+}
+
+export interface PreparedLogSummary {
+  available: boolean;
+  fileName: string | null;
+  sizeBytes: number;
+  lineCount: number;
+  truncated: boolean;
+  redactions: LogRedactionCounts;
+  /** Scrubbed preview text for the player to inspect before sending. */
+  previewText: string;
+}
+
+export interface SubmitBugReportInput {
+  modId: string;
+  version: string | null;
+  gameBuild: number;
+  title: string;
+  description: string;
+  steps: string;
+  reporterDiscord: string | null;
+  notWorkingOnBuild: boolean;
+  /** Opaque staged draft attachment IDs from `pickAttachments`. */
+  attachmentIds: string[];
+  /** Include the prepared scrubbed recent game log (private to creator and admin). */
+  attachLog: boolean;
+  /** Optional Cloudflare Turnstile verification token. */
+  turnstileToken?: string | null;
+}
+
+export type SubmitBugReportResult =
+  | {
+      outcome: "submitted";
+      id: string;
+      status: "open";
+      createdAt: string;
+    }
+  | {
+      outcome: "queued";
+      queueId: string;
+      createdAt: string;
+    }
+  | {
+      outcome: "turnstileRequired";
+      message: string;
+    }
+  | {
+      outcome: "rateLimited";
+      message: string;
+      retryAfterSecs: number | null;
+    }
+  | {
+      outcome: "failed";
+      message: string;
+      requestId: string | null;
+    };
+
+export interface MeTooResult {
+  reportId: string;
+  meTooCount: number;
+  alreadyCounted: boolean;
+}
+
+export type FlagReportResult =
+  | { outcome: "flagged" }
+  | { outcome: "rateLimited"; message: string; retryAfterSecs: number | null }
+  | { outcome: "failed"; message: string };
+
+export interface AttachmentPreviewResult {
+  contentType: string;
+  dataUrl: string;
+}
+
+export type SaveAttachmentResult =
+  | { outcome: "saved"; fileName: string }
+  | { outcome: "cancelled" }
+  | { outcome: "failed"; message: string };
+
+export interface QueuedBugReport {
+  queueId: string;
+  modId: string;
+  version: string | null;
+  gameBuild: number;
+  title: string;
+  description: string;
+  steps: string;
+  reporterDiscord: string | null;
+  notWorkingOnBuild: boolean;
+  attachmentCount: number;
+  hasLog: boolean;
+  createdAt: string;
+  lastError: string | null;
+  needsVerification: boolean;
+}
+
+export interface MyReportsSnapshot {
+  /** Live reports returned by `GET /reports/batch` for IDs stored on this PC. */
+  reports: BugReport[];
+  /** Locally queued offline reports waiting to send. */
+  queued: QueuedBugReport[];
+  /** Report IDs this PC has already clicked "Me too" on. */
+  meTooIds: string[];
+  /** Report IDs this PC has already flagged. */
+  flaggedIds: string[];
+  /** True when the server could not be reached to refresh live statuses. */
+  offline: boolean;
+}
+
+export type SupportTopic =
+  | "install"
+  | "download"
+  | "vpn_block"
+  | "appeal"
+  | "other";
+
+export interface SubmitSupportInput {
+  topic: SupportTopic;
+  description: string;
+  contact: string | null;
+  turnstileToken?: string | null;
+}
+
+export type SubmitSupportResult =
+  | {
+      outcome: "submitted";
+      id: string;
+      status: "new";
+      createdAt: string;
+    }
+  | {
+      outcome: "queued";
+      queueId: string;
+      createdAt: string;
+    }
+  | {
+      outcome: "turnstileRequired";
+      message: string;
+    }
+  | {
+      outcome: "rateLimited";
+      message: string;
+      retryAfterSecs: number | null;
+    }
+  | {
+      outcome: "failed";
+      message: string;
+      requestId: string | null;
+    };
+
+export interface QueuedSupportRequest {
+  queueId: string;
+  topic: SupportTopic;
+  description: string;
+  contact: string | null;
+  createdAt: string;
+  lastError: string | null;
+  needsVerification: boolean;
+}
+
+export interface QueuedSubmissionsSnapshot {
+  reports: QueuedBugReport[];
+  support: QueuedSupportRequest[];
+}
+
+export interface FlushOutboxResult {
+  sentReports: number;
+  sentSupport: number;
+  remainingReports: QueuedBugReport[];
+  remainingSupport: QueuedSupportRequest[];
+}
+
+/** Bug reports board, anonymous submission, attachments, log scrubbing and offline outbox (F9, F13). */
+export interface ReportsBridge {
+  list(filter?: ListReportsFilter): Promise<PagedBugReports>;
+  counts(): Promise<ReportCountsRecord>;
+  findSimilar(modId: string, query: string, limit?: number): Promise<SimilarBugReport[]>;
+  myReports(): Promise<MyReportsSnapshot>;
+  pickAttachments(kind: "image" | "clip"): Promise<PickAttachmentsResult>;
+  removeDraftAttachment(attachmentId: string): Promise<DraftAttachment[]>;
+  clearDraftAttachments(): Promise<void>;
+  prepareRecentLog(): Promise<PreparedLogSummary>;
+  submit(input: SubmitBugReportInput): Promise<SubmitBugReportResult>;
+  meToo(reportId: string): Promise<MeTooResult>;
+  flag(reportId: string, reason: string): Promise<FlagReportResult>;
+  getAttachmentPreview(attachmentId: string): Promise<AttachmentPreviewResult | null>;
+  saveAttachment(attachmentId: string): Promise<SaveAttachmentResult>;
+  flushOutbox(): Promise<FlushOutboxResult>;
+  cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;
+}
+
+/** Support form submission and offline outbox (F15, F13). */
+export interface SupportBridge {
+  submit(input: SubmitSupportInput): Promise<SubmitSupportResult>;
+  listQueued(): Promise<QueuedSupportRequest[]>;
+  flushOutbox(): Promise<FlushOutboxResult>;
+  cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
@@ -207,6 +493,10 @@ export interface Bridge {
   readonly favourites: FavouritesBridge;
   /** Installed mods, switching, downloads, removal and Steam game launch. */
   readonly mods: ModsBridge;
+  /** Bug reports board, submission, attachments, log scrubbing and offline queue. */
+  readonly reports: ReportsBridge;
+  /** Support request form and offline queue. */
+  readonly support: SupportBridge;
   /** First-run terms, folder picker and game build detection. */
   readonly setup: SetupBridge;
   /** The window the interface is shown in. */

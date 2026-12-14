@@ -1,0 +1,1046 @@
+use std::fs;
+use std::io::Read as _;
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::thread;
+
+use crate::catalogue::fetch::ApiHostPolicy;
+use crate::state;
+
+use super::DraftAttachmentKind;
+use super::FlagReportResult;
+use super::ListReportsFilter;
+use super::ReportSort;
+use super::ReportStatus;
+use super::ReportsRuntime;
+use super::SubmitBugReportInput;
+use super::SubmitBugReportResult;
+use super::SubmitSupportInput;
+use super::SubmitSupportResult;
+use super::SupportTopic;
+use super::api;
+use super::attachments;
+use super::build_my_reports_snapshot;
+use super::outbox;
+use super::scrub;
+use super::submit_bug_report_with_outbox;
+use super::submit_support_with_outbox;
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("redline-reports-test-{label}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct MockResponse {
+    status: u16,
+    content_type: String,
+    extra_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockResponse {
+    fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json".to_string(),
+            extra_headers: Vec::new(),
+            body: body.into().into_bytes(),
+        }
+    }
+
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            extra_headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+type MockHandler = Arc<dyn Fn(CapturedRequest) -> MockResponse + Send + Sync>;
+
+fn read_http_request(socket: &mut std::net::TcpStream) -> Option<CapturedRequest> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        let n = socket.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&raw[..header_end - 4]).into_owned();
+    let mut lines = header_str.lines();
+    let first_line = lines.next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Some(CapturedRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn spawn_mock_server(handler: MockHandler) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock reports server");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = Arc::clone(&handler);
+            thread::spawn(move || {
+                let mut socket = stream;
+                let Some(req) = read_http_request(&mut socket) else {
+                    return;
+                };
+                let resp = handler(req);
+                let status_text = match resp.status {
+                    200 => "OK",
+                    201 => "Created",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    429 => "Too Many Requests",
+                    503 => "Service Unavailable",
+                    _ => "Status",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp.status,
+                    status_text,
+                    resp.content_type,
+                    resp.body.len()
+                );
+                for (k, v) in resp.extra_headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&resp.body);
+                let _ = socket.flush();
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn sample_png_bytes() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ]
+}
+
+fn sample_jpeg_bytes() -> Vec<u8> {
+    vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']
+}
+
+fn sample_webp_bytes() -> Vec<u8> {
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&[0x24, 0x00, 0x00, 0x00]);
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8 ");
+    out
+}
+
+fn sample_mp4_bytes() -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x00, 0x18];
+    out.extend_from_slice(b"ftypisom");
+    out.extend_from_slice(&[0x00, 0x00, 0x02, 0x00]);
+    out
+}
+
+fn sample_webm_bytes() -> Vec<u8> {
+    vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01]
+}
+
+fn sample_report_json(id: &str, mod_id: &str, status: &str, me_too: u64) -> String {
+    format!(
+        r#"{{
+  "id": "{id}",
+  "modId": "{mod_id}",
+  "version": "2.2.1",
+  "gameBuild": 27174492,
+  "title": "Tripod audio cuts out on reload",
+  "description": "After loading a save the horn audio stops playing.",
+  "steps": "1. Load save\n2. Spawn tripod",
+  "reporterDiscord": "player#1234",
+  "status": "{status}",
+  "knownKind": null,
+  "fixedInVersion": null,
+  "isGameBug": false,
+  "notWorkingOnBuild": false,
+  "creatorReply": null,
+  "creatorReplyAt": null,
+  "meTooCount": {me_too},
+  "createdAt": "2026-12-14T10:00:00Z",
+  "updatedAt": "2026-12-14T10:00:00Z",
+  "attachments": []
+}}"#
+    )
+}
+
+#[test]
+fn scrub_redacts_usernames_steam_ids_emails_and_ips_accurately() {
+    let raw = "\
+Mono path: C:\\Users\\AliceSmith\\AppData\\LocalLow\\FlipSwitch Games\\War of the Worlds\\Player.log\n\
+Forward: C:/Users/Bob/Documents/game.cfg and /Users/Carol/Library and /home/dave/.config\n\
+CustomProfile: D:\\Profiles\\AliceCustom\\Mods and user AliceSmith signed in\n\
+Steam64: 76561198012345678\n\
+Steam2: STEAM_0:1:543210\n\
+Steam3: [U:1:987654]\n\
+Labeled: steamId=1122334455, \"account_id\": \"99887766\", steam_id=76561198099999999\n\
+Contact: player.one+test@example.co.uk\n\
+IPv4: 192.168.1.42:27015 and 10.0.0.5 (not 999.1.1.1, not Unity 2022.3.14.1, not v1.2.3.4)\n\
+IPv6: [2001:db8::1]:443 fe80::1%eth0 ::ffff:192.0.2.128 2001:0db8:85a3:0000:0000:8a2e:0370:7334\n\
+Safe C++: UnityEngine::Object::Instantiate at 12:34:56\n";
+
+    let result =
+        scrub::scrub_log_text_with_env(raw, Some("AliceSmith"), Some(r"D:\Profiles\AliceCustom"));
+
+    assert!(!result.text.contains("AliceSmith"));
+    assert!(!result.text.contains("Bob"));
+    assert!(!result.text.contains("Carol"));
+    assert!(!result.text.contains("dave"));
+    assert!(!result.text.contains("AliceCustom"));
+    assert!(!result.text.contains("76561198012345678"));
+    assert!(!result.text.contains("76561198099999999"));
+    assert!(!result.text.contains("STEAM_0:1:543210"));
+    assert!(!result.text.contains("[U:1:987654]"));
+    assert!(!result.text.contains("1122334455"));
+    assert!(!result.text.contains("99887766"));
+    assert!(!result.text.contains("player.one+test@example.co.uk"));
+    assert!(!result.text.contains("192.168.1.42"));
+    assert!(!result.text.contains("10.0.0.5"));
+    assert!(!result.text.contains("2001:db8::1"));
+    assert!(!result.text.contains("fe80::1"));
+    assert!(!result.text.contains("192.0.2.128"));
+    assert!(!result.text.contains("0370:7334"));
+
+    // Non-PII tokens must remain intact.
+    assert!(
+        result
+            .text
+            .contains("UnityEngine::Object::Instantiate at 12:34:56")
+    );
+    assert!(result.text.contains("999.1.1.1"));
+    assert!(result.text.contains("2022.3.14.1"));
+    assert!(result.text.contains("v1.2.3.4"));
+
+    // Exact placeholder presence & counts.
+    assert!(result.text.contains(r"C:\Users\<user>\AppData"));
+    assert!(result.text.contains("C:/Users/<user>/Documents"));
+    assert!(result.text.contains("/Users/<user>/Library"));
+    assert!(result.text.contains("/home/<user>/.config"));
+    assert!(result.text.contains("<email>"));
+    assert!(result.text.contains("<ip>:27015"));
+    assert!(result.text.contains("[<ip>]:443"));
+
+    assert_eq!(result.redactions.usernames, 6);
+    assert_eq!(result.redactions.steam_ids, 6);
+    assert_eq!(result.redactions.emails, 1);
+    assert_eq!(result.redactions.ips, 6);
+    assert!(!result.truncated);
+}
+
+#[test]
+fn scrub_strips_nuls_truncates_oversized_log_to_2mib_and_falls_back_to_prev() {
+    let dir = TempDir::new("scrub-files");
+    let runtime = ReportsRuntime::default();
+
+    // No log files -> available = false.
+    let missing = scrub::prepare_recent_log_in_dir_with_env(dir.path(), &runtime, None, None)
+        .expect("missing log ok");
+    assert!(!missing.available);
+    assert_eq!(missing.file_name, None);
+
+    // Fallback to Player-prev.log with NUL bytes.
+    fs::write(
+        dir.path().join("Player-prev.log"),
+        b"Line 1\0with\0nul\nC:\\Users\\Tester\\file\n",
+    )
+    .expect("write Player-prev.log");
+    let prev = scrub::prepare_recent_log_in_dir_with_env(dir.path(), &runtime, None, None)
+        .expect("prev log ok");
+    assert!(prev.available);
+    assert_eq!(prev.file_name.as_deref(), Some("Player-prev.log"));
+    assert!(!prev.truncated);
+    assert_eq!(prev.redactions.usernames, 1);
+    assert!(!prev.preview_text.contains('\0'));
+
+    // Oversized Player.log (> 2 MiB) takes precedence and is truncated cleanly at a line boundary.
+    let mut big = Vec::with_capacity(attachments::MAX_LOG_BYTES + 200_000);
+    for idx in 0..45_000u32 {
+        let line = format!(
+            "2026-12-14 line {idx:06} from C:\\Users\\Tester\\game status ok payload-padding\n"
+        );
+        big.extend_from_slice(line.as_bytes());
+    }
+    assert!(big.len() > attachments::MAX_LOG_BYTES);
+    fs::write(dir.path().join("Player.log"), &big).expect("write oversized Player.log");
+
+    let prepared = scrub::prepare_recent_log_in_dir_with_env(dir.path(), &runtime, None, None)
+        .expect("oversized Player.log ok");
+    assert!(prepared.available);
+    assert_eq!(prepared.file_name.as_deref(), Some("Player.log"));
+    assert!(prepared.truncated);
+    assert!(prepared.size_bytes <= attachments::MAX_LOG_BYTES as u64);
+    assert!(prepared.preview_text.len() <= scrub::MAX_PREVIEW_BYTES);
+    assert!(prepared.preview_text.contains("line 044999"));
+    assert!(!prepared.preview_text.contains("Tester"));
+}
+
+#[test]
+fn attachments_validate_magic_bytes_sizes_counts_and_encode_multipart() {
+    let runtime = ReportsRuntime::default();
+
+    // Magic bytes detection.
+    assert_eq!(
+        attachments::detect_image_format(&sample_png_bytes()),
+        Some(attachments::ImageFormat::Png)
+    );
+    assert_eq!(
+        attachments::detect_image_format(&sample_jpeg_bytes()),
+        Some(attachments::ImageFormat::Jpeg)
+    );
+    assert_eq!(
+        attachments::detect_image_format(&sample_webp_bytes()),
+        Some(attachments::ImageFormat::Webp)
+    );
+    assert_eq!(attachments::detect_image_format(b"not an image"), None);
+
+    assert_eq!(
+        attachments::detect_clip_format(&sample_mp4_bytes()),
+        Some(attachments::ClipFormat::Mp4)
+    );
+    assert_eq!(
+        attachments::detect_clip_format(&sample_webm_bytes()),
+        Some(attachments::ClipFormat::Webm)
+    );
+    assert_eq!(attachments::detect_clip_format(b"not a clip"), None);
+
+    // Reject disguised image and oversized image.
+    assert!(
+        attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Image,
+            "fake.png",
+            b"<html>evil</html>".to_vec(),
+        )
+        .is_err()
+    );
+    assert!(
+        attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Image,
+            "huge.png",
+            vec![0x89; attachments::MAX_IMAGE_BYTES + 1],
+        )
+        .is_err()
+    );
+
+    // Stage 4 valid screenshots, then 5th is rejected.
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let staged = attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Image,
+            &format!("..\\..\\shot {i}.png"),
+            sample_png_bytes(),
+        )
+        .expect("stage image");
+        assert!(staged.id.starts_with("draft-"));
+        assert!(!staged.file_name.contains('\\'));
+        assert!(!staged.file_name.contains(".."));
+        assert!(
+            staged
+                .preview_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+        ids.push(staged.id);
+    }
+    assert!(
+        attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Image,
+            "fifth.png",
+            sample_png_bytes(),
+        )
+        .is_err()
+    );
+
+    // Stage 1 clip, then 2nd clip is rejected.
+    let clip = attachments::stage_attachment_bytes(
+        &runtime,
+        DraftAttachmentKind::Clip,
+        "repro.mp4",
+        sample_mp4_bytes(),
+    )
+    .expect("stage clip");
+    assert_eq!(clip.preview_data_url, None);
+    assert!(
+        attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Clip,
+            "second.webm",
+            sample_webm_bytes(),
+        )
+        .is_err()
+    );
+
+    // Remove one draft attachment.
+    let remaining = runtime
+        .remove_draft_attachment(&ids[0])
+        .expect("remove draft");
+    assert_eq!(remaining.len(), 4);
+
+    // RFC 7578 multipart encoder.
+    let (content_type, body) = attachments::encode_multipart_form_data(
+        &[
+            attachments::MultipartField {
+                name: "modId".to_string(),
+                value: "legacy05.module3-active-26369083".to_string(),
+            },
+            attachments::MultipartField {
+                name: "title".to_string(),
+                value: "Audio bug".to_string(),
+            },
+        ],
+        &[attachments::MultipartFile {
+            field_name: "images".to_string(),
+            file_name: "shot\"evil\r\n.png".to_string(),
+            content_type: "image/png".to_string(),
+            bytes: sample_png_bytes(),
+        }],
+    );
+
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("boundary header");
+    let body_lossy = String::from_utf8_lossy(&body);
+    assert!(body_lossy.contains(&format!("--{boundary}\r\n")));
+    assert!(body_lossy.contains(
+        "Content-Disposition: form-data; name=\"modId\"\r\n\r\nlegacy05.module3-active-26369083\r\n"
+    ));
+    assert!(body_lossy.contains("Content-Disposition: form-data; name=\"images\"; filename=\"shot_evil__.png\"\r\nContent-Type: image/png\r\n\r\n"));
+    assert!(body_lossy.ends_with(&format!("--{boundary}--\r\n")));
+}
+
+#[test]
+fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("outbox");
+        let report_input = SubmitBugReportInput {
+            mod_id: "legacy05.module3-active-26369083".to_string(),
+            version: Some("2.2.1".to_string()),
+            game_build: 27_174_492,
+            title: "Offline queued bug".to_string(),
+            description: "Queued while server is unavailable.".to_string(),
+            steps: "Step 1".to_string(),
+            reporter_discord: None,
+            not_working_on_build: false,
+            attachment_ids: Vec::new(),
+            attach_log: true,
+            turnstile_token: None,
+        };
+        let files = vec![
+            attachments::MultipartFile {
+                field_name: "images".to_string(),
+                file_name: "shot.png".to_string(),
+                content_type: "image/png".to_string(),
+                bytes: sample_png_bytes(),
+            },
+            attachments::MultipartFile {
+                field_name: "log".to_string(),
+                file_name: "Player.log".to_string(),
+                content_type: "text/plain; charset=utf-8".to_string(),
+                bytes: b"scrubbed log line\n".to_vec(),
+            },
+        ];
+
+        let queued_report = outbox::enqueue_bug_report(
+            dir.path(),
+            &report_input,
+            &files,
+            true,
+            "2026-12-14T12:00:00Z".to_string(),
+        )
+        .expect("enqueue bug report");
+        assert_eq!(queued_report.attachment_count, 1);
+        assert!(queued_report.has_log);
+        assert!(outbox::blobs_dir_for(dir.path(), &queued_report.queue_id).is_dir());
+
+        let queued_support = outbox::enqueue_support_request(
+            dir.path(),
+            &SubmitSupportInput {
+                topic: SupportTopic::Install,
+                description: "Cannot install the mod when offline.".to_string(),
+                contact: Some("@player".to_string()),
+                turnstile_token: None,
+            },
+            "2026-12-14T12:01:00Z".to_string(),
+        )
+        .expect("enqueue support");
+
+        // Reload from disk and confirm persistence.
+        let snapshot = outbox::snapshot_outbox(dir.path());
+        assert_eq!(snapshot.reports.len(), 1);
+        assert_eq!(snapshot.support.len(), 1);
+
+        // Cancel a newly queued item and verify blobs are removed.
+        let to_cancel = outbox::enqueue_bug_report(
+            dir.path(),
+            &report_input,
+            &files,
+            true,
+            "2026-12-14T12:02:00Z".to_string(),
+        )
+        .expect("enqueue second report");
+        let cancel_blob_dir = outbox::blobs_dir_for(dir.path(), &to_cancel.queue_id);
+        assert!(cancel_blob_dir.is_dir());
+        let after_cancel =
+            outbox::cancel_queued_submission(dir.path(), &to_cancel.queue_id).expect("cancel");
+        assert_eq!(after_cancel.reports.len(), 1);
+        assert!(!cancel_blob_dir.exists());
+
+        // Enforce 10-item cap.
+        let cap_dir = TempDir::new("outbox-cap");
+        for i in 0..outbox::MAX_OUTBOX_ITEMS {
+            outbox::enqueue_support_request(
+                cap_dir.path(),
+                &SubmitSupportInput {
+                    topic: SupportTopic::Other,
+                    description: format!("Queued support message number {i}"),
+                    contact: None,
+                    turnstile_token: None,
+                },
+                "2026-12-14T12:00:00Z".to_string(),
+            )
+            .expect("enqueue under cap");
+        }
+        assert!(
+            outbox::enqueue_support_request(
+                cap_dir.path(),
+                &SubmitSupportInput {
+                    topic: SupportTopic::Other,
+                    description: "Eleventh item should be refused cleanly.".to_string(),
+                    contact: None,
+                    turnstile_token: None,
+                },
+                "2026-12-14T12:00:00Z".to_string(),
+            )
+            .is_err()
+        );
+
+        // Flush against mock API: first verify 403 TURNSTILE_FAILED pauses item with needsVerification.
+        let mode = Arc::new(Mutex::new("turnstile".to_string()));
+        let mode_clone = Arc::clone(&mode);
+        let received = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let received_clone = Arc::clone(&received);
+
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            received_clone.lock().unwrap().push(req.clone());
+            let current = mode_clone.lock().unwrap().clone();
+            match (current.as_str(), req.method.as_str(), req.target.as_str()) {
+                ("turnstile", "POST", "/reports") => MockResponse::json(
+                    403,
+                    r#"{"error":{"code":"TURNSTILE_FAILED","message":"Human verification failed.","requestId":"req-t1"}}"#,
+                ),
+                ("turnstile", "POST", "/support") => MockResponse::json(
+                    400,
+                    r#"{"error":{"code":"VALIDATION_ERROR","message":"Description invalid.","requestId":"req-v1"}}"#,
+                ),
+                ("ok", "POST", "/reports") => MockResponse::json(
+                    201,
+                    r#"{"id":"srv-report-101","status":"open","createdAt":"2026-12-14T12:05:00Z"}"#,
+                ),
+                ("ok", "POST", "/support") => MockResponse::json(
+                    201,
+                    r#"{"id":"srv-support-202","status":"new","createdAt":"2026-12-14T12:06:00Z"}"#,
+                ),
+                _ => MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-503"}}"#,
+                ),
+            }
+        }));
+
+        let first_flush =
+            outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(first_flush.sent_reports, 0);
+        assert_eq!(first_flush.sent_support, 0);
+        assert_eq!(first_flush.remaining_reports.len(), 1);
+        assert!(first_flush.remaining_reports[0].needs_verification);
+        assert_eq!(
+            first_flush.remaining_reports[0].last_error.as_deref(),
+            Some("Human verification failed.")
+        );
+        assert_eq!(first_flush.remaining_support.len(), 1);
+        assert_eq!(
+            first_flush.remaining_support[0].queue_id,
+            queued_support.queue_id
+        );
+        assert!(!first_flush.remaining_support[0].needs_verification);
+        assert_eq!(
+            first_flush.remaining_support[0].last_error.as_deref(),
+            Some("Description invalid.")
+        );
+
+        // Now server succeeds -> flushes both items, deletes blobs, records report ID in state.json.
+        *mode.lock().unwrap() = "ok".to_string();
+        let second_flush =
+            outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(second_flush.sent_reports, 1);
+        assert_eq!(second_flush.sent_support, 1);
+        assert!(second_flush.remaining_reports.is_empty());
+        assert!(second_flush.remaining_support.is_empty());
+        assert!(!outbox::blobs_dir_for(dir.path(), &queued_report.queue_id).exists());
+
+        let saved_state = state::load_state(dir.path());
+        assert_eq!(saved_state.my_report_ids, vec!["srv-report-101"]);
+    });
+}
+
+#[test]
+fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("api-e2e");
+        let runtime = ReportsRuntime::default();
+
+        let mode = Arc::new(Mutex::new("ok".to_string()));
+        let mode_clone = Arc::clone(&mode);
+        let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_targets_clone = Arc::clone(&seen_targets);
+        let last_multipart_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let last_multipart_clone = Arc::clone(&last_multipart_body);
+
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            seen_targets_clone
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method, req.target));
+            let current = mode_clone.lock().unwrap().clone();
+
+            if req.method == "GET" && req.target.starts_with("/reports/counts") {
+                return MockResponse::json(
+                    200,
+                    r#"{"counts":{"legacy05.module3-active-26369083":3}}"#,
+                );
+            }
+            if req.method == "GET" && req.target.starts_with("/reports/batch") {
+                let ids_param = req
+                    .target
+                    .split_once("ids=")
+                    .map(|(_, v)| v)
+                    .unwrap_or("");
+                let ids: Vec<String> = ids_param
+                    .split("%2C")
+                    .flat_map(|s| s.split(','))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                let items: Vec<String> = ids
+                    .iter()
+                    .map(|id| sample_report_json(id, "legacy05.module3-active-26369083", "open", 2))
+                    .collect();
+                return MockResponse::json(200, format!(r#"{{"items":[{}]}}"#, items.join(",")));
+            }
+            if req.method == "GET" && req.target.contains("/similar") {
+                return MockResponse::json(
+                    200,
+                    r#"{"items":[{"id":"rep-sim-1","title":"Tripod horn silent","status":"open","meTooCount":4,"createdAt":"2026-12-13T10:00:00Z"}]}"#,
+                );
+            }
+            if req.method == "GET" && req.target.starts_with("/reports") {
+                let item =
+                    sample_report_json("rep-1", "legacy05.module3-active-26369083", "open", 5);
+                return MockResponse::json(
+                    200,
+                    format!(r#"{{"items":[{item}],"total":1,"page":1,"pageSize":20}}"#),
+                );
+            }
+            if req.method == "POST" && req.target == "/reports" {
+                if req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.starts_with("multipart/form-data"))
+                {
+                    *last_multipart_clone.lock().unwrap() = req.body.clone();
+                }
+                return match current.as_str() {
+                    "turnstile" => MockResponse::json(
+                        403,
+                        r#"{"error":{"code":"TURNSTILE_FAILED","message":"Human verification failed.","requestId":"req-t"}}"#,
+                    ),
+                    "ratelimit" => MockResponse::json(
+                        429,
+                        r#"{"error":{"code":"RATE_LIMITED","message":"Too many reports.","requestId":"req-rl"}}"#,
+                    )
+                    .with_header("Retry-After", "45"),
+                    "offline" => MockResponse::json(
+                        503,
+                        r#"{"error":{"code":"UNAVAILABLE","message":"Server down","requestId":"req-503"}}"#,
+                    ),
+                    _ => MockResponse::json(
+                        201,
+                        r#"{"id":"rep-created-1","status":"open","createdAt":"2026-12-14T12:10:00Z"}"#,
+                    ),
+                };
+            }
+            if req.method == "POST" && req.target == "/reports/rep-1/me-too" {
+                return MockResponse::json(
+                    200,
+                    r#"{"reportId":"rep-1","meTooCount":6,"alreadyCounted":false}"#,
+                );
+            }
+            if req.method == "POST" && req.target == "/reports/rep-1/flag" {
+                if current == "ratelimit" {
+                    return MockResponse::json(
+                        429,
+                        r#"{"error":{"code":"RATE_LIMITED","message":"Slow down","requestId":"req-f429"}}"#,
+                    )
+                    .with_header("Retry-After", "30");
+                }
+                return MockResponse::json(201, r#"{"flagged":true}"#);
+            }
+            if req.method == "GET" && req.target == "/attachments/att-png" {
+                return MockResponse::bytes(200, "image/png", sample_png_bytes())
+                    .with_header("Content-Disposition", r#"attachment; filename="shot.png""#);
+            }
+            if req.method == "GET" && req.target == "/attachments/att-bogus" {
+                return MockResponse::bytes(200, "image/png", b"not-a-png".to_vec());
+            }
+            if req.method == "POST" && req.target == "/support" {
+                return match current.as_str() {
+                    "turnstile" => MockResponse::json(
+                        403,
+                        r#"{"error":{"code":"TURNSTILE_FAILED","message":"Human verification failed.","requestId":"req-st"}}"#,
+                    ),
+                    "ratelimit" => MockResponse::json(
+                        429,
+                        r#"{"error":{"code":"RATE_LIMITED","message":"Too many support requests.","requestId":"req-srl"}}"#,
+                    )
+                    .with_header("Retry-After", "120"),
+                    "offline" => MockResponse::json(
+                        503,
+                        r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-s503"}}"#,
+                    ),
+                    _ => MockResponse::json(
+                        201,
+                        r#"{"id":"sup-created-1","status":"new","createdAt":"2026-12-14T12:15:00Z"}"#,
+                    ),
+                };
+            }
+            MockResponse::json(404, r#"{"error":{"code":"NOT_FOUND","message":"Not found"}}"#)
+        }));
+
+        // 1. Strict policy rejects loopback & untrusted hosts.
+        assert!(
+            api::send_me_too(&base_url, ApiHostPolicy::Strict, "rep-1")
+                .await
+                .is_err()
+        );
+
+        // 2. List reports (all + filtered + single mod) & counts & similar.
+        let page = api::list_reports(
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &ListReportsFilter {
+                mod_ids: Some(vec!["legacy05.module3-active-26369083".to_string()]),
+                status: Some(ReportStatus::Open),
+                sort: Some(ReportSort::MeToo),
+                include_game_bugs: Some(true),
+                page: Some(1),
+                page_size: Some(20),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!page.offline);
+        assert_eq!(page.items.len(), 1);
+
+        let counts = api::fetch_report_counts(&base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(counts.get("legacy05.module3-active-26369083"), Some(&3));
+
+        let similar = api::find_similar_reports(
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            "legacy05.module3-active-26369083",
+            "tripod horn",
+            Some(5),
+        )
+        .await;
+        assert_eq!(similar.len(), 1);
+        assert_eq!(similar[0].id, "rep-sim-1");
+
+        // 3. Batch chunking (> 50 IDs -> 2 calls, order preserved).
+        let many_ids: Vec<String> = (0..65).map(|i| format!("rep-batch-{i}")).collect();
+        let batch =
+            api::fetch_reports_batch(&base_url, ApiHostPolicy::LoopbackOnly, &many_ids)
+                .await
+                .expect("batch ok");
+        assert_eq!(batch.len(), 65);
+        assert_eq!(batch[0].id, "rep-batch-0");
+        assert_eq!(batch[64].id, "rep-batch-64");
+
+        // 4. Stage screenshot + scrubbed log, verify Turnstile and RateLimit preserve draft!
+        let draft_img = attachments::stage_attachment_bytes(
+            &runtime,
+            DraftAttachmentKind::Image,
+            "bug.png",
+            sample_png_bytes(),
+        )
+        .expect("stage image");
+        let log_dir = TempDir::new("log-stage");
+        fs::write(log_dir.path().join("Player.log"), "Line 1\nLine 2\n").expect("write log");
+        scrub::prepare_recent_log_in_dir_with_env(log_dir.path(), &runtime, None, None)
+            .expect("prepare log");
+
+        let report_input = SubmitBugReportInput {
+            mod_id: "legacy05.module3-active-26369083".to_string(),
+            version: Some("2.2.1".to_string()),
+            game_build: 27_174_492,
+            title: "Crash when spawning tripod".to_string(),
+            description: "Reproducible crash right after loading.".to_string(),
+            steps: "1. Start game".to_string(),
+            reporter_discord: None,
+            not_working_on_build: true,
+            attachment_ids: vec![draft_img.id.clone()],
+            attach_log: true,
+            turnstile_token: None,
+        };
+
+        *mode.lock().unwrap() = "turnstile".to_string();
+        let turnstile_res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            report_input.clone(),
+        )
+        .await
+        .expect("turnstile outcome");
+        assert!(matches!(
+            turnstile_res,
+            SubmitBugReportResult::TurnstileRequired { .. }
+        ));
+        assert_eq!(runtime.list_draft_attachments().unwrap().len(), 1);
+
+        *mode.lock().unwrap() = "ratelimit".to_string();
+        let rl_res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            report_input.clone(),
+        )
+        .await
+        .expect("rate limit outcome");
+        assert!(matches!(
+            rl_res,
+            SubmitBugReportResult::RateLimited {
+                retry_after_secs: Some(45),
+                ..
+            }
+        ));
+        assert_eq!(runtime.list_draft_attachments().unwrap().len(), 1);
+
+        // 5. Successful multipart submit records report ID and consumes draft attachments.
+        *mode.lock().unwrap() = "ok".to_string();
+        let ok_res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            report_input.clone(),
+        )
+        .await
+        .expect("submit ok");
+        assert!(matches!(
+            ok_res,
+            SubmitBugReportResult::Submitted { ref id, .. } if id == "rep-created-1"
+        ));
+        assert!(runtime.list_draft_attachments().unwrap().is_empty());
+        let mp_str = String::from_utf8_lossy(&last_multipart_body.lock().unwrap()).into_owned();
+        assert!(mp_str.contains("name=\"images\""));
+        assert!(mp_str.contains("name=\"log\""));
+        assert!(mp_str.contains("name=\"notWorkingOnBuild\"\r\n\r\ntrue\r\n"));
+
+        // 6. Offline (503) automatically queues report and support request.
+        *mode.lock().unwrap() = "offline".to_string();
+        let queued_res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            SubmitBugReportInput {
+                attachment_ids: Vec::new(),
+                attach_log: false,
+                ..report_input
+            },
+        )
+        .await
+        .expect("queued report");
+        assert!(matches!(queued_res, SubmitBugReportResult::Queued { .. }));
+
+        let queued_sup = submit_support_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            SubmitSupportInput {
+                topic: SupportTopic::VpnBlock,
+                description: "Blocked while connected through my home ISP.".to_string(),
+                contact: None,
+                turnstile_token: None,
+            },
+        )
+        .await
+        .expect("queued support");
+        assert!(matches!(queued_sup, SubmitSupportResult::Queued { .. }));
+
+        // 7. Me-too, flag, attachment preview, support live submit, and MyReports snapshot.
+        *mode.lock().unwrap() = "ok".to_string();
+        let me_too = api::send_me_too(&base_url, ApiHostPolicy::LoopbackOnly, "rep-1")
+            .await
+            .expect("me too ok");
+        assert_eq!(me_too.me_too_count, 6);
+
+        let flagged = api::send_flag_report(
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            "rep-1",
+            "Spam content",
+        )
+        .await;
+        assert_eq!(flagged, FlagReportResult::Flagged);
+
+        let preview = api::fetch_attachment_preview(&base_url, ApiHostPolicy::LoopbackOnly, "att-png")
+            .await
+            .expect("valid png preview");
+        assert_eq!(preview.content_type, "image/png");
+        assert!(preview.data_url.starts_with("data:image/png;base64,"));
+
+        // Bogus image payload rejected by magic-byte check.
+        assert!(
+            api::fetch_attachment_preview(&base_url, ApiHostPolicy::LoopbackOnly, "att-bogus")
+                .await
+                .is_none()
+        );
+
+        let sup_ok = submit_support_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            SubmitSupportInput {
+                topic: SupportTopic::Download,
+                description: "Mod download stalled at 50 percent.".to_string(),
+                contact: Some("discord_user".to_string()),
+                turnstile_token: None,
+            },
+        )
+        .await
+        .expect("support ok");
+        assert!(matches!(
+            sup_ok,
+            SubmitSupportResult::Submitted { ref id, .. } if id == "sup-created-1"
+        ));
+
+        let my_reports =
+            build_my_reports_snapshot(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert!(!my_reports.offline);
+        assert_eq!(my_reports.reports.len(), 1);
+        assert_eq!(my_reports.reports[0].id, "rep-created-1");
+        assert_eq!(my_reports.queued.len(), 1);
+
+        // Verify expected query parameter encoding happened via query_pairs_mut.
+        let targets = seen_targets.lock().unwrap();
+        assert!(targets.iter().any(|t| t.contains("includeGameBugs=true")));
+        assert!(targets.iter().any(|t| t.contains("q=tripod+horn") || t.contains("q=tripod%20horn")));
+    });
+}

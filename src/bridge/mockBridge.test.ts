@@ -246,4 +246,108 @@ describe("createMockBridge", () => {
       saveVersionWarning: true,
     });
   });
+
+  it("supports reports board, draft attachments, scrubbed log, me-too, flag, and support in memory", async () => {
+    const bridge = createMockBridge(async () => ({ payload: samplePayload(), signature: "ed25519:abc" }));
+
+    expect(await bridge.reports.counts()).toEqual({});
+    expect((await bridge.reports.list()).items).toEqual([]);
+
+    // Pick screenshots up to limit (4), plus 1 clip, and verify rejection above limit.
+    for (let i = 0; i < 4; i += 1) {
+      const picked = await bridge.reports.pickAttachments("image");
+      expect(picked.rejectedReason).toBeNull();
+      expect(picked.attachments).toHaveLength(i + 1);
+    }
+    const fifthImg = await bridge.reports.pickAttachments("image");
+    expect(fifthImg.rejectedReason).toContain("4");
+    expect(fifthImg.attachments).toHaveLength(4);
+
+    const clip = await bridge.reports.pickAttachments("clip");
+    expect(clip.rejectedReason).toBeNull();
+    expect(clip.attachments).toHaveLength(5);
+
+    const secondClip = await bridge.reports.pickAttachments("clip");
+    expect(secondClip.rejectedReason).toContain("1");
+
+    const afterRemove = await bridge.reports.removeDraftAttachment(clip.attachments[0].id);
+    expect(afterRemove).toHaveLength(4);
+
+    const log = await bridge.reports.prepareRecentLog();
+    expect(log.available).toBe(true);
+    expect(log.fileName).toBe("Player.log");
+    expect(log.previewText).toContain("<user>");
+
+    // Submit a bug report with remaining draft attachments.
+    const submitted = await bridge.reports.submit({
+      modId: "legacy05.module3-active-26369083",
+      version: "2.2.1",
+      gameBuild: 27174492,
+      title: "Tripod horn cuts out after reload",
+      description: "Reloading a saved game silences the tripod horn sound completely.",
+      steps: "1. Save game\n2. Reload save",
+      reporterDiscord: null,
+      notWorkingOnBuild: false,
+      attachmentIds: afterRemove.map((a) => a.id),
+      attachLog: true,
+    });
+    expect(submitted.outcome).toBe("submitted");
+    if (submitted.outcome !== "submitted") return;
+
+    // Counts, list, similar, attachment preview & save.
+    expect(await bridge.reports.counts()).toEqual({ "legacy05.module3-active-26369083": 1 });
+    const listed = await bridge.reports.list({ modId: "legacy05.module3-active-26369083" });
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0].attachments).toHaveLength(4);
+
+    const firstImgAtt = listed.items[0].attachments.find((att) => att.kind === "image");
+    expect(firstImgAtt).toBeDefined();
+    if (firstImgAtt) {
+      const preview = await bridge.reports.getAttachmentPreview(firstImgAtt.id);
+      expect(preview?.contentType).toBe("image/png");
+      expect(preview?.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+      const saved = await bridge.reports.saveAttachment(firstImgAtt.id);
+      expect(saved.outcome).toBe("saved");
+    }
+
+    const similar = await bridge.reports.findSimilar(
+      "legacy05.module3-active-26369083",
+      "tripod horn",
+    );
+    expect(similar).toHaveLength(1);
+    expect(similar[0].id).toBe(submitted.id);
+
+    // Me too (once counted, second click reports alreadyCounted).
+    const firstMeToo = await bridge.reports.meToo(submitted.id);
+    expect(firstMeToo).toEqual({ reportId: submitted.id, meTooCount: 1, alreadyCounted: false });
+    const secondMeToo = await bridge.reports.meToo(submitted.id);
+    expect(secondMeToo).toEqual({ reportId: submitted.id, meTooCount: 1, alreadyCounted: true });
+
+    // Flag and My Reports snapshot.
+    expect(await bridge.reports.flag(submitted.id, "Duplicate report")).toEqual({
+      outcome: "flagged",
+    });
+
+    const myReports = await bridge.reports.myReports();
+    expect(myReports.reports.map((r) => r.id)).toEqual([submitted.id]);
+    expect(myReports.meTooIds).toEqual([submitted.id]);
+    expect(myReports.flaggedIds).toEqual([submitted.id]);
+    expect(myReports.offline).toBe(false);
+
+    // Support submission & validation.
+    const badSupport = await bridge.support.submit({
+      topic: "install",
+      description: "too short",
+      contact: null,
+    });
+    expect(badSupport.outcome).toBe("failed");
+
+    const okSupport = await bridge.support.submit({
+      topic: "install",
+      description: "Redline says the mod archive failed to install cleanly.",
+      contact: "player_discord",
+    });
+    expect(okSupport.outcome).toBe("submitted");
+    expect(await bridge.support.listQueued()).toEqual([]);
+  });
 });
