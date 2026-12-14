@@ -25,7 +25,18 @@ export function resolvePictureUrl(url: string | undefined): string {
   if (import.meta.env.DEV && url in DEV_PICTURES) {
     return DEV_PICTURES[url];
   }
-  return isApprovedImageUrl(url) ? url : "";
+  if (!isApprovedImageUrl(url)) return "";
+  if (
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+  ) {
+    const prefix = `${APPROVED_IMAGE_ORIGIN}/`;
+    if (url.startsWith(prefix)) {
+      return `/dev-files/${url.slice(prefix.length)}`;
+    }
+  }
+  return url;
 }
 
 /** Resolves an array of screenshot URLs, dropping any unapproved or empty entries. */
