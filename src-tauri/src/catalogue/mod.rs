@@ -193,6 +193,8 @@ pub struct Listing {
     pub parts: Vec<Part>,
     pub addons: Vec<serde_json::Value>,
     pub donation_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     pub broken_for_builds: Vec<u64>,
     pub versions: Vec<Version>,
 }

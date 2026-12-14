@@ -69,6 +69,16 @@ struct RecordDownloadBody<'a> {
     version: &'a str,
 }
 
+#[derive(Serialize)]
+struct ReportBuildSeenBody {
+    build: u64,
+}
+
+/// Local-only optional file (`%APPDATA%\Redline\admin-token.txt`) holding a narrow
+/// `builds:report` token on the admin's own PC (PLAN-10 D8, Q3A). Never bundled in
+/// the app and never logged.
+pub const LOCAL_ADMIN_TOKEN_FILE: &str = "admin-token.txt";
+
 /// Result of attempting to fetch and verify the signed catalogue from the API.
 #[derive(Debug)]
 pub enum FetchCatalogueOutcome {
@@ -369,6 +379,58 @@ pub async fn report_verified_download(
         .send()
         .await
     {
+        Ok(response) => response.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// Reads the optional local admin build-reporter token from `%APPDATA%\Redline\admin-token.txt`.
+/// Returns `None` if absent, unreadable, or malformed.
+pub fn read_local_admin_token(state_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(state_dir.join(LOCAL_ADMIN_TOKEN_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with("rla_")
+        && trimmed.len() >= 24
+        && trimmed.len() <= 200
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Best-effort notification to `POST /builds/seen` when Steam reports a strictly newer
+/// game build than the highest build in the verified catalogue (PLAN-10 D8).
+/// Never fails or blocks the launcher when offline.
+pub async fn report_seen_build(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    state_dir: &Path,
+    build: u64,
+) -> bool {
+    if build == 0 || build > 9_999_999_999 {
+        return false;
+    }
+    let Ok(endpoint) = build_api_endpoint(api_base, "/builds/seen", policy) else {
+        return false;
+    };
+    let Ok(client) = build_http_client(REPORT_DOWNLOAD_TIMEOUT) else {
+        return false;
+    };
+    let Ok(body) = serde_json::to_vec(&ReportBuildSeenBody { build }) else {
+        return false;
+    };
+
+    let mut req = client
+        .post(endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(token) = read_local_admin_token(state_dir) {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+
+    match req.send().await {
         Ok(response) => response.status().is_success(),
         Err(_) => false,
     }
@@ -694,6 +756,59 @@ mod tests {
             key_id: "dev".into(),
             public_key: [0u8; 32],
         });
+        });
+    }
+
+    #[test]
+    fn reads_local_admin_token_and_reports_seen_build() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            let dir = TempDir::new("seen-build");
+            assert_eq!(read_local_admin_token(dir.path()), None);
+
+            // Rejects malformed / non-rla_ token.
+            std::fs::write(
+                dir.path().join(LOCAL_ADMIN_TOKEN_FILE),
+                "not-an-admin-token",
+            )
+            .unwrap();
+            assert_eq!(read_local_admin_token(dir.path()), None);
+
+            // Accepts valid rla_ token trimmed of newline.
+            let valid_token = "rla_1234567890abcdefghijklmnop";
+            std::fs::write(
+                dir.path().join(LOCAL_ADMIN_TOKEN_FILE),
+                format!("{valid_token}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                read_local_admin_token(dir.path()).as_deref(),
+                Some(valid_token)
+            );
+
+            // Mock /builds/seen server verifying POST succeeds.
+            let base_url = spawn_mock_api(Arc::new(|method, path, _| {
+                if method == "POST" && path == "/builds/seen" {
+                    (
+                        201,
+                        r#"{"status":"added","source":"admin","build":27999999}"#.into(),
+                        vec![],
+                    )
+                } else {
+                    (404, String::new(), vec![])
+                }
+            }));
+
+            assert!(
+                report_seen_build(&base_url, ApiHostPolicy::LoopbackOnly, dir.path(), 27999999)
+                    .await
+            );
+            assert!(
+                !report_seen_build(&base_url, ApiHostPolicy::LoopbackOnly, dir.path(), 0).await
+            );
         });
     }
 }

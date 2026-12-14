@@ -1038,6 +1038,7 @@ export function ModPage({
 
               {(localOnly ||
                 listing.coOwners.length > 0 ||
+                listing.license ||
                 listing.donationLink) && (
                 <dl className="flex flex-col gap-3 border-t border-line pt-4">
                   {localOnly && (
@@ -1072,6 +1073,15 @@ export function ModPage({
                       <dt className="text-small text-second">Co-owners</dt>
                       <dd className="whitespace-pre-line text-body text-text">
                         {listing.coOwners.join(", ")}
+                      </dd>
+                    </div>
+                  )}
+
+                  {listing.license && (
+                    <div className="flex flex-col gap-0.5">
+                      <dt className="text-small text-second">License</dt>
+                      <dd className="whitespace-pre-line text-body text-text select-text">
+                        {listing.license}
                       </dd>
                     </div>
                   )}

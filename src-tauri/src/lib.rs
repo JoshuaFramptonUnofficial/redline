@@ -194,6 +194,7 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
         .await
     {
         catalogue::fetch::FetchCatalogueOutcome::Live(cached) => {
+            maybe_report_newer_steam_build(&dir, &cached.catalogue, &api_base, policy);
             let number = cached.catalogue.number.to_string();
             logging::log_event(
                 &dir,
@@ -209,6 +210,7 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
             }
         }
         catalogue::fetch::FetchCatalogueOutcome::NotModified(cached) => {
+            maybe_report_newer_steam_build(&dir, &cached.catalogue, &api_base, policy);
             let number = cached.catalogue.number.to_string();
             logging::log_event(
                 &dir,
@@ -250,6 +252,52 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
 async fn get_download_counts() -> BTreeMap<String, catalogue::fetch::DownloadCountSummary> {
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     catalogue::fetch::fetch_download_counts(&api_base, policy).await
+}
+
+/// Reports a strictly newer Steam-read game build at most once per launcher session
+/// in a detached background task (PLAN-10 D8). Never runs for manual build picks.
+fn maybe_report_newer_steam_build(
+    dir: &Path,
+    catalogue: &catalogue::Catalogue,
+    api_base: &str,
+    policy: catalogue::fetch::ApiHostPolicy,
+) {
+    static REPORTED_BUILDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+
+    let saved = state::load_state(dir);
+    let Some(saved_folder) = saved.game_folder.as_deref() else {
+        return;
+    };
+    let Ok(inspected) = game::inspect_game_folder(Path::new(saved_folder)) else {
+        return;
+    };
+    if inspected.source != game::GameSource::Steam {
+        return;
+    }
+    let Some(steam_build) = inspected.build else {
+        return;
+    };
+    let max_known = catalogue.builds.iter().map(|b| b.build).max().unwrap_or(0);
+    if steam_build <= max_known {
+        return;
+    }
+
+    let seen_set =
+        REPORTED_BUILDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let should_send = match seen_set.lock() {
+        Ok(mut guard) => guard.insert(steam_build),
+        Err(_) => false,
+    };
+    if !should_send {
+        return;
+    }
+
+    let api_base = api_base.to_string();
+    let dir = dir.to_path_buf();
+    tauri::async_runtime::spawn(async move {
+        let _ = catalogue::fetch::report_seen_build(&api_base, policy, &dir, steam_build).await;
+    });
 }
 
 /// Known builds from the verified signed catalogue, newest first.

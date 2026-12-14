@@ -229,6 +229,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             parts: Vec::new(),
             addons: Vec::new(),
             donation_link: None,
+            license: None,
             broken_for_builds: Vec::new(),
             versions: vec![version],
         }],
@@ -2085,6 +2086,7 @@ fn pack_test_catalogue(
         parts,
         addons: Vec::new(),
         donation_link: None,
+        license: None,
         broken_for_builds: Vec::new(),
         versions: Vec::new(),
     }];
@@ -2118,6 +2120,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         parts: Vec::new(),
         addons: Vec::new(),
         donation_link: None,
+        license: None,
         broken_for_builds: Vec::new(),
         versions: vec![version],
     }

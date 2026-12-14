@@ -1669,10 +1669,14 @@ export default function App() {
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
   const playReady = isParts ? demo.playReady : readyGame.source === "steam";
 
-  // Pre-blurred dimmed backdrop only when a Mod Page is the active top pushed view.
+  // Pre-blurred dimmed backdrop for Mod pages and News posts (matching Mod pages).
   const modBackdrop =
-    !supportOpen && !openReport && !reportFormOpen && !openNewsPost && openListing
-      ? resolvePictureUrl(openListing.screenshots[0]) || null
+    !supportOpen && !openReport && !reportFormOpen
+      ? openNewsPost
+        ? resolvePictureUrl(openNewsPost.picture ?? undefined) || null
+        : openListing
+          ? resolvePictureUrl(openListing.screenshots[0]) || null
+          : null
       : null;
 
   async function handleRecheck() {
