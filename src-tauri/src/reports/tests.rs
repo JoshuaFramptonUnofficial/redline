@@ -18,6 +18,7 @@ use super::FlagReportResult;
 use super::ListReportsFilter;
 use super::ReportSort;
 use super::ReportStatus;
+use super::ReportSubject;
 use super::ReportsRuntime;
 use super::SubmitBugReportInput;
 use super::SubmitBugReportResult;
@@ -510,9 +511,11 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
     rt.block_on(async {
         let dir = TempDir::new("outbox");
         let report_input = SubmitBugReportInput {
-            mod_id: "legacy05.module3-active-26369083".to_string(),
+            subject: ReportSubject::Mod,
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            launcher_version: None,
             version: Some("2.2.1".to_string()),
-            game_build: 27_174_492,
+            game_build: Some(27_174_492),
             title: "Offline queued bug".to_string(),
             description: "Queued while server is unavailable.".to_string(),
             steps: "Step 1".to_string(),
@@ -520,6 +523,7 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
             not_working_on_build: false,
             attachment_ids: Vec::new(),
             attach_log: true,
+            attach_launcher_log: false,
             turnstile_token: None,
         };
         let files = vec![
@@ -542,6 +546,7 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
             &report_input,
             &files,
             true,
+            false,
             "2026-12-14T12:00:00Z".to_string(),
         )
         .expect("enqueue bug report");
@@ -572,6 +577,7 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
             &report_input,
             &files,
             true,
+            false,
             "2026-12-14T12:02:00Z".to_string(),
         )
         .expect("enqueue second report");
@@ -855,7 +861,8 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
         let similar = api::find_similar_reports(
             &base_url,
             ApiHostPolicy::LoopbackOnly,
-            "legacy05.module3-active-26369083",
+            ReportSubject::Mod,
+            Some("legacy05.module3-active-26369083"),
             "tripod horn",
             Some(5),
         )
@@ -887,9 +894,11 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
             .expect("prepare log");
 
         let report_input = SubmitBugReportInput {
-            mod_id: "legacy05.module3-active-26369083".to_string(),
+            subject: ReportSubject::Mod,
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            launcher_version: None,
             version: Some("2.2.1".to_string()),
-            game_build: 27_174_492,
+            game_build: Some(27_174_492),
             title: "Crash when spawning tripod".to_string(),
             description: "Reproducible crash right after loading.".to_string(),
             steps: "1. Start game".to_string(),
@@ -897,6 +906,7 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
             not_working_on_build: true,
             attachment_ids: vec![draft_img.id.clone()],
             attach_log: true,
+            attach_launcher_log: false,
             turnstile_token: None,
         };
 
@@ -1078,5 +1088,300 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
         let targets = seen_targets.lock().unwrap();
         assert!(targets.iter().any(|t| t.contains("includeGameBugs=true")));
         assert!(targets.iter().any(|t| t.contains("q=tripod+horn") || t.contains("q=tripod%20horn")));
+    });
+}
+
+#[test]
+fn redline_report_validation_wire_contract_and_backward_compat_cache_outbox() {
+    use super::BugReport;
+    use super::normalize_and_validate_submit_input;
+    use crate::logging;
+
+    // 1. Validation rules for launcher vs mod reports.
+    let base_launcher = SubmitBugReportInput {
+        subject: ReportSubject::Launcher,
+        mod_id: None,
+        launcher_version: None,
+        version: Some("9.9.9".to_string()),
+        game_build: None,
+        title: "Window flickers on launch".to_string(),
+        description: "The frameless title bar briefly flashes white.".to_string(),
+        steps: "1. Open Redline".to_string(),
+        reporter_discord: None,
+        not_working_on_build: true,
+        attachment_ids: Vec::new(),
+        attach_log: false,
+        attach_launcher_log: true,
+        turnstile_token: None,
+    };
+
+    let normalized =
+        normalize_and_validate_submit_input(base_launcher.clone()).expect("valid launcher input");
+    assert_eq!(normalized.subject, ReportSubject::Launcher);
+    assert_eq!(normalized.mod_id, None);
+    assert_eq!(normalized.version, None);
+    assert_eq!(
+        normalized.launcher_version.as_deref(),
+        Some(logging::LAUNCHER_VERSION)
+    );
+    assert!(!normalized.not_working_on_build);
+
+    // Reject launcher report that also sets mod_id.
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            ..base_launcher.clone()
+        })
+        .is_err()
+    );
+
+    // Reject mod report that sets launcher_version or omits mod_id / game_build.
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            subject: ReportSubject::Mod,
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            launcher_version: Some("0.1.0".to_string()),
+            game_build: Some(27_174_492),
+            ..base_launcher.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            subject: ReportSubject::Mod,
+            mod_id: None,
+            launcher_version: None,
+            game_build: Some(27_174_492),
+            ..base_launcher.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            subject: ReportSubject::Mod,
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            launcher_version: None,
+            game_build: None,
+            ..base_launcher.clone()
+        })
+        .is_err()
+    );
+
+    // 2. Backward-compatible deserialization of legacy cached BugReport & Outbox JSON.
+    let legacy_report_json =
+        sample_report_json("rep-legacy", "legacy05.module3-active-26369083", "open", 1);
+    let parsed_legacy: BugReport =
+        serde_json::from_str(&legacy_report_json).expect("parse legacy BugReport");
+    assert_eq!(parsed_legacy.subject, ReportSubject::Mod);
+    assert_eq!(
+        parsed_legacy.mod_id.as_deref(),
+        Some("legacy05.module3-active-26369083")
+    );
+    assert_eq!(parsed_legacy.launcher_version, None);
+    assert_eq!(parsed_legacy.game_build, Some(27_174_492));
+
+    let compat_dir = TempDir::new("compat");
+    let outbox_dir = outbox::outbox_dir_for(compat_dir.path());
+    fs::create_dir_all(&outbox_dir).expect("create outbox dir");
+    fs::write(
+        outbox_dir.join("outbox.json"),
+        r#"{
+  "schemaVersion": 1,
+  "reports": [
+    {
+      "queueId": "rep-old-1",
+      "modId": "legacy05.module3-active-26369083",
+      "version": "2.2.1",
+      "gameBuild": 27174492,
+      "title": "Legacy queued report",
+      "description": "Saved before D19 fields existed.",
+      "steps": "",
+      "reporterDiscord": null,
+      "notWorkingOnBuild": false,
+      "attachments": [],
+      "hasLog": false,
+      "createdAt": "2026-12-14T10:00:00Z",
+      "lastError": null,
+      "needsVerification": false
+    }
+  ],
+  "support": []
+}"#,
+    )
+    .expect("write legacy outbox");
+    let snap = outbox::snapshot_outbox(compat_dir.path());
+    assert_eq!(snap.reports.len(), 1);
+    assert_eq!(snap.reports[0].subject, ReportSubject::Mod);
+    assert_eq!(
+        snap.reports[0].mod_id.as_deref(),
+        Some("legacy05.module3-active-26369083")
+    );
+    assert!(!snap.reports[0].has_launcher_log);
+
+    // 3. Multipart wire serialization for subject=launcher + launcherLog + similar + list filter + offline outbox flush.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("redline-wire");
+        let runtime = ReportsRuntime::default();
+
+        logging::log_event(
+            dir.path(),
+            "startup",
+            &[("version", logging::LAUNCHER_VERSION)],
+        );
+        let prepared = logging::read_launcher_log_for_report_with_env(
+            dir.path(),
+            &runtime,
+            None,
+            None,
+        )
+        .expect("prepare launcher log");
+        assert!(prepared.available);
+        assert_eq!(prepared.file_name.as_deref(), Some("redline.log"));
+
+        let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let offline_mode = Arc::new(Mutex::new(false));
+        let offline_clone = Arc::clone(&offline_mode);
+
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            captured_clone.lock().unwrap().push(req.clone());
+            if *offline_clone.lock().unwrap() {
+                return MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-down"}}"#,
+                );
+            }
+            if req.method == "POST" && req.target == "/reports" {
+                return MockResponse::json(
+                    201,
+                    r#"{"id":"rep-redline-1","status":"open","createdAt":"2026-12-14T18:00:00Z"}"#,
+                );
+            }
+            if req.method == "GET" && req.target.starts_with("/reports/redline/similar") {
+                return MockResponse::json(
+                    200,
+                    r#"{"items":[{"id":"rep-rl-sim","title":"Launcher flicker","status":"open","meTooCount":3,"createdAt":"2026-12-14T11:00:00Z"}]}"#,
+                );
+            }
+            if req.method == "GET" && req.target.starts_with("/reports") {
+                return MockResponse::json(
+                    200,
+                    r#"{"items":[{"id":"rep-redline-1","subject":"launcher","modId":null,"launcherVersion":"0.1.0","version":null,"gameBuild":null,"title":"Window flickers on launch","description":"The frameless title bar briefly flashes white.","steps":"1. Open Redline","reporterDiscord":null,"status":"open","knownKind":null,"fixedInVersion":null,"isGameBug":false,"notWorkingOnBuild":false,"creatorReply":null,"creatorReplyAt":null,"meTooCount":0,"createdAt":"2026-12-14T18:00:00Z","updatedAt":"2026-12-14T18:00:00Z","attachments":[]}],"total":1,"page":1,"pageSize":50}"#,
+                );
+            }
+            MockResponse::json(404, r#"{"error":{"code":"NOT_FOUND","message":"Not found"}}"#)
+        }));
+
+        // Submit Redline report with launcherLog attached.
+        let res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            base_launcher.clone(),
+        )
+        .await
+        .expect("submit launcher report");
+        assert!(matches!(
+            res,
+            SubmitBugReportResult::Submitted { ref id, .. } if id == "rep-redline-1"
+        ));
+
+        // Verify multipart body fields & launcherLog file part.
+        {
+            let reqs = captured.lock().unwrap();
+            let post = reqs
+                .iter()
+                .find(|r| r.method == "POST" && r.target == "/reports")
+                .expect("POST /reports captured");
+            let body = String::from_utf8_lossy(&post.body);
+            assert!(body.contains("name=\"subject\"\r\n\r\nlauncher\r\n"));
+            assert!(body.contains(&format!(
+                "name=\"launcherVersion\"\r\n\r\n{}\r\n",
+                logging::LAUNCHER_VERSION
+            )));
+            assert!(body.contains("name=\"notWorkingOnBuild\"\r\n\r\nfalse\r\n"));
+            assert!(!body.contains("name=\"modId\""));
+            assert!(!body.contains("name=\"gameBuild\""));
+            assert!(body.contains("name=\"launcherLog\"; filename=\"redline.log\""));
+            assert!(body.contains("action=startup"));
+        }
+
+        // Verify GET /reports?subject=launcher and GET /reports/redline/similar?q=...
+        let listed = super::list_reports_with_cache(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &ListReportsFilter {
+                subject: Some(ReportSubject::Launcher),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].subject, ReportSubject::Launcher);
+        assert_eq!(listed.items[0].mod_id, None);
+        assert_eq!(listed.items[0].launcher_version.as_deref(), Some("0.1.0"));
+
+        let similar = api::find_similar_reports(
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            ReportSubject::Launcher,
+            None,
+            "launcher flicker",
+            Some(5),
+        )
+        .await;
+        assert_eq!(similar.len(), 1);
+        assert_eq!(similar[0].id, "rep-rl-sim");
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert!(
+                reqs.iter()
+                    .any(|r| r.method == "GET" && r.target.contains("/reports?") && r.target.contains("subject=launcher"))
+            );
+            assert!(
+                reqs.iter()
+                    .any(|r| r.method == "GET" && r.target.starts_with("/reports/redline/similar?"))
+            );
+        }
+
+        // Verify offline queueing and flushing of a Redline report preserves subject + launcherLog.
+        logging::read_launcher_log_for_report_with_env(dir.path(), &runtime, None, None)
+            .expect("restage launcher log");
+        *offline_mode.lock().unwrap() = true;
+        let queued = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            base_launcher,
+        )
+        .await
+        .expect("queue launcher report");
+        assert!(matches!(queued, SubmitBugReportResult::Queued { .. }));
+
+        let outbox_snap = outbox::snapshot_outbox(dir.path());
+        assert_eq!(outbox_snap.reports.len(), 1);
+        assert_eq!(outbox_snap.reports[0].subject, ReportSubject::Launcher);
+        assert_eq!(outbox_snap.reports[0].mod_id, None);
+        assert_eq!(
+            outbox_snap.reports[0].launcher_version.as_deref(),
+            Some(logging::LAUNCHER_VERSION)
+        );
+        assert!(outbox_snap.reports[0].has_launcher_log);
+        assert!(!outbox_snap.reports[0].has_log);
+        assert_eq!(outbox_snap.reports[0].attachment_count, 0);
+
+        *offline_mode.lock().unwrap() = false;
+        let flushed = outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(flushed.sent_reports, 1);
+        assert!(flushed.remaining_reports.is_empty());
     });
 }

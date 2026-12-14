@@ -294,6 +294,22 @@ pub fn scrub_log_text_with_env(
     }
 }
 
+/// Replaces standalone case-insensitive occurrences of `username` with `<user>`.
+pub(crate) fn scrub_username_word(input: &str, username: &str) -> String {
+    scrub_case_insensitive_word(input, username, "<user>").0
+}
+
+/// Scrubs Steam IDs, emails, IPv6, and IPv4 addresses without touching profile paths.
+pub(crate) fn scrub_non_path_pii(input: &str) -> String {
+    let (after_steam64, _) = scrub_steam_id64(input);
+    let (after_steam2, _) = scrub_steam_id2(&after_steam64);
+    let (after_steam3, _) = scrub_steam_id3(&after_steam2);
+    let (after_labeled, _) = scrub_labeled_steam_ids(&after_steam3);
+    let (after_emails, _) = scrub_emails(&after_labeled);
+    let (after_ipv6, _) = scrub_ipv6(&after_emails);
+    scrub_ipv4(&after_ipv6).0
+}
+
 fn count_lines(text: &str) -> u64 {
     if text.is_empty() {
         0

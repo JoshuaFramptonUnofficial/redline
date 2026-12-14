@@ -207,9 +207,14 @@ export interface DownloadCountSummary {
 
 export type DownloadCountsRecord = Record<string, DownloadCountSummary>;
 
+export type ReportSubject = "mod" | "launcher";
 export type ReportStatus = "open" | "known" | "fixed";
 export type ReportKnownKind = "accepted" | "wont_fix";
 export type ReportSort = "newest" | "oldest" | "me_too";
+
+export type SimilarReportsTarget =
+  | { subject: "mod"; modId: string }
+  | { subject: "launcher" };
 
 export interface PublicReportAttachment {
   id: string;
@@ -222,9 +227,11 @@ export interface PublicReportAttachment {
 
 export interface BugReport {
   id: string;
-  modId: string;
+  subject: ReportSubject;
+  modId: string | null;
+  launcherVersion: string | null;
   version: string | null;
-  gameBuild: number;
+  gameBuild: number | null;
   title: string;
   description: string;
   steps: string;
@@ -260,6 +267,8 @@ export interface SimilarBugReport {
 }
 
 export interface ListReportsFilter {
+  /** Filter by subject ("mod" or "launcher"). */
+  subject?: ReportSubject | null;
   /** Single mod ID (mutually exclusive with `modIds`). */
   modId?: string | null;
   /** Multiple mod IDs (for example, installed mods). */
@@ -309,9 +318,11 @@ export interface PreparedLogSummary {
 }
 
 export interface SubmitBugReportInput {
-  modId: string;
+  subject: ReportSubject;
+  modId: string | null;
+  launcherVersion?: string | null;
   version: string | null;
-  gameBuild: number;
+  gameBuild: number | null;
   title: string;
   description: string;
   steps: string;
@@ -321,6 +332,8 @@ export interface SubmitBugReportInput {
   attachmentIds: string[];
   /** Include the prepared scrubbed recent game log (private to creator and admin). */
   attachLog: boolean;
+  /** Include the prepared scrubbed Redline launcher log (private to admin). */
+  attachLauncherLog: boolean;
   /** Optional Cloudflare Turnstile verification token. */
   turnstileToken?: string | null;
 }
@@ -375,9 +388,11 @@ export type SaveAttachmentResult =
 
 export interface QueuedBugReport {
   queueId: string;
-  modId: string;
+  subject: ReportSubject;
+  modId: string | null;
+  launcherVersion: string | null;
   version: string | null;
-  gameBuild: number;
+  gameBuild: number | null;
   title: string;
   description: string;
   steps: string;
@@ -385,6 +400,7 @@ export interface QueuedBugReport {
   notWorkingOnBuild: boolean;
   attachmentCount: number;
   hasLog: boolean;
+  hasLauncherLog: boolean;
   createdAt: string;
   lastError: string | null;
   needsVerification: boolean;
@@ -470,12 +486,18 @@ export interface FlushOutboxResult {
 export interface ReportsBridge {
   list(filter?: ListReportsFilter): Promise<PagedBugReports>;
   counts(): Promise<ReportCountsRecord>;
-  findSimilar(modId: string, query: string, limit?: number): Promise<SimilarBugReport[]>;
+  findSimilar(
+    target: SimilarReportsTarget,
+    query: string,
+    limit?: number,
+  ): Promise<SimilarBugReport[]>;
   myReports(): Promise<MyReportsSnapshot>;
   pickAttachments(kind: "image" | "clip"): Promise<PickAttachmentsResult>;
   removeDraftAttachment(attachmentId: string): Promise<DraftAttachment[]>;
   clearDraftAttachments(): Promise<void>;
   prepareRecentLog(): Promise<PreparedLogSummary>;
+  prepareLauncherLog(): Promise<PreparedLogSummary>;
+  launcherVersion(): Promise<string>;
   submit(input: SubmitBugReportInput): Promise<SubmitBugReportResult>;
   meToo(reportId: string): Promise<MeTooResult>;
   flag(reportId: string, reason: string): Promise<FlagReportResult>;

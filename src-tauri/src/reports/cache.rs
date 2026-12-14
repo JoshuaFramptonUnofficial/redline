@@ -165,14 +165,22 @@ pub fn load_filtered_reports(state_dir: &Path, filter: &ListReportsFilter) -> Pa
             if !include_game_bugs && report.is_game_bug {
                 return false;
             }
+            if let Some(subject) = filter.subject
+                && report.subject != subject
+            {
+                return false;
+            }
             if let Some(mod_id) = single_mod
-                && report.mod_id != mod_id
+                && report.mod_id.as_deref() != Some(mod_id)
             {
                 return false;
             }
             if single_mod.is_none()
                 && let Some(mod_ids) = filter.mod_ids.as_ref()
-                && !mod_ids.iter().any(|id| id == &report.mod_id)
+                && !report
+                    .mod_id
+                    .as_deref()
+                    .is_some_and(|id| mod_ids.iter().any(|wanted| wanted == id))
             {
                 return false;
             }

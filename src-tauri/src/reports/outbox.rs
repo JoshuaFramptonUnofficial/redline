@@ -27,6 +27,7 @@ use super::QueuedBugReport;
 use super::QueuedSubmissionsSnapshot;
 use super::QueuedSupportRequest;
 use super::ReportStatus;
+use super::ReportSubject;
 use super::SubmitBugReportInput;
 use super::SubmitSupportInput;
 use super::SupportTopic;
@@ -92,10 +93,16 @@ pub struct StoredQueuedBlob {
 #[serde(rename_all = "camelCase")]
 pub struct StoredQueuedReport {
     pub queue_id: String,
-    pub mod_id: String,
+    #[serde(default)]
+    pub subject: ReportSubject,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
-    pub game_build: u64,
+    #[serde(default)]
+    pub game_build: Option<u64>,
     pub title: String,
     pub description: String,
     #[serde(default)]
@@ -108,6 +115,8 @@ pub struct StoredQueuedReport {
     pub attachments: Vec<StoredQueuedBlob>,
     #[serde(default)]
     pub has_log: bool,
+    #[serde(default)]
+    pub has_launcher_log: bool,
     pub created_at: String,
     #[serde(default)]
     pub last_error: Option<String>,
@@ -120,11 +129,13 @@ impl StoredQueuedReport {
         let attachment_count = self
             .attachments
             .iter()
-            .filter(|blob| blob.field_name != "log")
+            .filter(|blob| blob.field_name != "log" && blob.field_name != "launcherLog")
             .count() as u32;
         QueuedBugReport {
             queue_id: self.queue_id.clone(),
+            subject: self.subject,
             mod_id: self.mod_id.clone(),
+            launcher_version: self.launcher_version.clone(),
             version: self.version.clone(),
             game_build: self.game_build,
             title: self.title.clone(),
@@ -134,6 +145,7 @@ impl StoredQueuedReport {
             not_working_on_build: self.not_working_on_build,
             attachment_count,
             has_log: self.has_log,
+            has_launcher_log: self.has_launcher_log,
             created_at: self.created_at.clone(),
             last_error: self.last_error.clone(),
             needs_verification: self.needs_verification,
@@ -295,6 +307,7 @@ pub fn enqueue_bug_report(
     input: &SubmitBugReportInput,
     files: &[MultipartFile],
     has_log: bool,
+    has_launcher_log: bool,
     created_at: String,
 ) -> Result<QueuedBugReport, String> {
     let mut outbox = load_outbox(state_dir);
@@ -338,7 +351,9 @@ pub fn enqueue_bug_report(
 
     let stored = StoredQueuedReport {
         queue_id: queue_id.clone(),
+        subject: input.subject,
         mod_id: input.mod_id.clone(),
+        launcher_version: input.launcher_version.clone(),
         version: input.version.clone(),
         game_build: input.game_build,
         title: input.title.clone(),
@@ -348,6 +363,7 @@ pub fn enqueue_bug_report(
         not_working_on_build: input.not_working_on_build,
         attachments: stored_blobs,
         has_log,
+        has_launcher_log,
         created_at,
         last_error: None,
         needs_verification: false,
@@ -497,7 +513,9 @@ pub async fn flush_outbox(
         };
 
         let input = SubmitBugReportInput {
+            subject: item.subject,
             mod_id: item.mod_id.clone(),
+            launcher_version: item.launcher_version.clone(),
             version: item.version.clone(),
             game_build: item.game_build,
             title: item.title.clone(),
@@ -507,6 +525,7 @@ pub async fn flush_outbox(
             not_working_on_build: item.not_working_on_build,
             attachment_ids: Vec::new(),
             attach_log: item.has_log,
+            attach_launcher_log: item.has_launcher_log,
             turnstile_token: None,
         };
 
@@ -520,7 +539,9 @@ pub async fn flush_outbox(
                     state_dir,
                     &[BugReport {
                         id,
+                        subject: item.subject,
                         mod_id: item.mod_id.clone(),
+                        launcher_version: item.launcher_version.clone(),
                         version: item.version.clone(),
                         game_build: item.game_build,
                         title: item.title.clone(),

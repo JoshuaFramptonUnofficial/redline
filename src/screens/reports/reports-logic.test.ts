@@ -1,15 +1,23 @@
 import { describe, expect, it } from "vitest";
-import type { BugReport, InstalledModInfo } from "@/bridge/types";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { BugReport, InstalledModInfo, QueuedBugReport } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
+import { ReportDetailPage } from "./report-detail-page";
+import { ReportFormPage } from "./report-form-page";
+import { ReportsBoardPage } from "./reports-board-page";
 import {
   DISCORD_BUG_REPORTS_URL,
   GAME_BUG_REDIRECT_TEXT,
   NO_MOD_GAME_BUG_ID,
+  REDLINE_SUBJECT_ID,
+  REDLINE_SUBJECT_LABEL,
   REPORT_DESCRIPTION_MAX,
   REPORT_DISCORD_MAX,
   REPORT_STEPS_MAX,
   REPORT_TITLE_MAX,
   buildModPickerOptions,
+  buildSubmitBugReportInput,
   filterReportsForBoard,
   formatRedactionSummary,
   formatReportCardSubLabel,
@@ -19,8 +27,11 @@ import {
   hasReportFormErrors,
   isReportScope,
   parseGameBuild,
+  resolveDefaultLogAttachments,
   resolveDefaultModVersion,
   resolveModTitle,
+  resolveReportSubjectTitle,
+  resolveReportVersionLabel,
   totalRedactions,
   validateFlagReason,
   validateReportForm,
@@ -63,7 +74,9 @@ function makeInstalled(
 
 function makeReport(overrides: Partial<BugReport> & Pick<BugReport, "id">): BugReport {
   return {
+    subject: "mod",
     modId: "legacy05.module3-active-26369083",
+    launcherVersion: null,
     version: "2.2.1",
     gameBuild: 27174492,
     title: "Tripod audio cuts out on spawn",
@@ -99,6 +112,7 @@ describe("reports constants & scope helpers", () => {
     expect(isReportScope("all")).toBe(true);
     expect(isReportScope("installed")).toBe(true);
     expect(isReportScope("mod")).toBe(true);
+    expect(isReportScope("launcher")).toBe(true);
     expect(isReportScope("other")).toBe(false);
   });
 });
@@ -184,9 +198,14 @@ describe("mod resolution & picker options", () => {
     expect(resolveDefaultModVersion("unknown.mod", listings, installed)).toBeNull();
   });
 
-  it("lists installed mods first, then remaining catalogue mods, then game bug", () => {
+  it("lists Redline, then installed mods, then remaining catalogue mods, then game bug", () => {
     const options = buildModPickerOptions(listings, installed);
     expect(options).toEqual([
+      {
+        id: REDLINE_SUBJECT_ID,
+        label: "Redline (the launcher)",
+        kind: "launcher",
+      },
       {
         id: "local.only",
         label: "Local Only Mod (Installed)",
@@ -436,5 +455,253 @@ describe("form validation, redaction summaries, and retry formatting", () => {
     expect(formatRetryAfter(45)).toBe("Try again in 45 seconds.");
     expect(formatRetryAfter(60)).toBe("Try again in 1 minute.");
     expect(formatRetryAfter(125)).toBe("Try again in 3 minutes.");
+  });
+});
+
+describe("Redline (launcher) reports: defaults, validation, filtering, and rendering", () => {
+  const redlineReport = makeReport({
+    id: "r-redline",
+    subject: "launcher",
+    modId: null,
+    launcherVersion: "0.1.0",
+    version: null,
+    gameBuild: null,
+    title: "Launcher title bar clips when maximised",
+    notWorkingOnBuild: false,
+    creatorReply: "Fixed in the next release.",
+    creatorReplyAt: "2026-12-14T16:00:00Z",
+  });
+
+  const modReport = makeReport({
+    id: "r-mod",
+    subject: "mod",
+    modId: "legacy05.module3-active-26369083",
+    launcherVersion: null,
+    version: "2.2.1",
+  });
+
+  const queuedRedline: QueuedBugReport = {
+    queueId: "rep-queued-rl",
+    subject: "launcher",
+    modId: null,
+    launcherVersion: "0.1.0",
+    version: null,
+    gameBuild: null,
+    title: "Offline launcher crash on startup",
+    description: "Launcher froze while refreshing the catalogue offline.",
+    steps: "",
+    reporterDiscord: null,
+    notWorkingOnBuild: false,
+    attachmentCount: 0,
+    hasLog: false,
+    hasLauncherLog: true,
+    createdAt: "2026-12-14T17:00:00Z",
+    lastError: null,
+    needsVerification: false,
+  };
+
+  it("swaps default log ticks between Redline and mod reports (D19)", () => {
+    expect(resolveDefaultLogAttachments("launcher", true, true)).toEqual({
+      attachLog: false,
+      attachLauncherLog: true,
+    });
+    expect(resolveDefaultLogAttachments("launcher", true, false)).toEqual({
+      attachLog: false,
+      attachLauncherLog: false,
+    });
+    expect(resolveDefaultLogAttachments("mod", true, true)).toEqual({
+      attachLog: true,
+      attachLauncherLog: false,
+    });
+    expect(resolveDefaultLogAttachments("mod", false, true)).toEqual({
+      attachLog: false,
+      attachLauncherLog: false,
+    });
+  });
+
+  it("validates Redline drafts without requiring game build and builds the D19 payload", () => {
+    const valid = validateReportForm({
+      modId: REDLINE_SUBJECT_ID,
+      gameBuildInput: "",
+      title: "Launcher freezes on refresh",
+      description: "Clicking refresh while offline leaves the button spinning.",
+      steps: "1. Disconnect network\n2. Click refresh",
+      reporterDiscord: "",
+    });
+    expect(hasReportFormErrors(valid)).toBe(false);
+
+    const invalidBuild = validateReportForm({
+      modId: REDLINE_SUBJECT_ID,
+      gameBuildInput: "not-a-number",
+      title: "Launcher freezes on refresh",
+      description: "Clicking refresh while offline leaves the button spinning.",
+      steps: "",
+      reporterDiscord: "",
+    });
+    expect(invalidBuild.gameBuild).toBeDefined();
+
+    const payload = buildSubmitBugReportInput({
+      selectedModId: REDLINE_SUBJECT_ID,
+      version: "9.9.9",
+      launcherVersion: "0.1.0",
+      gameBuildInput: "",
+      title: "  Launcher freezes on refresh  ",
+      description: "  Clicking refresh while offline leaves the button spinning.  ",
+      steps: "",
+      reporterDiscord: "",
+      notWorkingOnBuild: true,
+      attachmentIds: [],
+      attachLog: false,
+      attachLauncherLog: true,
+    });
+
+    expect(payload).toEqual({
+      subject: "launcher",
+      modId: null,
+      launcherVersion: "0.1.0",
+      version: null,
+      gameBuild: null,
+      title: "Launcher freezes on refresh",
+      description: "Clicking refresh while offline leaves the button spinning.",
+      steps: "",
+      reporterDiscord: null,
+      notWorkingOnBuild: false,
+      attachmentIds: [],
+      attachLog: false,
+      attachLauncherLog: true,
+    });
+  });
+
+  it("filters board reports by Redline scope and excludes launcher reports from mod scopes", () => {
+    const mixed = [redlineReport, modReport];
+
+    expect(
+      filterReportsForBoard(mixed, {
+        scope: "launcher",
+        selectedModId: null,
+        installedModIds: ["legacy05.module3-active-26369083"],
+        showGameBugs: false,
+      }).map((r) => r.id),
+    ).toEqual(["r-redline"]);
+
+    expect(
+      filterReportsForBoard(mixed, {
+        scope: "installed",
+        selectedModId: null,
+        installedModIds: ["legacy05.module3-active-26369083"],
+        showGameBugs: false,
+      }).map((r) => r.id),
+    ).toEqual(["r-mod"]);
+
+    expect(
+      filterReportsForBoard(mixed, {
+        scope: "all",
+        selectedModId: null,
+        installedModIds: [],
+        showGameBugs: false,
+      }).map((r) => r.id),
+    ).toEqual(["r-redline", "r-mod"]);
+  });
+
+  it("resolves Redline label and launcherVersion for cards, detail, and queued My reports", () => {
+    expect(resolveReportSubjectTitle(redlineReport, [])).toBe(REDLINE_SUBJECT_LABEL);
+    expect(resolveReportVersionLabel(redlineReport)).toBe("0.1.0");
+    expect(resolveReportSubjectTitle(queuedRedline, [])).toBe(REDLINE_SUBJECT_LABEL);
+    expect(resolveReportVersionLabel(queuedRedline)).toBe("0.1.0");
+    expect(resolveModTitle(null, [])).toBe(REDLINE_SUBJECT_LABEL);
+  });
+
+  it("renders Redline form without 'not working' tickbox, board Redline scope, My reports, and detail", () => {
+    const formMarkup = renderToStaticMarkup(
+      createElement(ReportFormPage, {
+        listings: [],
+        installedMods: [],
+        gameBuild: null,
+        launcherVersion: "0.1.0",
+        initialModId: null,
+        initialSubject: "launcher",
+        onBack: () => {},
+        onFindSimilar: async () => [],
+        onOpenSimilarReport: () => {},
+        onPickAttachments: async () => ({ attachments: [], rejectedReason: null }),
+        onRemoveDraftAttachment: async () => [],
+        onClearDraftAttachments: async () => {},
+        onPrepareRecentLog: async () => ({
+          available: false,
+          fileName: null,
+          sizeBytes: 0,
+          lineCount: 0,
+          truncated: false,
+          redactions: { usernames: 0, steamIds: 0, emails: 0, ips: 0 },
+          previewText: "",
+        }),
+        onPrepareLauncherLog: async () => ({
+          available: true,
+          fileName: "redline.log",
+          sizeBytes: 120,
+          lineCount: 2,
+          truncated: false,
+          redactions: { usernames: 0, steamIds: 0, emails: 0, ips: 0 },
+          previewText: "2026-12-14T17:00:00Z [INFO] action=startup version=0.1.0",
+        }),
+        onSubmit: async () => ({
+          outcome: "submitted" as const,
+          id: "r-1",
+          status: "open" as const,
+          createdAt: "2026-12-14T17:00:00Z",
+        }),
+        onDone: () => {},
+      }),
+    );
+    expect(formMarkup).toContain("Redline version");
+    expect(formMarkup).toContain("0.1.0");
+    expect(formMarkup).not.toContain("Not working on this game build");
+
+    const boardMarkup = renderToStaticMarkup(
+      createElement(ReportsBoardPage, {
+        listings: [],
+        installedModIds: [],
+        reports: [redlineReport],
+        queuedReports: [queuedRedline],
+        loading: false,
+        offline: false,
+        scope: "launcher",
+        selectedModId: null,
+        myReportsOnly: true,
+        showGameBugs: false,
+        onScopeChange: () => {},
+        onSelectedModIdChange: () => {},
+        onMyReportsOnlyChange: () => {},
+        onShowGameBugsChange: () => {},
+        onRefresh: () => {},
+        onNewReport: () => {},
+        onOpenReport: () => {},
+        onOpenSupport: () => {},
+        onFlushOutbox: () => {},
+        onCancelQueued: () => {},
+        flushingOutbox: false,
+      }),
+    );
+    expect(boardMarkup).toContain("Redline");
+    expect(boardMarkup).toContain("Offline launcher crash on startup");
+    expect(boardMarkup).toContain("Launcher title bar clips when maximised");
+
+    const detailMarkup = renderToStaticMarkup(
+      createElement(ReportDetailPage, {
+        report: redlineReport,
+        modTitle: REDLINE_SUBJECT_LABEL,
+        alreadyMeToo: false,
+        alreadyFlagged: false,
+        onBack: () => {},
+        onMeToo: async () => {},
+        onFlag: async () => ({ outcome: "flagged" as const }),
+        onLoadAttachmentPreview: async () => null,
+        onSaveAttachment: async () => ({ outcome: "cancelled" as const }),
+      }),
+    );
+    expect(detailMarkup).toContain("Redline");
+    expect(detailMarkup).toContain("0.1.0");
+    expect(detailMarkup).toContain("Admin reply");
+    expect(detailMarkup).not.toContain("Build null");
   });
 });

@@ -32,6 +32,7 @@ import {
   formatReportStatusLabel,
   formatRetryAfter,
   formatShortDate,
+  resolveReportVersionLabel,
   validateFlagReason,
 } from "./reports-logic";
 
@@ -262,6 +263,7 @@ export function ReportDetailPage({
   }
 
   const statusLabel = formatReportStatusLabel(report);
+  const versionLabel = resolveReportVersionLabel(report);
   const enlargedPreview = enlargedImage ? previews[enlargedImage.id] : null;
   const hasSteps = report.steps.trim().length > 0;
   const hasCreatorReply =
@@ -290,14 +292,18 @@ export function ReportDetailPage({
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-small text-second">
                 <span>{modTitle}</span>
-                {report.version && report.version.trim().length > 0 && (
+                {versionLabel && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="numeral">{report.version}</span>
+                    <span className="numeral">{versionLabel}</span>
                   </>
                 )}
-                <span aria-hidden="true">·</span>
-                <span className="numeral">Build {report.gameBuild}</span>
+                {report.gameBuild !== null && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="numeral">Build {report.gameBuild}</span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span className="numeral">
                   {formatShortDate(report.createdAt)}
@@ -492,7 +498,9 @@ export function ReportDetailPage({
       {hasCreatorReply && (
         <section className="flex flex-col gap-4 rounded-2xl border border-line bg-card p-6">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <SectionTitle>Creator reply</SectionTitle>
+            <SectionTitle>
+              {report.subject === "launcher" ? "Admin reply" : "Creator reply"}
+            </SectionTitle>
             {report.creatorReplyAt && (
               <span className="numeral text-small text-second">
                 {formatShortDate(report.creatorReplyAt)}

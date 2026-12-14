@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { BugReport, QueuedBugReport } from "@/bridge/types";
+import type { BugReport, QueuedBugReport, ReportSubject } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
@@ -36,13 +36,16 @@ import {
   groupReportsByStatus,
   isReportScope,
   resolveModTitle,
+  resolveReportSubjectTitle,
+  resolveReportVersionLabel,
   type ReportScope,
 } from "./reports-logic";
 
 const SCOPE_OPTIONS: RadioOption[] = [
-  { id: "all", label: "All mods" },
+  { id: "all", label: "All" },
   { id: "installed", label: "Installed" },
   { id: "mod", label: "One mod" },
+  { id: "launcher", label: "Redline" },
 ];
 
 export interface ReportsBoardPageProps {
@@ -61,7 +64,7 @@ export interface ReportsBoardPageProps {
   onMyReportsOnlyChange: (myReportsOnly: boolean) => void;
   onShowGameBugsChange: (showGameBugs: boolean) => void;
   onRefresh: () => void;
-  onNewReport: (modId?: string) => void;
+  onNewReport: (modId?: string, subject?: ReportSubject) => void;
   onOpenReport: (report: BugReport) => void;
   onOpenSupport: () => void;
   onFlushOutbox: () => void;
@@ -137,6 +140,7 @@ export function ReportsBoardPage({
 
   const boardHeading = useMemo(() => {
     if (myReportsOnly) return "My reports";
+    if (scope === "launcher") return "Redline";
     if (scope === "installed") return "Installed mods";
     if (scope === "mod" && selectedModId) {
       return resolveModTitle(selectedModId, listings);
@@ -144,8 +148,10 @@ export function ReportsBoardPage({
     return "Reports";
   }, [myReportsOnly, scope, selectedModId, listings]);
 
-  const newReportPreselect =
+  const newReportPreselectModId =
     scope === "mod" && selectedModId ? selectedModId : undefined;
+  const newReportPreselectSubject: ReportSubject | undefined =
+    scope === "launcher" ? "launcher" : undefined;
 
   async function handleCopyDiscordUrl() {
     const ok = await copyTextToClipboard(DISCORD_BUG_REPORTS_URL);
@@ -155,10 +161,13 @@ export function ReportsBoardPage({
   }
 
   function renderCard(report: BugReport) {
-    const modTitle = resolveModTitle(report.modId, listings);
+    const subjectTitle = resolveReportSubjectTitle(report, listings);
+    const versionLabel = resolveReportVersionLabel(report);
     const subLabel = formatReportCardSubLabel(report);
     const hasCreatorReply =
       report.creatorReply !== null && report.creatorReply.trim().length > 0;
+    const replyLabel =
+      report.subject === "launcher" ? "Admin replied" : "Creator replied";
 
     return (
       <button
@@ -172,11 +181,11 @@ export function ReportsBoardPage({
         </p>
 
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-small text-second">
-          <span className="truncate">{modTitle}</span>
-          {report.version && report.version.trim().length > 0 && (
+          <span className="truncate">{subjectTitle}</span>
+          {versionLabel && (
             <>
               <span aria-hidden="true">·</span>
-              <span className="numeral shrink-0">{report.version}</span>
+              <span className="numeral shrink-0">{versionLabel}</span>
             </>
           )}
         </div>
@@ -198,10 +207,10 @@ export function ReportsBoardPage({
 
           <div className="flex shrink-0 items-center gap-3 text-small text-second">
             {hasCreatorReply && (
-              <HoverText text="Creator replied">
+              <HoverText text={replyLabel}>
                 <span
                   className="inline-flex items-center text-second"
-                  aria-label="Creator replied"
+                  aria-label={replyLabel}
                 >
                   <MessageSquare className="size-3.5" aria-hidden="true" />
                 </span>
@@ -376,7 +385,9 @@ export function ReportsBoardPage({
             <Button
               variant="primary"
               icon={Plus}
-              onClick={() => onNewReport(newReportPreselect)}
+              onClick={() =>
+                onNewReport(newReportPreselectModId, newReportPreselectSubject)
+              }
             >
               Report
             </Button>
@@ -472,7 +483,8 @@ export function ReportsBoardPage({
 
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               {queuedReports.map((item) => {
-                const modTitle = resolveModTitle(item.modId, listings);
+                const subjectTitle = resolveReportSubjectTitle(item, listings);
+                const versionLabel = resolveReportVersionLabel(item);
                 return (
                   <div
                     key={item.queueId}
@@ -484,11 +496,11 @@ export function ReportsBoardPage({
                           {item.title}
                         </p>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-small text-second">
-                          <span>{modTitle}</span>
-                          {item.version && (
+                          <span>{subjectTitle}</span>
+                          {versionLabel && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="numeral">{item.version}</span>
+                              <span className="numeral">{versionLabel}</span>
                             </>
                           )}
                           <span aria-hidden="true">·</span>
@@ -550,7 +562,8 @@ export function ReportsBoardPage({
             }
             action={{
               label: "Report",
-              onClick: () => onNewReport(newReportPreselect),
+              onClick: () =>
+                onNewReport(newReportPreselectModId, newReportPreselectSubject),
             }}
           />
         ) : (

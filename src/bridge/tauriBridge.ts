@@ -123,9 +123,10 @@ export const tauriBridge: Bridge = {
   reports: {
     list: (filter) => invoke<PagedBugReports>("list_bug_reports", { filter: filter ?? null }),
     counts: () => invoke<ReportCountsRecord>("get_report_counts").catch(() => ({})),
-    findSimilar: (modId, query, limit) =>
+    findSimilar: (target, query, limit) =>
       invoke<SimilarBugReport[]>("find_similar_reports", {
-        modId,
+        subject: target.subject,
+        modId: target.subject === "mod" ? target.modId : null,
         query,
         limit: limit ?? null,
       }).catch(() => []),
@@ -135,6 +136,8 @@ export const tauriBridge: Bridge = {
       invoke<DraftAttachment[]>("remove_draft_attachment", { attachmentId }),
     clearDraftAttachments: () => invoke<void>("clear_draft_attachments"),
     prepareRecentLog: () => invoke<PreparedLogSummary>("prepare_recent_log"),
+    prepareLauncherLog: () => invoke<PreparedLogSummary>("prepare_launcher_log"),
+    launcherVersion: () => invoke<string>("get_launcher_version").catch(() => "0.1.0"),
     submit: (input) => invoke<SubmitBugReportResult>("submit_bug_report", { input }),
     meToo: (reportId) => invoke<MeTooResult>("me_too_report", { reportId }),
     flag: (reportId, reason) => invoke<FlagReportResult>("flag_report", { reportId, reason }),

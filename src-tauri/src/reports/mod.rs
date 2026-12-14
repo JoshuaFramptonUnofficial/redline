@@ -39,6 +39,7 @@ pub struct ReportsRuntime {
     next_id: AtomicU64,
     draft_attachments: Mutex<Vec<StagedDraftAttachment>>,
     staged_log: Mutex<Option<StagedLog>>,
+    staged_launcher_log: Mutex<Option<StagedLog>>,
     outbox_lock: tokio::sync::Mutex<()>,
 }
 
@@ -48,6 +49,7 @@ impl Default for ReportsRuntime {
             next_id: AtomicU64::new(1),
             draft_attachments: Mutex::new(Vec::new()),
             staged_log: Mutex::new(None),
+            staged_launcher_log: Mutex::new(None),
             outbox_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -82,7 +84,7 @@ impl ReportsRuntime {
         Ok(guard.iter().map(StagedDraftAttachment::to_public).collect())
     }
 
-    /// Clears all staged draft attachments and any staged log from memory.
+    /// Clears all staged draft attachments and any staged logs from memory.
     pub fn clear_draft_attachments(&self) -> Result<(), String> {
         {
             let mut guard = self
@@ -98,10 +100,17 @@ impl ReportsRuntime {
                 .map_err(|_| "Staged log state lock failed.".to_string())?;
             *log_guard = None;
         }
+        {
+            let mut launcher_guard = self
+                .staged_launcher_log
+                .lock()
+                .map_err(|_| "Staged launcher log state lock failed.".to_string())?;
+            *launcher_guard = None;
+        }
         Ok(())
     }
 
-    /// Stores a newly prepared scrubbed log in memory.
+    /// Stores a newly prepared scrubbed game log in memory.
     pub(crate) fn set_staged_log(&self, log: Option<StagedLog>) -> Result<(), String> {
         let mut guard = self
             .staged_log
@@ -111,14 +120,25 @@ impl ReportsRuntime {
         Ok(())
     }
 
-    /// Copies the requested staged attachments and optional staged log into
+    /// Stores a newly prepared scrubbed launcher log (`redline.log`) in memory.
+    pub(crate) fn set_staged_launcher_log(&self, log: Option<StagedLog>) -> Result<(), String> {
+        let mut guard = self
+            .staged_launcher_log
+            .lock()
+            .map_err(|_| "Staged launcher log state lock failed.".to_string())?;
+        *guard = log;
+        Ok(())
+    }
+
+    /// Copies the requested staged attachments and optional staged logs into
     /// multipart upload parts without removing them from memory (so a failed or
     /// Turnstile-challenged submission keeps the user's draft intact).
     pub(crate) fn snapshot_upload_files(
         &self,
         attachment_ids: &[String],
         attach_log: bool,
-    ) -> Result<(Vec<MultipartFile>, bool), String> {
+        attach_launcher_log: bool,
+    ) -> Result<(Vec<MultipartFile>, bool, bool), String> {
         let mut files = Vec::new();
         {
             let guard = self
@@ -154,15 +174,33 @@ impl ReportsRuntime {
             }
         }
 
-        Ok((files, has_log))
+        let mut has_launcher_log = false;
+        if attach_launcher_log {
+            let guard = self
+                .staged_launcher_log
+                .lock()
+                .map_err(|_| "Staged launcher log state lock failed.".to_string())?;
+            if let Some(log) = guard.as_ref() {
+                files.push(MultipartFile {
+                    field_name: "launcherLog".to_string(),
+                    file_name: log.file_name.clone(),
+                    content_type: "text/plain; charset=utf-8".to_string(),
+                    bytes: log.bytes.clone(),
+                });
+                has_launcher_log = true;
+            }
+        }
+
+        Ok((files, has_log, has_launcher_log))
     }
 
-    /// Removes consumed draft attachments (and staged log when attached) once a
+    /// Removes consumed draft attachments (and staged logs when attached) once a
     /// report has been accepted by the server or safely queued in the outbox.
     pub(crate) fn consume_draft_items(
         &self,
         attachment_ids: &[String],
         consumed_log: bool,
+        consumed_launcher_log: bool,
     ) -> Result<(), String> {
         if !attachment_ids.is_empty() {
             let mut guard = self
@@ -178,11 +216,35 @@ impl ReportsRuntime {
                 .map_err(|_| "Staged log state lock failed.".to_string())?;
             *guard = None;
         }
+        if consumed_launcher_log {
+            let mut guard = self
+                .staged_launcher_log
+                .lock()
+                .map_err(|_| "Staged launcher log state lock failed.".to_string())?;
+            *guard = None;
+        }
         Ok(())
     }
 
     pub(crate) async fn lock_outbox(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.outbox_lock.lock().await
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportSubject {
+    #[default]
+    Mod,
+    Launcher,
+}
+
+impl ReportSubject {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mod => "mod",
+            Self::Launcher => "launcher",
+        }
     }
 }
 
@@ -260,9 +322,16 @@ pub struct PublicReportAttachment {
 #[serde(rename_all = "camelCase")]
 pub struct BugReport {
     pub id: String,
-    pub mod_id: String,
+    #[serde(default)]
+    pub subject: ReportSubject,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
+    #[serde(default)]
     pub version: Option<String>,
-    pub game_build: u64,
+    #[serde(default)]
+    pub game_build: Option<u64>,
     pub title: String,
     pub description: String,
     pub steps: String,
@@ -312,6 +381,8 @@ pub struct SimilarBugReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListReportsFilter {
+    #[serde(default)]
+    pub subject: Option<ReportSubject>,
     #[serde(default)]
     pub mod_id: Option<String>,
     #[serde(default)]
@@ -372,10 +443,16 @@ pub struct PreparedLogSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitBugReportInput {
-    pub mod_id: String,
+    #[serde(default)]
+    pub subject: ReportSubject,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
-    pub game_build: u64,
+    #[serde(default)]
+    pub game_build: Option<u64>,
     pub title: String,
     pub description: String,
     #[serde(default)]
@@ -388,6 +465,8 @@ pub struct SubmitBugReportInput {
     pub attachment_ids: Vec<String>,
     #[serde(default)]
     pub attach_log: bool,
+    #[serde(default)]
+    pub attach_launcher_log: bool,
     #[serde(default)]
     pub turnstile_token: Option<String>,
 }
@@ -468,9 +547,15 @@ pub enum SaveAttachmentResult {
 #[serde(rename_all = "camelCase")]
 pub struct QueuedBugReport {
     pub queue_id: String,
-    pub mod_id: String,
+    #[serde(default)]
+    pub subject: ReportSubject,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
     pub version: Option<String>,
-    pub game_build: u64,
+    #[serde(default)]
+    pub game_build: Option<u64>,
     pub title: String,
     pub description: String,
     pub steps: String,
@@ -478,6 +563,8 @@ pub struct QueuedBugReport {
     pub not_working_on_build: bool,
     pub attachment_count: u32,
     pub has_log: bool,
+    #[serde(default)]
+    pub has_launcher_log: bool,
     pub created_at: String,
     pub last_error: Option<String>,
     pub needs_verification: bool,
@@ -628,6 +715,71 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Normalizes and validates `SubmitBugReportInput` against the D19 wire contract:
+/// - `Mod`: requires valid `mod_id` and positive `game_build`; forbids `launcher_version`.
+/// - `Launcher`: forbids `mod_id`, forces `not_working_on_build = false`, fills
+///   `launcher_version` from `Cargo.toml` when unset (1..=32 chars), and allows
+///   optional positive `game_build`.
+pub fn normalize_and_validate_submit_input(
+    mut input: SubmitBugReportInput,
+) -> Result<SubmitBugReportInput, String> {
+    let trimmed_mod = input
+        .mod_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    let trimmed_launcher_version = input
+        .launcher_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+
+    match input.subject {
+        ReportSubject::Mod => {
+            if trimmed_launcher_version.is_some() {
+                return Err("A mod report cannot include a launcher version.".to_string());
+            }
+            let Some(mod_id) = trimmed_mod else {
+                return Err("Choose a valid mod before sending your report.".to_string());
+            };
+            if !crate::catalogue::is_valid_mod_id(&mod_id) {
+                return Err("Choose a valid mod before sending your report.".to_string());
+            }
+            let Some(build) = input.game_build.filter(|&b| b > 0) else {
+                return Err(
+                    "Enter a valid game build number before sending your report.".to_string(),
+                );
+            };
+            input.mod_id = Some(mod_id);
+            input.launcher_version = None;
+            input.game_build = Some(build);
+        }
+        ReportSubject::Launcher => {
+            if trimmed_mod.is_some() {
+                return Err("A Redline report cannot name a mod.".to_string());
+            }
+            let launcher_version = trimmed_launcher_version
+                .unwrap_or_else(|| crate::logging::LAUNCHER_VERSION.to_string());
+            if launcher_version.is_empty() || launcher_version.len() > 32 {
+                return Err("Launcher version must be 1 to 32 characters.".to_string());
+            }
+            if let Some(0) = input.game_build {
+                return Err(
+                    "Enter a valid game build number before sending your report.".to_string(),
+                );
+            }
+            input.mod_id = None;
+            input.version = None;
+            input.launcher_version = Some(launcher_version);
+            input.not_working_on_build = false;
+        }
+    }
+
+    Ok(input)
+}
+
 /// Submits a bug report to the API, recording its server ID on success or
 /// durably queueing it in `<state_dir>/outbox/` when the server is unreachable.
 pub async fn submit_bug_report_with_outbox(
@@ -637,15 +789,21 @@ pub async fn submit_bug_report_with_outbox(
     runtime: &ReportsRuntime,
     input: SubmitBugReportInput,
 ) -> Result<SubmitBugReportResult, String> {
-    if !crate::catalogue::is_valid_mod_id(&input.mod_id) {
-        return Ok(SubmitBugReportResult::Failed {
-            message: "Choose a valid mod before sending your report.".to_string(),
-            request_id: None,
-        });
-    }
+    let input = match normalize_and_validate_submit_input(input) {
+        Ok(normalized) => normalized,
+        Err(message) => {
+            return Ok(SubmitBugReportResult::Failed {
+                message,
+                request_id: None,
+            });
+        }
+    };
 
-    let (files, has_log) =
-        runtime.snapshot_upload_files(&input.attachment_ids, input.attach_log)?;
+    let (files, has_log, has_launcher_log) = runtime.snapshot_upload_files(
+        &input.attachment_ids,
+        input.attach_log,
+        input.attach_launcher_log,
+    )?;
 
     match api::send_bug_report(api_base, policy, &input, &files).await {
         api::ApiSubmitReportOutcome::Submitted {
@@ -656,12 +814,14 @@ pub async fn submit_bug_report_with_outbox(
             let mut saved = state::load_state(state_dir);
             saved.record_my_report_id(&id);
             let _ = state::save_state(state_dir, &saved);
-            let _ = runtime.consume_draft_items(&input.attachment_ids, has_log);
+            let _ = runtime.consume_draft_items(&input.attachment_ids, has_log, has_launcher_log);
             cache::upsert_reports(
                 state_dir,
                 &[BugReport {
                     id: id.clone(),
+                    subject: input.subject,
                     mod_id: input.mod_id.clone(),
+                    launcher_version: input.launcher_version.clone(),
                     version: input.version.clone(),
                     game_build: input.game_build,
                     title: input.title.clone(),
@@ -707,9 +867,20 @@ pub async fn submit_bug_report_with_outbox(
         api::ApiSubmitReportOutcome::Unreachable(_) => {
             let _guard = runtime.lock_outbox().await;
             let now_iso = current_iso_timestamp();
-            match outbox::enqueue_bug_report(state_dir, &input, &files, has_log, now_iso) {
+            match outbox::enqueue_bug_report(
+                state_dir,
+                &input,
+                &files,
+                has_log,
+                has_launcher_log,
+                now_iso,
+            ) {
                 Ok(queued) => {
-                    let _ = runtime.consume_draft_items(&input.attachment_ids, has_log);
+                    let _ = runtime.consume_draft_items(
+                        &input.attachment_ids,
+                        has_log,
+                        has_launcher_log,
+                    );
                     Ok(SubmitBugReportResult::Queued {
                         queue_id: queued.queue_id,
                         created_at: queued.created_at,

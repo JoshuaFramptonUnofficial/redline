@@ -6,6 +6,7 @@
 
 pub mod catalogue;
 pub mod game;
+pub mod logging;
 pub mod mods;
 pub mod reports;
 pub mod state;
@@ -192,24 +193,52 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
     match catalogue::fetch::fetch_and_cache_catalogue(&api_base, policy, &dir, &keys, now_secs)
         .await
     {
-        catalogue::fetch::FetchCatalogueOutcome::Live(cached) => CatalogueStatus::Verified {
-            catalogue: cached.catalogue,
-            stale: cached.stale,
-            expired_for_downloads: cached.expired_for_downloads,
-            offline: false,
-            source: CatalogueSource::Live,
-        },
-        catalogue::fetch::FetchCatalogueOutcome::NotModified(cached) => CatalogueStatus::Verified {
-            catalogue: cached.catalogue,
-            stale: cached.stale,
-            expired_for_downloads: cached.expired_for_downloads,
-            offline: false,
-            source: CatalogueSource::Live,
-        },
-        catalogue::fetch::FetchCatalogueOutcome::Unreachable(_) => {
+        catalogue::fetch::FetchCatalogueOutcome::Live(cached) => {
+            let number = cached.catalogue.number.to_string();
+            logging::log_event(
+                &dir,
+                "catalogue_refresh",
+                &[("outcome", "live"), ("number", &number)],
+            );
+            CatalogueStatus::Verified {
+                catalogue: cached.catalogue,
+                stale: cached.stale,
+                expired_for_downloads: cached.expired_for_downloads,
+                offline: false,
+                source: CatalogueSource::Live,
+            }
+        }
+        catalogue::fetch::FetchCatalogueOutcome::NotModified(cached) => {
+            let number = cached.catalogue.number.to_string();
+            logging::log_event(
+                &dir,
+                "catalogue_refresh",
+                &[("outcome", "not_modified"), ("number", &number)],
+            );
+            CatalogueStatus::Verified {
+                catalogue: cached.catalogue,
+                stale: cached.stale,
+                expired_for_downloads: cached.expired_for_downloads,
+                offline: false,
+                source: CatalogueSource::Live,
+            }
+        }
+        catalogue::fetch::FetchCatalogueOutcome::Unreachable(reason) => {
+            logging::log_error(
+                &dir,
+                "catalogue_refresh",
+                &[("outcome", "offline")],
+                &reason,
+            );
             fallback_catalogue_status(&dir, true)
         }
         catalogue::fetch::FetchCatalogueOutcome::Rejected(reason) => {
+            logging::log_error(
+                &dir,
+                "catalogue_refresh",
+                &[("outcome", "rejected")],
+                &reason,
+            );
             CatalogueStatus::Failed { reason }
         }
     }
@@ -515,13 +544,47 @@ fn set_mod_enabled(
 ) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
-    mods::set_mod_enabled_in_dir(
+    let enabled_str = if enabled { "true" } else { "false" };
+    let res = mods::set_mod_enabled_in_dir(
         &data_dir,
         &dir,
         &mod_id,
         enabled,
         mods::process::is_game_running(),
-    )
+    );
+    match &res {
+        Ok(mods::ModActionResult::Ok { .. }) => logging::log_event(
+            &dir,
+            "switch",
+            &[
+                ("mod", &mod_id),
+                ("enabled", enabled_str),
+                ("outcome", "ok"),
+            ],
+        ),
+        Ok(mods::ModActionResult::GameRunning { .. }) => logging::log_event(
+            &dir,
+            "switch",
+            &[
+                ("mod", &mod_id),
+                ("enabled", enabled_str),
+                ("outcome", "game_running"),
+            ],
+        ),
+        Ok(mods::ModActionResult::Error { reason, .. }) => logging::log_error(
+            &dir,
+            "switch",
+            &[("mod", &mod_id), ("enabled", enabled_str)],
+            reason,
+        ),
+        Err(reason) => logging::log_error(
+            &dir,
+            "switch",
+            &[("mod", &mod_id), ("enabled", enabled_str)],
+            reason,
+        ),
+    }
+    res
 }
 
 /// Switches multiple installed mods on or off in one atomic `WotWMods\profile.json` write.
@@ -533,13 +596,48 @@ fn set_mods_enabled(
 ) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
-    mods::set_mods_enabled_in_dir(
+    let enabled_str = if enabled { "true" } else { "false" };
+    let count_str = mod_ids.len().to_string();
+    let res = mods::set_mods_enabled_in_dir(
         &data_dir,
         &dir,
         &mod_ids,
         enabled,
         mods::process::is_game_running(),
-    )
+    );
+    match &res {
+        Ok(mods::ModActionResult::Ok { .. }) => logging::log_event(
+            &dir,
+            "switch",
+            &[
+                ("count", &count_str),
+                ("enabled", enabled_str),
+                ("outcome", "ok"),
+            ],
+        ),
+        Ok(mods::ModActionResult::GameRunning { .. }) => logging::log_event(
+            &dir,
+            "switch",
+            &[
+                ("count", &count_str),
+                ("enabled", enabled_str),
+                ("outcome", "game_running"),
+            ],
+        ),
+        Ok(mods::ModActionResult::Error { reason, .. }) => logging::log_error(
+            &dir,
+            "switch",
+            &[("count", &count_str), ("enabled", enabled_str)],
+            reason,
+        ),
+        Err(reason) => logging::log_error(
+            &dir,
+            "switch",
+            &[("count", &count_str), ("enabled", enabled_str)],
+            reason,
+        ),
+    }
+    res
 }
 
 /// Downloads, verifies, optionally Defender-scans, and installs a mod from the verified catalogue.
@@ -558,9 +656,15 @@ async fn install_mod(
     let data_dir = mods::resolve_default_data_dir()?;
     let saved = state::load_state(&dir);
 
+    let was_installed = mods::build_installed_snapshot(&data_dir, &saved, false)
+        .ok()
+        .is_some_and(|snap| snap.mods.iter().any(|item| item.id == mod_id));
+    let action_name = if was_installed { "update" } else { "install" };
+
     let (_slot_guard, cancel_flag) = match mods_runtime.acquire_install(&mod_id) {
         Ok(pair) => pair,
         Err(reason) => {
+            logging::log_error(&dir, action_name, &[("mod", &mod_id)], &reason);
             let snapshot = mods::build_installed_snapshot(
                 &data_dir,
                 &saved,
@@ -573,6 +677,7 @@ async fn install_mod(
     let catalogue = match load_verified_catalogue(&dir) {
         Ok(catalogue) => catalogue,
         Err(reason) => {
+            logging::log_error(&dir, action_name, &[("mod", &mod_id)], &reason);
             let snapshot = mods::build_installed_snapshot(
                 &data_dir,
                 &saved,
@@ -620,7 +725,18 @@ async fn install_mod(
             defender_notice,
         } => {
             if let Some(installed) = snapshot.mods.iter().find(|item| item.id == mod_id) {
+                logging::log_event(
+                    &dir,
+                    action_name,
+                    &[
+                        ("mod", &mod_id),
+                        ("version", &installed.version),
+                        ("outcome", "ok"),
+                    ],
+                );
                 spawn_report_verified_download(mod_id.clone(), installed.version.clone());
+            } else {
+                logging::log_event(&dir, action_name, &[("mod", &mod_id), ("outcome", "ok")]);
             }
             Ok(mods::InstallModResult::Installed {
                 snapshot,
@@ -629,12 +745,23 @@ async fn install_mod(
             })
         }
         mods::installer::InstallPipelineOutcome::GameRunning => {
+            logging::log_event(
+                &dir,
+                action_name,
+                &[("mod", &mod_id), ("outcome", "game_running")],
+            );
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
         mods::installer::InstallPipelineOutcome::Cancelled => {
+            logging::log_event(
+                &dir,
+                action_name,
+                &[("mod", &mod_id), ("outcome", "cancelled")],
+            );
             Ok(mods::InstallModResult::Cancelled { snapshot })
         }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
+            logging::log_error(&dir, action_name, &[("mod", &mod_id)], &reason);
             Ok(mods::InstallModResult::Failed { reason, snapshot })
         }
     }
@@ -723,6 +850,12 @@ async fn install_pack(
             scanned,
             defender_notice,
         } => {
+            let parts_str = part_ids.len().to_string();
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("parts", &parts_str), ("outcome", "ok")],
+            );
             for part_id in &part_ids {
                 if let Some(installed) = snapshot.mods.iter().find(|item| item.id == *part_id) {
                     spawn_report_verified_download(part_id.clone(), installed.version.clone());
@@ -735,12 +868,23 @@ async fn install_pack(
             })
         }
         mods::installer::InstallPipelineOutcome::GameRunning => {
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("outcome", "game_running")],
+            );
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
         mods::installer::InstallPipelineOutcome::Cancelled => {
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("outcome", "cancelled")],
+            );
             Ok(mods::InstallModResult::Cancelled { snapshot })
         }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
+            logging::log_error(&dir, "install_pack", &[("pack", &pack_id)], &reason);
             Ok(mods::InstallModResult::Failed { reason, snapshot })
         }
     }
@@ -764,7 +908,22 @@ fn cancel_install(
 fn remove_mod(mod_id: String, app: tauri::AppHandle) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
-    mods::remove_mod_in_dir(&data_dir, &dir, &mod_id, mods::process::is_game_running())
+    let res = mods::remove_mod_in_dir(&data_dir, &dir, &mod_id, mods::process::is_game_running());
+    match &res {
+        Ok(mods::ModActionResult::Ok { .. }) => {
+            logging::log_event(&dir, "remove", &[("mod", &mod_id), ("outcome", "ok")])
+        }
+        Ok(mods::ModActionResult::GameRunning { .. }) => logging::log_event(
+            &dir,
+            "remove",
+            &[("mod", &mod_id), ("outcome", "game_running")],
+        ),
+        Ok(mods::ModActionResult::Error { reason, .. }) => {
+            logging::log_error(&dir, "remove", &[("mod", &mod_id)], reason)
+        }
+        Err(reason) => logging::log_error(&dir, "remove", &[("mod", &mod_id)], reason),
+    }
+    res
 }
 
 /// Disables multiple installed mods in `profile.json` and deletes them from `Mods\`.
@@ -775,7 +934,23 @@ fn remove_mods(
 ) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
-    mods::remove_mods_in_dir(&data_dir, &dir, &mod_ids, mods::process::is_game_running())
+    let count_str = mod_ids.len().to_string();
+    let res = mods::remove_mods_in_dir(&data_dir, &dir, &mod_ids, mods::process::is_game_running());
+    match &res {
+        Ok(mods::ModActionResult::Ok { .. }) => {
+            logging::log_event(&dir, "remove", &[("count", &count_str), ("outcome", "ok")])
+        }
+        Ok(mods::ModActionResult::GameRunning { .. }) => logging::log_event(
+            &dir,
+            "remove",
+            &[("count", &count_str), ("outcome", "game_running")],
+        ),
+        Ok(mods::ModActionResult::Error { reason, .. }) => {
+            logging::log_error(&dir, "remove", &[("count", &count_str)], reason)
+        }
+        Err(reason) => logging::log_error(&dir, "remove", &[("count", &count_str)], reason),
+    }
+    res
 }
 
 /// Opens the game's user `Mods\` folder in Windows Explorer. Takes no arguments (F13).
@@ -797,7 +972,11 @@ async fn close_game() -> Result<mods::CloseGameResult, String> {
 fn launch_game(app: tauri::AppHandle) -> Result<(), String> {
     let dir = state_dir(&app)?;
     let saved = state::load_state(&dir);
-    mods::launch_steam_game(&saved)
+    let res = mods::launch_steam_game(&saved);
+    if let Err(reason) = &res {
+        logging::log_error(&dir, "launch_game", &[], reason);
+    }
+    res
 }
 
 /// Returns whether the player has answered the Defender prompt and whether scanning is on.
@@ -910,15 +1089,25 @@ async fn get_report_counts() -> reports::ReportCountsRecord {
     reports::api::fetch_report_counts(&api_base, policy).await
 }
 
-/// Searches similar open/known bug reports for `mod_id` (`GET /reports/:modId/similar`).
+/// Searches similar open/known bug reports for a mod (`GET /reports/:modId/similar`)
+/// or Redline (`GET /reports/redline/similar`).
 #[tauri::command]
 async fn find_similar_reports(
-    mod_id: String,
+    subject: Option<reports::ReportSubject>,
+    mod_id: Option<String>,
     query: String,
     limit: Option<u32>,
 ) -> Vec<reports::SimilarBugReport> {
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    reports::api::find_similar_reports(&api_base, policy, &mod_id, &query, limit).await
+    reports::api::find_similar_reports(
+        &api_base,
+        policy,
+        subject.unwrap_or(reports::ReportSubject::Mod),
+        mod_id.as_deref(),
+        &query,
+        limit,
+    )
+    .await
 }
 
 /// Fetches live statuses for bug reports submitted from this PC and merges locally
@@ -1006,6 +1195,24 @@ fn prepare_recent_log(
     reports::scrub::prepare_recent_log_in_dir(&data_dir, &reports_runtime)
 }
 
+/// Reads Redline's rotating launcher log (`%APPDATA%\Redline\logs\redline.log`),
+/// scrubs it with the report PII scrubber, stages the scrubbed bytes in Rust memory,
+/// and returns a capped preview summary (D19). Takes no paths (F13).
+#[tauri::command]
+fn prepare_launcher_log(
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::PreparedLogSummary, String> {
+    let dir = state_dir(&app)?;
+    logging::read_launcher_log_for_report(&dir, &reports_runtime)
+}
+
+/// Returns the current Redline launcher version from `Cargo.toml`.
+#[tauri::command]
+fn get_launcher_version() -> String {
+    logging::LAUNCHER_VERSION.to_string()
+}
+
 /// Submits an anonymous bug report (or durably queues it offline if unreachable).
 #[tauri::command]
 async fn submit_bug_report(
@@ -1015,7 +1222,45 @@ async fn submit_bug_report(
 ) -> Result<reports::SubmitBugReportResult, String> {
     let dir = state_dir(&app)?;
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    reports::submit_bug_report_with_outbox(&dir, &api_base, policy, &reports_runtime, input).await
+    let subject_str = input.subject.as_str();
+    let mod_ref = input.mod_id.clone();
+    let res =
+        reports::submit_bug_report_with_outbox(&dir, &api_base, policy, &reports_runtime, input)
+            .await;
+    // Log only subject/id/outcome — never report title, description, steps, or handles (D19).
+    let mut base_fields: Vec<(&str, &str)> = vec![("subject", subject_str)];
+    if let Some(mod_id) = mod_ref.as_deref()
+        && !mod_id.is_empty()
+    {
+        base_fields.push(("mod", mod_id));
+    }
+    match &res {
+        Ok(reports::SubmitBugReportResult::Submitted { id, .. }) => {
+            base_fields.push(("id", id));
+            base_fields.push(("outcome", "submitted"));
+            logging::log_event(&dir, "report_submit", &base_fields);
+        }
+        Ok(reports::SubmitBugReportResult::Queued { queue_id, .. }) => {
+            base_fields.push(("queue_id", queue_id));
+            base_fields.push(("outcome", "queued"));
+            logging::log_event(&dir, "report_submit", &base_fields);
+        }
+        Ok(reports::SubmitBugReportResult::TurnstileRequired { .. }) => {
+            base_fields.push(("outcome", "turnstile_required"));
+            logging::log_event(&dir, "report_submit", &base_fields);
+        }
+        Ok(reports::SubmitBugReportResult::RateLimited { .. }) => {
+            base_fields.push(("outcome", "rate_limited"));
+            logging::log_event(&dir, "report_submit", &base_fields);
+        }
+        Ok(reports::SubmitBugReportResult::Failed { message, .. }) => {
+            logging::log_error(&dir, "report_submit", &base_fields, message);
+        }
+        Err(reason) => {
+            logging::log_error(&dir, "report_submit", &base_fields, reason);
+        }
+    }
+    res
 }
 
 /// Records "Me too" on a bug report and persists the report ID in local `state.json`.
@@ -1113,7 +1358,20 @@ async fn flush_queued_submissions(
     let dir = state_dir(&app)?;
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     let _guard = reports_runtime.lock_outbox().await;
-    Ok(reports::outbox::flush_outbox(&dir, &api_base, policy).await)
+    let res = reports::outbox::flush_outbox(&dir, &api_base, policy).await;
+    if res.sent_reports > 0 || res.sent_support > 0 {
+        let sent_reports = res.sent_reports.to_string();
+        let sent_support = res.sent_support.to_string();
+        logging::log_event(
+            &dir,
+            "outbox_flush",
+            &[
+                ("sent_reports", &sent_reports),
+                ("sent_support", &sent_support),
+            ],
+        );
+    }
+    Ok(res)
 }
 
 /// Cancels a queued offline bug report or support request and removes its blobs.
@@ -1156,6 +1414,9 @@ pub fn run() {
         .manage(mods::ModsRuntime::default())
         .manage(reports::ReportsRuntime::default())
         .setup(|app| {
+            if let Ok(dir) = state_dir(app.handle()) {
+                logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
+            }
             window::create(app)?;
             Ok(())
         });
@@ -1197,6 +1458,8 @@ pub fn run() {
         remove_draft_attachment,
         clear_draft_attachments,
         prepare_recent_log,
+        prepare_launcher_log,
+        get_launcher_version,
         submit_bug_report,
         me_too_report,
         flag_report,
@@ -1244,6 +1507,8 @@ pub fn run() {
         remove_draft_attachment,
         clear_draft_attachments,
         prepare_recent_log,
+        prepare_launcher_log,
+        get_launcher_version,
         submit_bug_report,
         me_too_report,
         flag_report,

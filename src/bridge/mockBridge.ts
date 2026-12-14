@@ -34,6 +34,7 @@ import type {
   SetupBridge,
   SetupSnapshot,
   SimilarBugReport,
+  SimilarReportsTarget,
   SubmitBugReportInput,
   SubmitBugReportResult,
   SubmitSupportInput,
@@ -468,8 +469,43 @@ function normalizeQueryTokens(text: string): string[] {
   return [...new Set(cleaned.split(" ").filter((token) => token.length >= 2))];
 }
 
-function createMockReportsAndSupport(): { reports: ReportsBridge; support: SupportBridge } {
-  const reportsList: BugReport[] = [];
+const MOCK_LAUNCHER_VERSION = "0.1.0";
+
+const MOCK_PREVIEW_SEED_REPORTS: BugReport[] = [
+  {
+    id: "mock-redline-1",
+    subject: "launcher",
+    modId: null,
+    launcherVersion: MOCK_LAUNCHER_VERSION,
+    version: null,
+    gameBuild: 27174492,
+    title: "Maximised window overlaps the taskbar slightly",
+    description:
+      "When clicking the maximise button on a 1080p display, the bottom edge sits a couple of pixels under the taskbar.",
+    steps: "1. Open Redline\n2. Click Maximise in the title bar",
+    reporterDiscord: null,
+    status: "open",
+    knownKind: null,
+    fixedInVersion: null,
+    isGameBug: false,
+    notWorkingOnBuild: false,
+    creatorReply: null,
+    creatorReplyAt: null,
+    meTooCount: 2,
+    createdAt: "2026-12-14T15:00:00Z",
+    updatedAt: "2026-12-14T15:00:00Z",
+    attachments: [],
+  },
+];
+
+function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
+  reports: ReportsBridge;
+  support: SupportBridge;
+} {
+  const reportsList: BugReport[] = seedReports.map((report) => ({
+    ...report,
+    attachments: report.attachments.map((att) => ({ ...att })),
+  }));
   const myReportIds: string[] = [];
   const meTooIds = new Set<string>();
   const flaggedIds = new Set<string>();
@@ -509,7 +545,9 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
       const nowIso = new Date().toISOString();
       reportsList.unshift({
         id,
+        subject: queued.subject,
         modId: queued.modId,
+        launcherVersion: queued.launcherVersion,
         version: queued.version,
         gameBuild: queued.gameBuild,
         title: queued.title,
@@ -556,9 +594,19 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
 
       let items = reportsList.filter((report) => {
         if (!includeGameBugs && report.isGameBug) return false;
-        if (filter?.modId && report.modId !== filter.modId) return false;
+        if (filter?.subject && report.subject !== filter.subject) return false;
+        if (filter?.modId && (report.subject !== "mod" || report.modId !== filter.modId)) {
+          return false;
+        }
         if (!filter?.modId && filter?.modIds) {
-          if (filter.modIds.length === 0 || !filter.modIds.includes(report.modId)) return false;
+          if (
+            filter.modIds.length === 0 ||
+            report.subject !== "mod" ||
+            report.modId === null ||
+            !filter.modIds.includes(report.modId)
+          ) {
+            return false;
+          }
         }
         if (filter?.status && report.status !== filter.status) return false;
         return true;
@@ -588,6 +636,7 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
       const counts: ReportCountsRecord = {};
       for (const report of reportsList) {
         if (report.isGameBug) continue;
+        if (report.subject !== "mod" || !report.modId) continue;
         if (report.status === "open" || report.status === "known") {
           counts[report.modId] = (counts[report.modId] ?? 0) + 1;
         }
@@ -596,7 +645,7 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
     },
 
     async findSimilar(
-      modId: string,
+      target: SimilarReportsTarget,
       query: string,
       limit = 5,
     ): Promise<SimilarBugReport[]> {
@@ -609,7 +658,11 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
       const scored: Array<{ score: number; report: BugReport }> = [];
 
       for (const report of reportsList) {
-        if (report.modId !== modId) continue;
+        if (target.subject === "launcher") {
+          if (report.subject !== "launcher") continue;
+        } else {
+          if (report.subject !== "mod" || report.modId !== target.modId) continue;
+        }
         if (report.status !== "open" && report.status !== "known") continue;
         const normTitle = report.title.toLowerCase();
         const normDesc = report.description.toLowerCase();
@@ -721,11 +774,55 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
       };
     },
 
+    async prepareLauncherLog(): Promise<PreparedLogSummary> {
+      const previewText =
+        `2026-12-14T17:30:00Z [INFO] action=startup version=${MOCK_LAUNCHER_VERSION}\n` +
+        "2026-12-14T17:30:02Z [INFO] action=catalogue_refresh outcome=live number=3\n";
+      return {
+        available: true,
+        fileName: "redline.log",
+        sizeBytes: previewText.length,
+        lineCount: 2,
+        truncated: false,
+        redactions: { usernames: 0, steamIds: 0, emails: 0, ips: 0 },
+        previewText,
+      };
+    },
+
+    async launcherVersion(): Promise<string> {
+      return MOCK_LAUNCHER_VERSION;
+    },
+
     async submit(input: SubmitBugReportInput): Promise<SubmitBugReportResult> {
       const title = input.title.trim();
       const description = input.description.trim();
-      if (!input.modId.trim()) {
-        return { outcome: "failed", message: "Choose a mod before sending.", requestId: null };
+      const subject = input.subject ?? "mod";
+      if (subject === "mod") {
+        if (!input.modId?.trim()) {
+          return { outcome: "failed", message: "Choose a mod before sending.", requestId: null };
+        }
+        if (input.launcherVersion?.trim()) {
+          return {
+            outcome: "failed",
+            message: "A mod report cannot include a launcher version.",
+            requestId: null,
+          };
+        }
+        if (input.gameBuild === null || input.gameBuild <= 0) {
+          return {
+            outcome: "failed",
+            message: "Enter a valid game build number before sending.",
+            requestId: null,
+          };
+        }
+      } else {
+        if (input.modId?.trim()) {
+          return {
+            outcome: "failed",
+            message: "A Redline report cannot name a mod.",
+            requestId: null,
+          };
+        }
       }
       if (title.length < 5 || title.length > 160) {
         return {
@@ -775,8 +872,13 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
 
       reportsList.unshift({
         id,
-        modId: input.modId.trim(),
-        version: input.version?.trim() || null,
+        subject,
+        modId: subject === "mod" ? (input.modId?.trim() ?? null) : null,
+        launcherVersion:
+          subject === "launcher"
+            ? (input.launcherVersion?.trim() || MOCK_LAUNCHER_VERSION)
+            : null,
+        version: subject === "mod" ? (input.version?.trim() || null) : null,
         gameBuild: input.gameBuild,
         title,
         description,
@@ -786,7 +888,7 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
         knownKind: null,
         fixedInVersion: null,
         isGameBug: false,
-        notWorkingOnBuild: Boolean(input.notWorkingOnBuild),
+        notWorkingOnBuild: subject === "mod" ? Boolean(input.notWorkingOnBuild) : false,
         creatorReply: null,
         creatorReplyAt: null,
         meTooCount: 0,
@@ -878,8 +980,11 @@ function createMockReportsAndSupport(): { reports: ReportsBridge; support: Suppo
   return { reports, support };
 }
 
-export function createMockBridge(load: () => Promise<unknown>): Bridge {
-  const { reports, support } = createMockReportsAndSupport();
+export function createMockBridge(
+  load: () => Promise<unknown>,
+  options?: { seedReports?: readonly BugReport[] },
+): Bridge {
+  const { reports, support } = createMockReportsAndSupport(options?.seedReports);
 
   async function loadCatalogue(): Promise<CatalogueStatus> {
     let envelope: unknown;
@@ -929,4 +1034,6 @@ async function loadFixture(): Promise<unknown> {
   return response.json();
 }
 
-export const mockBridge: Bridge = createMockBridge(loadFixture);
+export const mockBridge: Bridge = createMockBridge(loadFixture, {
+  seedReports: MOCK_PREVIEW_SEED_REPORTS,
+});

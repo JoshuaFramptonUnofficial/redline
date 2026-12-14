@@ -17,7 +17,9 @@ import type {
   InstalledModInfo,
   PickAttachmentsResult,
   PreparedLogSummary,
+  ReportSubject,
   SimilarBugReport,
+  SimilarReportsTarget,
   SubmitBugReportInput,
   SubmitBugReportResult,
 } from "@/bridge/types";
@@ -39,11 +41,13 @@ import {
   MAX_DRAFT_CLIPS,
   MAX_DRAFT_IMAGES,
   NO_MOD_GAME_BUG_ID,
+  REDLINE_SUBJECT_ID,
   REPORT_DESCRIPTION_MAX,
   REPORT_DISCORD_MAX,
   REPORT_STEPS_MAX,
   REPORT_TITLE_MAX,
   buildModPickerOptions,
+  buildSubmitBugReportInput,
   copyTextToClipboard,
   formatBytes,
   formatCount,
@@ -52,6 +56,7 @@ import {
   formatRetryAfter,
   hasReportFormErrors,
   parseGameBuild,
+  resolveDefaultLogAttachments,
   resolveDefaultModVersion,
   resolveModTitle,
   totalRedactions,
@@ -63,19 +68,26 @@ export interface ReportFormPageProps {
   listings: CatalogueListing[];
   installedMods: InstalledModInfo[];
   gameBuild: number | null;
+  launcherVersion: string;
   initialModId: string | null;
+  initialSubject?: ReportSubject;
   onBack: () => void;
-  onFindSimilar: (modId: string, query: string) => Promise<SimilarBugReport[]>;
+  onFindSimilar: (
+    target: SimilarReportsTarget,
+    query: string,
+  ) => Promise<SimilarBugReport[]>;
   onOpenSimilarReport: (reportId: string) => void;
   onPickAttachments: (kind: "image" | "clip") => Promise<PickAttachmentsResult>;
   onRemoveDraftAttachment: (id: string) => Promise<DraftAttachment[]>;
   onClearDraftAttachments: () => Promise<void>;
   onPrepareRecentLog: () => Promise<PreparedLogSummary>;
+  onPrepareLauncherLog: () => Promise<PreparedLogSummary>;
   onSubmit: (input: SubmitBugReportInput) => Promise<SubmitBugReportResult>;
   onDone: (result: {
     outcome: "submitted" | "queued";
     id: string;
-    modId: string;
+    subject: ReportSubject;
+    modId: string | null;
   }) => void;
 }
 
@@ -88,7 +100,9 @@ export function ReportFormPage({
   listings,
   installedMods,
   gameBuild,
+  launcherVersion,
   initialModId,
+  initialSubject = "mod",
   onBack,
   onFindSimilar,
   onOpenSimilarReport,
@@ -96,30 +110,48 @@ export function ReportFormPage({
   onRemoveDraftAttachment,
   onClearDraftAttachments,
   onPrepareRecentLog,
+  onPrepareLauncherLog,
   onSubmit,
   onDone,
 }: ReportFormPageProps) {
+  const effectiveInitialSelection =
+    initialSubject === "launcher" ? REDLINE_SUBJECT_ID : initialModId;
+
   const modPickerOptions = useMemo<SelectOption[]>(() => {
     const base = buildModPickerOptions(listings, installedMods);
     if (
-      initialModId &&
-      initialModId !== NO_MOD_GAME_BUG_ID &&
-      !base.some((option) => option.id === initialModId)
+      effectiveInitialSelection &&
+      effectiveInitialSelection !== NO_MOD_GAME_BUG_ID &&
+      effectiveInitialSelection !== REDLINE_SUBJECT_ID &&
+      !base.some((option) => option.id === effectiveInitialSelection)
     ) {
       return [
-        { id: initialModId, label: resolveModTitle(initialModId, listings, installedMods) },
+        {
+          id: effectiveInitialSelection,
+          label: resolveModTitle(
+            effectiveInitialSelection,
+            listings,
+            installedMods,
+          ),
+        },
         ...base.map(({ id, label }) => ({ id, label })),
       ];
     }
     return base.map(({ id, label }) => ({ id, label }));
-  }, [listings, installedMods, initialModId]);
+  }, [listings, installedMods, effectiveInitialSelection]);
 
   const [selectedModId, setSelectedModId] = useState<string | null>(
-    initialModId,
+    effectiveInitialSelection,
   );
   const [version, setVersion] = useState<string>(() =>
-    initialModId && initialModId !== NO_MOD_GAME_BUG_ID
-      ? (resolveDefaultModVersion(initialModId, listings, installedMods) ?? "")
+    effectiveInitialSelection &&
+    effectiveInitialSelection !== NO_MOD_GAME_BUG_ID &&
+    effectiveInitialSelection !== REDLINE_SUBJECT_ID
+      ? (resolveDefaultModVersion(
+          effectiveInitialSelection,
+          listings,
+          installedMods,
+        ) ?? "")
       : "",
   );
   const [gameBuildInput, setGameBuildInput] = useState<string>(
@@ -145,20 +177,34 @@ export function ReportFormPage({
   const [attachLog, setAttachLog] = useState(false);
   const [showLogPreview, setShowLogPreview] = useState(false);
 
+  const [launcherLogSummary, setLauncherLogSummary] =
+    useState<PreparedLogSummary | null>(null);
+  const [launcherLogLoading, setLauncherLogLoading] = useState(true);
+  const [attachLauncherLog, setAttachLauncherLog] = useState(false);
+  const [showLauncherLogPreview, setShowLauncherLogPreview] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [submitNotice, setSubmitNotice] = useState<SubmitNotice | null>(null);
   const [copiedDiscord, setCopiedDiscord] = useState(false);
 
-  // Keep latest callbacks in refs so parent re-renders never cancel the similar-report
-  // debounce timer or re-run prepareRecentLog / overwrite the user's log checkbox.
+  const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
+  const isLauncher = selectedModId === REDLINE_SUBJECT_ID;
+  const currentSubject: ReportSubject = isLauncher ? "launcher" : "mod";
+
+  // Keep latest callbacks and subject in refs so parent re-renders never cancel the
+  // similar-report debounce timer or re-run log preparation.
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   const onPrepareRecentLogRef = useRef(onPrepareRecentLog);
   onPrepareRecentLogRef.current = onPrepareRecentLog;
+  const onPrepareLauncherLogRef = useRef(onPrepareLauncherLog);
+  onPrepareLauncherLogRef.current = onPrepareLauncherLog;
   const onFindSimilarRef = useRef(onFindSimilar);
   onFindSimilarRef.current = onFindSimilar;
-
-  const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
+  const currentSubjectRef = useRef<ReportSubject>(currentSubject);
+  currentSubjectRef.current = currentSubject;
+  const userTouchedGameLogRef = useRef(false);
+  const userTouchedLauncherLogRef = useRef(false);
 
   useEffect(() => {
     if (gameBuild !== null) {
@@ -213,21 +259,52 @@ export function ReportFormPage({
   useEffect(() => {
     let cancelled = false;
     setLogLoading(true);
+    setLauncherLogLoading(true);
 
     void onPrepareRecentLogRef
       .current()
       .then((summary) => {
         if (cancelled) return;
         setLogSummary(summary);
-        setAttachLog(summary.available);
+        if (!userTouchedGameLogRef.current) {
+          const defaults = resolveDefaultLogAttachments(
+            currentSubjectRef.current,
+            summary.available,
+            false,
+          );
+          setAttachLog(defaults.attachLog);
+        }
       })
       .catch(() => {
         if (cancelled) return;
         setLogSummary(null);
-        setAttachLog(false);
+        if (!userTouchedGameLogRef.current) setAttachLog(false);
       })
       .finally(() => {
         if (!cancelled) setLogLoading(false);
+      });
+
+    void onPrepareLauncherLogRef
+      .current()
+      .then((summary) => {
+        if (cancelled) return;
+        setLauncherLogSummary(summary);
+        if (!userTouchedLauncherLogRef.current) {
+          const defaults = resolveDefaultLogAttachments(
+            currentSubjectRef.current,
+            false,
+            summary.available,
+          );
+          setAttachLauncherLog(defaults.attachLauncherLog);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLauncherLogSummary(null);
+        if (!userTouchedLauncherLogRef.current) setAttachLauncherLog(false);
+      })
+      .finally(() => {
+        if (!cancelled) setLauncherLogLoading(false);
       });
 
     return () => {
@@ -243,13 +320,18 @@ export function ReportFormPage({
       return;
     }
 
+    const target: SimilarReportsTarget =
+      selectedModId === REDLINE_SUBJECT_ID
+        ? { subject: "launcher" }
+        : { subject: "mod", modId: selectedModId };
+
     const requestSeq = similarSeqRef.current + 1;
     similarSeqRef.current = requestSeq;
 
     const timer = window.setTimeout(() => {
       setSimilarLoading(true);
       void onFindSimilarRef
-        .current(selectedModId, trimmed)
+        .current(target, trimmed)
         .then((matches) => {
           if (similarSeqRef.current !== requestSeq) return;
           setSimilarReports(matches);
@@ -272,21 +354,44 @@ export function ReportFormPage({
   const clipCount = attachments.filter((att) => att.kind === "clip").length;
 
   function handleModChange(nextId: string) {
+    const prevSubject: ReportSubject =
+      selectedModId === REDLINE_SUBJECT_ID ? "launcher" : "mod";
+    const nextSubject: ReportSubject =
+      nextId === REDLINE_SUBJECT_ID ? "launcher" : "mod";
+
     setSelectedModId(nextId);
     setSubmitNotice(null);
-    setErrors((prev) => ({ ...prev, modId: undefined }));
+    setErrors((prev) => ({ ...prev, modId: undefined, gameBuild: undefined }));
 
     if (nextId === NO_MOD_GAME_BUG_ID) {
       setSimilarReports([]);
       return;
     }
 
-    const defaultVersion = resolveDefaultModVersion(
-      nextId,
-      listings,
-      installedMods,
-    );
-    setVersion(defaultVersion ?? "");
+    if (nextSubject === "launcher") {
+      setNotWorkingOnBuild(false);
+      setVersion("");
+    } else {
+      const defaultVersion = resolveDefaultModVersion(
+        nextId,
+        listings,
+        installedMods,
+      );
+      setVersion(defaultVersion ?? "");
+    }
+
+    // Switching between Redline and a mod applies D19's default log ticks.
+    if (prevSubject !== nextSubject || selectedModId === null) {
+      userTouchedGameLogRef.current = false;
+      userTouchedLauncherLogRef.current = false;
+      const defaults = resolveDefaultLogAttachments(
+        nextSubject,
+        Boolean(logSummary?.available),
+        Boolean(launcherLogSummary?.available),
+      );
+      setAttachLog(defaults.attachLog);
+      setAttachLauncherLog(defaults.attachLauncherLog);
+    }
   }
 
   async function handleCopyDiscordUrl() {
@@ -365,7 +470,7 @@ export function ReportFormPage({
     }
 
     const parsedBuild = parseGameBuild(gameBuildInput);
-    if (!selectedModId || parsedBuild === null) {
+    if (!selectedModId || (!isLauncher && parsedBuild === null)) {
       setSubmitNotice({
         title: "Check the required fields",
         detail: "Choose a mod and a valid game build number before sending.",
@@ -377,32 +482,45 @@ export function ReportFormPage({
     setSubmitNotice(null);
     setSubmitting(true);
 
-    const trimmedVersion = version.trim();
-    const trimmedDiscord = reporterDiscord.trim();
+    const payload = buildSubmitBugReportInput({
+      selectedModId,
+      version,
+      launcherVersion,
+      gameBuildInput,
+      title,
+      description,
+      steps,
+      reporterDiscord,
+      notWorkingOnBuild,
+      attachmentIds: attachments.map((att) => att.id),
+      attachLog: Boolean(logSummary?.available && attachLog),
+      attachLauncherLog: Boolean(
+        launcherLogSummary?.available && attachLauncherLog,
+      ),
+    });
 
     try {
-      const result = await onSubmit({
-        modId: selectedModId,
-        version: trimmedVersion.length > 0 ? trimmedVersion : null,
-        gameBuild: parsedBuild,
-        title: title.trim(),
-        description: description.trim(),
-        steps: steps.trim(),
-        reporterDiscord: trimmedDiscord.length > 0 ? trimmedDiscord : null,
-        notWorkingOnBuild,
-        attachmentIds: attachments.map((att) => att.id),
-        attachLog: Boolean(logSummary?.available && attachLog),
-      });
+      const result = await onSubmit(payload);
 
       if (result.outcome === "submitted") {
         await onClearDraftAttachments().catch(() => undefined);
-        onDone({ outcome: "submitted", id: result.id, modId: selectedModId });
+        onDone({
+          outcome: "submitted",
+          id: result.id,
+          subject: payload.subject,
+          modId: payload.modId,
+        });
         return;
       }
 
       if (result.outcome === "queued") {
         await onClearDraftAttachments().catch(() => undefined);
-        onDone({ outcome: "queued", id: result.queueId, modId: selectedModId });
+        onDone({
+          outcome: "queued",
+          id: result.queueId,
+          subject: payload.subject,
+          modId: payload.modId,
+        });
         return;
       }
 
@@ -453,6 +571,134 @@ export function ReportFormPage({
     ? totalRedactions(logSummary.redactions)
     : 0;
 
+  const launcherRedactionItems = launcherLogSummary
+    ? formatRedactionSummary(launcherLogSummary.redactions)
+    : [];
+  const launcherRedactionTotal = launcherLogSummary
+    ? totalRedactions(launcherLogSummary.redactions)
+    : 0;
+
+  function renderGameLogBlock() {
+    if (logLoading) {
+      return (
+        <p className="text-small text-second">Checking recent game log</p>
+      );
+    }
+    if (!logSummary?.available) {
+      return (
+        <p className="text-small text-second">
+          No recent game log found on this PC.
+        </p>
+      );
+    }
+    return (
+      <div className="flex flex-col gap-3 rounded-xl border border-line bg-raised p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TickBox
+            checked={attachLog}
+            onChange={(next) => {
+              userTouchedGameLogRef.current = true;
+              setAttachLog(next);
+            }}
+            label={`Attach game log (${logSummary.fileName ?? "Player.log"}, ${formatBytes(logSummary.sizeBytes)})`}
+          />
+          <Button
+            type="button"
+            variant="plain"
+            icon={showLogPreview ? ChevronUp : ChevronDown}
+            onClick={() => setShowLogPreview((prev) => !prev)}
+          >
+            Preview scrubbed log
+          </Button>
+        </div>
+
+        <p className="text-small text-second">
+          {isLauncher
+            ? "Private to the admin."
+            : "Private to the mod's creator and the admin."}
+          {logSummary.truncated ? " Trimmed to the latest 2 MB." : ""}
+        </p>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-small text-second">
+          <span className="inline-flex items-center gap-1.5 text-text">
+            <FileText className="size-3.5 text-second" aria-hidden="true" />
+            <span>Scrubbed ({redactionTotal}):</span>
+          </span>
+          {redactionItems.map((item) => (
+            <span key={item.key} className="numeral">
+              {item.label} ({item.count})
+            </span>
+          ))}
+        </div>
+
+        {showLogPreview && (
+          <pre className="max-h-64 overflow-y-auto rounded-lg border border-line bg-window p-3 font-mono text-small whitespace-pre-wrap break-all text-second">
+            {logSummary.previewText || "(Empty log)"}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
+  function renderLauncherLogBlock() {
+    if (launcherLogLoading) {
+      return <p className="text-small text-second">Checking Redline log</p>;
+    }
+    if (!launcherLogSummary?.available) {
+      return (
+        <p className="text-small text-second">
+          No Redline log found on this PC yet.
+        </p>
+      );
+    }
+    return (
+      <div className="flex flex-col gap-3 rounded-xl border border-line bg-raised p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TickBox
+            checked={attachLauncherLog}
+            onChange={(next) => {
+              userTouchedLauncherLogRef.current = true;
+              setAttachLauncherLog(next);
+            }}
+            label={`Attach Redline log (${launcherLogSummary.fileName ?? "redline.log"}, ${formatBytes(launcherLogSummary.sizeBytes)})`}
+          />
+          <Button
+            type="button"
+            variant="plain"
+            icon={showLauncherLogPreview ? ChevronUp : ChevronDown}
+            onClick={() => setShowLauncherLogPreview((prev) => !prev)}
+          >
+            Preview scrubbed log
+          </Button>
+        </div>
+
+        <p className="text-small text-second">
+          Private to the admin. Written without your profile path, addresses, or
+          report text.
+          {launcherLogSummary.truncated ? " Trimmed to the latest 2 MB." : ""}
+        </p>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-small text-second">
+          <span className="inline-flex items-center gap-1.5 text-text">
+            <FileText className="size-3.5 text-second" aria-hidden="true" />
+            <span>Scrubbed ({launcherRedactionTotal}):</span>
+          </span>
+          {launcherRedactionItems.map((item) => (
+            <span key={item.key} className="numeral">
+              {item.label} ({item.count})
+            </span>
+          ))}
+        </div>
+
+        {showLauncherLogPreview && (
+          <pre className="max-h-64 overflow-y-auto rounded-lg border border-line bg-window p-3 font-mono text-small whitespace-pre-wrap break-all text-second">
+            {launcherLogSummary.previewText || "(Empty log)"}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 pt-3 pb-16">
       <header className="rounded-2xl border border-line bg-card p-5">
@@ -474,13 +720,13 @@ export function ReportFormPage({
         noValidate
         className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6"
       >
-        <Field label="Mod" required error={errors.modId}>
+        <Field label="Mod or Redline" required error={errors.modId}>
           <Select
-            label="Mod"
+            label="Mod or Redline"
             options={modPickerOptions}
             value={selectedModId}
             onChange={handleModChange}
-            placeholder="Choose a mod"
+            placeholder="Choose a mod or Redline"
             required
           />
         </Field>
@@ -505,15 +751,23 @@ export function ReportFormPage({
         ) : selectedModId ? (
           <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label="Mod version" htmlFor="report-mod-version">
-                  <TextField
-                    id="report-mod-version"
-                    value={version}
-                    onChange={setVersion}
-                    placeholder="e.g. 2.2.1"
-                    maxLength={48}
-                  />
-                </Field>
+                {isLauncher ? (
+                  <Field label="Redline version">
+                    <div className="flex h-(--button-height) items-center rounded-lg border border-line bg-raised px-3 text-body text-text">
+                      <span className="numeral">{launcherVersion}</span>
+                    </div>
+                  </Field>
+                ) : (
+                  <Field label="Mod version" htmlFor="report-mod-version">
+                    <TextField
+                      id="report-mod-version"
+                      value={version}
+                      onChange={setVersion}
+                      placeholder="e.g. 2.2.1"
+                      maxLength={48}
+                    />
+                  </Field>
+                )}
 
                 {gameBuild !== null ? (
                   <Field label="Game build">
@@ -524,7 +778,7 @@ export function ReportFormPage({
                 ) : (
                   <Field
                     label="Game build"
-                    required
+                    required={!isLauncher}
                     htmlFor="report-game-build"
                     error={errors.gameBuild}
                   >
@@ -541,7 +795,9 @@ export function ReportFormPage({
                         }
                       }}
                       inputMode="numeric"
-                      placeholder="e.g. 27174492"
+                      placeholder={
+                        isLauncher ? "Optional (e.g. 27174492)" : "e.g. 27174492"
+                      }
                     />
                   </Field>
                 )}
@@ -660,11 +916,13 @@ export function ReportFormPage({
                 />
               </Field>
 
-              <TickBox
-                checked={notWorkingOnBuild}
-                onChange={setNotWorkingOnBuild}
-                label="Not working on this game build"
-              />
+              {!isLauncher && (
+                <TickBox
+                  checked={notWorkingOnBuild}
+                  onChange={setNotWorkingOnBuild}
+                  label="Not working on this game build"
+                />
+              )}
 
               <Field
                 label="Discord handle"
@@ -773,59 +1031,17 @@ export function ReportFormPage({
               </div>
 
               <div className="flex flex-col gap-3 border-t border-line pt-5">
-                <SectionTitle>Recent game log</SectionTitle>
-
-                {logLoading ? (
-                  <p className="text-small text-second">
-                    Checking recent game log
-                  </p>
-                ) : logSummary?.available ? (
-                  <div className="flex flex-col gap-3 rounded-xl border border-line bg-raised p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <TickBox
-                        checked={attachLog}
-                        onChange={setAttachLog}
-                        label={`Include ${logSummary.fileName ?? "Player.log"} (${formatBytes(logSummary.sizeBytes)})`}
-                      />
-                      <Button
-                        type="button"
-                        variant="plain"
-                        icon={showLogPreview ? ChevronUp : ChevronDown}
-                        onClick={() => setShowLogPreview((prev) => !prev)}
-                      >
-                        Preview scrubbed log
-                      </Button>
-                    </div>
-
-                    <p className="text-small text-second">
-                      Private to the mod&apos;s creator and the admin.
-                      {logSummary.truncated ? " Trimmed to the latest 2 MB." : ""}
-                    </p>
-
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-small text-second">
-                      <span className="inline-flex items-center gap-1.5 text-text">
-                        <FileText className="size-3.5 text-second" aria-hidden="true" />
-                        <span>
-                          Scrubbed ({redactionTotal}):
-                        </span>
-                      </span>
-                      {redactionItems.map((item) => (
-                        <span key={item.key} className="numeral">
-                          {item.label} ({item.count})
-                        </span>
-                      ))}
-                    </div>
-
-                    {showLogPreview && (
-                      <pre className="max-h-64 overflow-y-auto rounded-lg border border-line bg-window p-3 font-mono text-small whitespace-pre-wrap break-all text-second">
-                        {logSummary.previewText || "(Empty log)"}
-                      </pre>
-                    )}
-                  </div>
+                <SectionTitle>Logs</SectionTitle>
+                {isLauncher ? (
+                  <>
+                    {renderLauncherLogBlock()}
+                    {renderGameLogBlock()}
+                  </>
                 ) : (
-                  <p className="text-small text-second">
-                    No recent game log found on this PC.
-                  </p>
+                  <>
+                    {renderGameLogBlock()}
+                    {renderLauncherLogBlock()}
+                  </>
                 )}
               </div>
 
@@ -870,7 +1086,8 @@ export function ReportFormPage({
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
             <p className="text-small text-second">
-              Choose a mod above to fill in your report, or pick No mod (game bug).
+              Choose a mod or Redline above to fill in your report, or pick No
+              mod (game bug).
             </p>
             <Button type="button" variant="plain" onClick={onBack}>
               Cancel

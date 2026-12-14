@@ -25,6 +25,7 @@ use super::ListReportsFilter;
 use super::MeTooResult;
 use super::PagedBugReports;
 use super::ReportCountsRecord;
+use super::ReportSubject;
 use super::SimilarBugReport;
 use super::SubmitBugReportInput;
 use super::SubmitSupportInput;
@@ -38,6 +39,7 @@ use super::attachments::encode_data_url;
 use super::attachments::encode_multipart_form_data;
 use super::attachments::sanitize_file_name;
 use super::is_valid_resource_id;
+use super::normalize_and_validate_submit_input;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,10 +96,15 @@ struct CreateSupportResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateReportJsonBody<'a> {
-    mod_id: &'a str,
+    subject: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mod_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launcher_version: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<&'a str>,
-    game_build: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_build: Option<u64>,
     title: &'a str,
     description: &'a str,
     steps: &'a str,
@@ -258,11 +265,16 @@ pub async fn list_reports(
     policy: ApiHostPolicy,
     filter: &ListReportsFilter,
 ) -> PagedBugReports {
-    let single_mod = filter
-        .mod_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let is_launcher_filter = filter.subject == Some(ReportSubject::Launcher);
+    let single_mod = if is_launcher_filter {
+        None
+    } else {
+        filter
+            .mod_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    };
 
     let mut endpoint = if let Some(mod_id) = single_mod {
         if !is_valid_mod_id(mod_id) {
@@ -288,6 +300,12 @@ pub async fn list_reports(
     {
         let mut pairs = endpoint.query_pairs_mut();
         if single_mod.is_none()
+            && let Some(subject) = filter.subject
+        {
+            pairs.append_pair("subject", subject.as_str());
+        }
+        if single_mod.is_none()
+            && !is_launcher_filter
             && let Some(mod_ids) = filter.mod_ids.as_ref()
         {
             let valid_ids: Vec<&str> = mod_ids
@@ -371,23 +389,32 @@ pub async fn fetch_report_counts(api_base: &str, policy: ApiHostPolicy) -> Repor
         .unwrap_or_default()
 }
 
-/// Searches similar open/known bug reports for `mod_id` (`GET /reports/:modId/similar`).
+/// Searches similar open/known bug reports for either a mod
+/// (`GET /reports/:modId/similar`) or Redline (`GET /reports/redline/similar`).
 /// Returns an empty list gracefully when offline or if the query is too short.
 pub async fn find_similar_reports(
     api_base: &str,
     policy: ApiHostPolicy,
-    mod_id: &str,
+    subject: ReportSubject,
+    mod_id: Option<&str>,
     query: &str,
     limit: Option<u32>,
 ) -> Vec<SimilarBugReport> {
-    let trimmed_mod = mod_id.trim();
     let trimmed_query = query.trim();
-    if !is_valid_mod_id(trimmed_mod) || trimmed_query.len() < 2 {
+    if trimmed_query.len() < 2 {
         return Vec::new();
     }
-    let Ok(mut endpoint) =
-        build_api_endpoint(api_base, &format!("/reports/{trimmed_mod}/similar"), policy)
-    else {
+    let path = match subject {
+        ReportSubject::Launcher => "/reports/redline/similar".to_string(),
+        ReportSubject::Mod => {
+            let trimmed_mod = mod_id.map(str::trim).unwrap_or("");
+            if !is_valid_mod_id(trimmed_mod) {
+                return Vec::new();
+            }
+            format!("/reports/{trimmed_mod}/similar")
+        }
+    };
+    let Ok(mut endpoint) = build_api_endpoint(api_base, &path, policy) else {
         return Vec::new();
     };
     {
@@ -476,12 +503,15 @@ pub async fn send_bug_report(
     input: &SubmitBugReportInput,
     files: &[MultipartFile],
 ) -> ApiSubmitReportOutcome {
-    if !is_valid_mod_id(&input.mod_id) {
-        return ApiSubmitReportOutcome::ValidationError {
-            message: "Choose a valid mod before sending your report.".to_string(),
-            request_id: None,
-        };
-    }
+    let normalized = match normalize_and_validate_submit_input(input.clone()) {
+        Ok(valid) => valid,
+        Err(message) => {
+            return ApiSubmitReportOutcome::ValidationError {
+                message,
+                request_id: None,
+            };
+        }
+    };
 
     let endpoint = match build_api_endpoint(api_base, "/reports", policy) {
         Ok(url) => url,
@@ -492,17 +522,19 @@ pub async fn send_bug_report(
         Err(reason) => return ApiSubmitReportOutcome::Unreachable(reason),
     };
 
-    let version_opt = input
+    let mod_id_opt = normalized.mod_id.as_deref();
+    let launcher_version_opt = normalized.launcher_version.as_deref();
+    let version_opt = normalized
         .version
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let discord_opt = input
+    let discord_opt = normalized
         .reporter_discord
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let turnstile_opt = input
+    let turnstile_opt = normalized
         .turnstile_token
         .as_deref()
         .map(str::trim)
@@ -510,14 +542,16 @@ pub async fn send_bug_report(
 
     let (content_type, body) = if files.is_empty() {
         let payload = CreateReportJsonBody {
-            mod_id: &input.mod_id,
+            subject: normalized.subject.as_str(),
+            mod_id: mod_id_opt,
+            launcher_version: launcher_version_opt,
             version: version_opt,
-            game_build: input.game_build,
-            title: &input.title,
-            description: &input.description,
-            steps: &input.steps,
+            game_build: normalized.game_build,
+            title: &normalized.title,
+            description: &normalized.description,
+            steps: &normalized.steps,
             reporter_discord: discord_opt,
-            not_working_on_build: input.not_working_on_build,
+            not_working_on_build: normalized.not_working_on_build,
             turnstile_token: turnstile_opt,
         };
         match serde_json::to_vec(&payload) {
@@ -532,34 +566,48 @@ pub async fn send_bug_report(
     } else {
         let mut fields = vec![
             MultipartField {
-                name: "modId".to_string(),
-                value: input.mod_id.clone(),
-            },
-            MultipartField {
-                name: "gameBuild".to_string(),
-                value: input.game_build.to_string(),
+                name: "subject".to_string(),
+                value: normalized.subject.as_str().to_string(),
             },
             MultipartField {
                 name: "title".to_string(),
-                value: input.title.clone(),
+                value: normalized.title.clone(),
             },
             MultipartField {
                 name: "description".to_string(),
-                value: input.description.clone(),
+                value: normalized.description.clone(),
             },
             MultipartField {
                 name: "steps".to_string(),
-                value: input.steps.clone(),
+                value: normalized.steps.clone(),
             },
             MultipartField {
                 name: "notWorkingOnBuild".to_string(),
-                value: if input.not_working_on_build {
+                value: if normalized.not_working_on_build {
                     "true".to_string()
                 } else {
                     "false".to_string()
                 },
             },
         ];
+        if let Some(mod_id) = mod_id_opt {
+            fields.push(MultipartField {
+                name: "modId".to_string(),
+                value: mod_id.to_string(),
+            });
+        }
+        if let Some(launcher_version) = launcher_version_opt {
+            fields.push(MultipartField {
+                name: "launcherVersion".to_string(),
+                value: launcher_version.to_string(),
+            });
+        }
+        if let Some(game_build) = normalized.game_build {
+            fields.push(MultipartField {
+                name: "gameBuild".to_string(),
+                value: game_build.to_string(),
+            });
+        }
         if let Some(version) = version_opt {
             fields.push(MultipartField {
                 name: "version".to_string(),

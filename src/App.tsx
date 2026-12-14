@@ -12,7 +12,9 @@ import type {
   MyReportsSnapshot,
   QueuedSupportRequest,
   ReportCountsRecord,
+  ReportSubject,
   SetupSnapshot,
+  SimilarReportsTarget,
   UpdatePreferences,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
@@ -50,7 +52,7 @@ import {
   ReportDetailPage,
   ReportFormPage,
   ReportsBoardPage,
-  resolveModTitle,
+  resolveReportSubjectTitle,
   type ReportScope,
 } from "@/screens/reports";
 import { SupportFormPage } from "@/screens/support";
@@ -165,6 +167,9 @@ export default function App() {
   const [reportFormOpen, setReportFormOpen] = useState(false);
   const [reportFormKey, setReportFormKey] = useState(0);
   const [reportFormInitialModId, setReportFormInitialModId] = useState<string | null>(null);
+  const [reportFormInitialSubject, setReportFormInitialSubject] =
+    useState<ReportSubject>("mod");
+  const [launcherVersion, setLauncherVersion] = useState<string>("0.1.0");
   const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
   const [reportsFlashNotice, setReportsFlashNotice] = useState<{
     text: string;
@@ -240,6 +245,7 @@ export default function App() {
       bridge.mods.list().catch(() => null),
       bridge.mods.defenderPreference().catch(() => ({ prompted: false, enabled: true })),
       bridge.mods.updatePreferences().catch(() => DEFAULT_UPDATE_PREFS),
+      bridge.reports.launcherVersion().catch(() => "0.1.0"),
     ]).then(
       ([
         nextSetup,
@@ -252,6 +258,7 @@ export default function App() {
         nextMods,
         nextDefender,
         nextUpdatePrefs,
+        nextLauncherVersion,
       ]) => {
         if (cancelled) return;
         setSnapshot(nextSetup);
@@ -265,6 +272,7 @@ export default function App() {
         setDefenderPref(nextDefender);
         setDefenderTick(nextDefender.enabled);
         setUpdatePrefs(nextUpdatePrefs);
+        setLauncherVersion(nextLauncherVersion);
 
         // Background live refresh on startup: updates to the latest verified signed
         // catalogue, download counts, and open report counts without blocking initial render.
@@ -842,6 +850,12 @@ export default function App() {
       }
 
       const page = await bridge.reports.list({
+        subject:
+          reportScope === "launcher"
+            ? "launcher"
+            : reportScope === "mod" || reportScope === "installed"
+              ? "mod"
+              : null,
         modId: reportScope === "mod" ? reportSelectedModId : null,
         modIds: reportScope === "installed" ? installedModIds : null,
         includeGameBugs: showGameBugs,
@@ -972,13 +986,17 @@ export default function App() {
     return result;
   }, []);
 
-  const handleOpenNewReport = useCallback((modId?: string) => {
-    setOpenReport(null);
-    setSupportOpen(false);
-    setReportFormInitialModId(modId ?? null);
-    setReportFormKey((prev) => prev + 1);
-    setReportFormOpen(true);
-  }, []);
+  const handleOpenNewReport = useCallback(
+    (modId?: string, subject: ReportSubject = "mod") => {
+      setOpenReport(null);
+      setSupportOpen(false);
+      setReportFormInitialSubject(subject);
+      setReportFormInitialModId(subject === "launcher" ? null : (modId ?? null));
+      setReportFormKey((prev) => prev + 1);
+      setReportFormOpen(true);
+    },
+    [],
+  );
 
   const handleCloseReportForm = useCallback(() => {
     void bridge.reports.clearDraftAttachments().catch(() => {});
@@ -986,7 +1004,8 @@ export default function App() {
   }, []);
 
   const handleFindSimilarReports = useCallback(
-    (modId: string, query: string) => bridge.reports.findSimilar(modId, query),
+    (target: SimilarReportsTarget, query: string) =>
+      bridge.reports.findSimilar(target, query),
     [],
   );
 
@@ -1010,6 +1029,11 @@ export default function App() {
     [],
   );
 
+  const handlePrepareLauncherLog = useCallback(
+    () => bridge.reports.prepareLauncherLog(),
+    [],
+  );
+
   const handleSubmitBugReport = useCallback(
     async (input: Parameters<typeof bridge.reports.submit>[0]) => {
       const res = await bridge.reports.submit(input);
@@ -1030,11 +1054,13 @@ export default function App() {
   const handleReportFormDone = useCallback(
     ({
       outcome,
+      subject,
       modId,
     }: {
       outcome: "submitted" | "queued";
       id: string;
-      modId: string;
+      subject: ReportSubject;
+      modId: string | null;
     }) => {
       setReportFormOpen(false);
       setOpenListingId(null);
@@ -1048,7 +1074,11 @@ export default function App() {
         });
       } else {
         setMyReportsOnly(false);
-        if (reportScope === "mod" && modId) {
+        if (subject === "launcher") {
+          if (reportScope === "mod" || reportScope === "installed") {
+            setReportScope("launcher");
+          }
+        } else if (reportScope === "mod" && modId) {
           setReportSelectedModId(modId);
         }
         setReportsFlashNotice({
@@ -1680,7 +1710,7 @@ export default function App() {
     ) : openReport ? (
       <ReportDetailPage
         report={openReport}
-        modTitle={resolveModTitle(openReport.modId, allListings)}
+        modTitle={resolveReportSubjectTitle(openReport, allListings)}
         alreadyMeToo={myReportsSnapshot.meTooIds.includes(openReport.id)}
         alreadyFlagged={myReportsSnapshot.flaggedIds.includes(openReport.id)}
         onBack={handleCloseReportDetail}
@@ -1695,7 +1725,9 @@ export default function App() {
         listings={allListings}
         installedMods={modsSnapshot?.mods ?? []}
         gameBuild={readyGame.build}
+        launcherVersion={launcherVersion}
         initialModId={reportFormInitialModId}
+        initialSubject={reportFormInitialSubject}
         onBack={handleCloseReportForm}
         onFindSimilar={handleFindSimilarReports}
         onOpenSimilarReport={handleOpenSimilarReport}
@@ -1703,6 +1735,7 @@ export default function App() {
         onRemoveDraftAttachment={handleRemoveDraftAttachment}
         onClearDraftAttachments={handleClearDraftAttachments}
         onPrepareRecentLog={handlePrepareRecentLog}
+        onPrepareLauncherLog={handlePrepareLauncherLog}
         onSubmit={handleSubmitBugReport}
         onDone={handleReportFormDone}
       />

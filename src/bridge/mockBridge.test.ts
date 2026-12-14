@@ -278,8 +278,15 @@ describe("createMockBridge", () => {
     expect(log.fileName).toBe("Player.log");
     expect(log.previewText).toContain("<user>");
 
+    const launcherLog = await bridge.reports.prepareLauncherLog();
+    expect(launcherLog.available).toBe(true);
+    expect(launcherLog.fileName).toBe("redline.log");
+    expect(launcherLog.previewText).toContain("action=startup");
+    expect(await bridge.reports.launcherVersion()).toBe("0.1.0");
+
     // Submit a bug report with remaining draft attachments.
     const submitted = await bridge.reports.submit({
+      subject: "mod",
       modId: "legacy05.module3-active-26369083",
       version: "2.2.1",
       gameBuild: 27174492,
@@ -290,15 +297,42 @@ describe("createMockBridge", () => {
       notWorkingOnBuild: false,
       attachmentIds: afterRemove.map((a) => a.id),
       attachLog: true,
+      attachLauncherLog: false,
     });
     expect(submitted.outcome).toBe("submitted");
     if (submitted.outcome !== "submitted") return;
 
-    // Counts, list, similar, attachment preview & save.
+    // Submit a Redline (launcher) report and confirm counts() leaves it out while list/similar find it.
+    const redlineSubmitted = await bridge.reports.submit({
+      subject: "launcher",
+      modId: null,
+      launcherVersion: "0.1.0",
+      version: null,
+      gameBuild: null,
+      title: "Redline window flickers on startup",
+      description: "Opening Redline flashes white before the dark window appears.",
+      steps: "1. Start Redline",
+      reporterDiscord: null,
+      notWorkingOnBuild: false,
+      attachmentIds: [],
+      attachLog: false,
+      attachLauncherLog: true,
+    });
+    expect(redlineSubmitted.outcome).toBe("submitted");
+    if (redlineSubmitted.outcome !== "submitted") return;
+
+    // Counts (leaves Redline reports out), list, similar, attachment preview & save.
     expect(await bridge.reports.counts()).toEqual({ "legacy05.module3-active-26369083": 1 });
     const listed = await bridge.reports.list({ modId: "legacy05.module3-active-26369083" });
     expect(listed.items).toHaveLength(1);
     expect(listed.items[0].attachments).toHaveLength(4);
+
+    const listedRedline = await bridge.reports.list({ subject: "launcher" });
+    expect(listedRedline.items).toHaveLength(1);
+    expect(listedRedline.items[0].id).toBe(redlineSubmitted.id);
+    expect(listedRedline.items[0].subject).toBe("launcher");
+    expect(listedRedline.items[0].modId).toBeNull();
+    expect(listedRedline.items[0].launcherVersion).toBe("0.1.0");
 
     const firstImgAtt = listed.items[0].attachments.find((att) => att.kind === "image");
     expect(firstImgAtt).toBeDefined();
@@ -311,11 +345,18 @@ describe("createMockBridge", () => {
     }
 
     const similar = await bridge.reports.findSimilar(
-      "legacy05.module3-active-26369083",
+      { subject: "mod", modId: "legacy05.module3-active-26369083" },
       "tripod horn",
     );
     expect(similar).toHaveLength(1);
     expect(similar[0].id).toBe(submitted.id);
+
+    const similarRedline = await bridge.reports.findSimilar(
+      { subject: "launcher" },
+      "window flickers",
+    );
+    expect(similarRedline).toHaveLength(1);
+    expect(similarRedline[0].id).toBe(redlineSubmitted.id);
 
     // Me too (once counted, second click reports alreadyCounted).
     const firstMeToo = await bridge.reports.meToo(submitted.id);
@@ -329,7 +370,7 @@ describe("createMockBridge", () => {
     });
 
     const myReports = await bridge.reports.myReports();
-    expect(myReports.reports.map((r) => r.id)).toEqual([submitted.id]);
+    expect(myReports.reports.map((r) => r.id)).toEqual([redlineSubmitted.id, submitted.id]);
     expect(myReports.meTooIds).toEqual([submitted.id]);
     expect(myReports.flaggedIds).toEqual([submitted.id]);
     expect(myReports.offline).toBe(false);
