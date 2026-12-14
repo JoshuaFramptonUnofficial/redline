@@ -40,7 +40,7 @@ export function BlurredBackdrop({ src, className }: BlurredBackdropProps) {
       ctx.fillRect(0, 0, BACKDROP_WIDTH, BACKDROP_HEIGHT);
 
       ctx.save();
-      ctx.filter = "blur(8px) brightness(0.28) saturate(0.88)";
+      ctx.filter = "blur(7px) brightness(0.52) saturate(0.95)";
       ctx.drawImage(
         image,
         -OVERSCAN_X,

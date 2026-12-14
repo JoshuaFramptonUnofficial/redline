@@ -5,7 +5,14 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
 import { Button } from "./button";
+
+export interface ConfirmSecondaryAction {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+}
 
 export interface ConfirmProps {
   title: string;
@@ -14,6 +21,11 @@ export interface ConfirmProps {
   cancelLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
+  confirmDisabled?: boolean;
+  /** Optional interactive content (such as a TickBox) rendered outside the text description. */
+  extra?: ReactNode;
+  /** Optional second action button rendered beside Cancel and Confirm. */
+  secondaryAction?: ConfirmSecondaryAction;
   children?: ReactNode;
 }
 
@@ -24,6 +36,9 @@ export function Confirm({
   cancelLabel,
   onConfirm,
   onCancel,
+  confirmDisabled = false,
+  extra,
+  secondaryAction,
   children,
 }: ConfirmProps) {
   return (
@@ -35,7 +50,10 @@ export function Confirm({
     >
       <DialogContent
         showCloseButton={false}
-        className="flex w-[360px] max-w-[calc(100vw-64px)] flex-col gap-4 rounded-2xl border border-line bg-card p-6 text-text shadow-none ring-0 duration-(--time-state) ease-out sm:max-w-[360px]"
+        className={cn(
+          "flex max-w-[calc(100vw-64px)] flex-col gap-4 rounded-2xl border border-line bg-card p-6 text-text shadow-none ring-0 duration-(--time-state) ease-out",
+          secondaryAction ? "w-[440px] sm:max-w-[440px]" : "w-[360px] sm:max-w-[360px]",
+        )}
       >
         <DialogTitle className="headline font-bold text-text">
           <span className="text-section leading-tight">{title}</span>
@@ -45,11 +63,21 @@ export function Confirm({
             <span className="text-body">{children}</span>
           </DialogDescription>
         )}
-        <div className="mt-2 flex items-center justify-end gap-2">
+        {extra ? <div className="flex flex-col gap-3">{extra}</div> : null}
+        <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
           <Button variant="plain" onClick={onCancel}>
             {cancelLabel}
           </Button>
-          <Button variant="primary" onClick={onConfirm}>
+          {secondaryAction ? (
+            <Button
+              variant="plain"
+              onClick={secondaryAction.onClick}
+              disabled={secondaryAction.disabled}
+            >
+              {secondaryAction.label}
+            </Button>
+          ) : null}
+          <Button variant="primary" onClick={onConfirm} disabled={confirmDisabled}>
             {confirmLabel}
           </Button>
         </div>

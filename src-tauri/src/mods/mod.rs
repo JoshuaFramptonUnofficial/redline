@@ -1,0 +1,463 @@
+//! Mod installation, switching, removal, folder opening, and Steam launch.
+//!
+//! Every serialization type in this module matches `src/bridge/types.ts`
+//! (`ModsBridge`) field-for-field in camelCase.
+
+pub mod defender;
+pub mod installer;
+pub mod process;
+pub mod profile;
+pub mod scanner;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::Serialize;
+
+use crate::catalogue::is_valid_mod_id;
+use crate::game;
+use crate::state;
+use crate::state::LauncherState;
+
+use self::profile::apply_disable_id;
+use self::profile::apply_set_enabled;
+use self::profile::read_profile;
+use self::profile::write_profile;
+use self::scanner::DiskMod;
+use self::scanner::collect_duplicate_ids;
+use self::scanner::ensure_not_reparse_point;
+use self::scanner::mods_dir_for;
+use self::scanner::profile_path_for;
+use self::scanner::read_manifest_from_archive;
+use self::scanner::read_manifest_from_folder;
+use self::scanner::resolve_game_data_dir;
+use self::scanner::scan_mods_dir;
+
+/// Event name emitted to the interface during `install_mod`.
+pub const INSTALL_PROGRESS_EVENT: &str = "redline://install-progress";
+
+/// Steam URI used to launch The War of the Worlds: Red Horizon.
+pub const STEAM_LAUNCH_URI: &str = "steam://rungameid/5266200";
+
+/// Message returned when launching a manual (non-Steam) copy of the game.
+pub const MANUAL_LAUNCH_MESSAGE: &str = "Start the game from its folder.";
+
+/// Tracks in-flight mod installations so double-clicking Install cannot race.
+#[derive(Default)]
+pub struct ModsRuntime {
+    installing: Mutex<HashSet<String>>,
+}
+
+/// RAII guard that clears an active install entry when the command exits.
+pub struct InstallSlotGuard<'a> {
+    runtime: &'a ModsRuntime,
+    mod_id: String,
+}
+
+impl ModsRuntime {
+    /// Reserves `mod_id` for an active install, returning an error if it is
+    /// already being installed.
+    pub fn acquire_install(&self, mod_id: &str) -> Result<InstallSlotGuard<'_>, String> {
+        let mut active = self
+            .installing
+            .lock()
+            .map_err(|_| "Install state lock failed.".to_string())?;
+        if !active.insert(mod_id.to_string()) {
+            return Err("This mod is already installing.".to_string());
+        }
+        Ok(InstallSlotGuard {
+            runtime: self,
+            mod_id: mod_id.to_string(),
+        })
+    }
+}
+
+impl Drop for InstallSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.runtime.installing.lock() {
+            active.remove(&self.mod_id);
+        }
+    }
+}
+
+/// One mod found on disk in `LocalLow\FlipSwitch Games\War of the Worlds\Mods`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledModInfo {
+    pub id: String,
+    pub display_name: String,
+    pub version: String,
+    pub author: String,
+    pub slot: String,
+    pub enabled: bool,
+    pub scanned: bool,
+    pub size_bytes: u64,
+    pub is_folder: bool,
+}
+
+/// Snapshot of installed mods and game runtime state read from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledModsSnapshot {
+    pub mods: Vec<InstalledModInfo>,
+    pub game_running: bool,
+    pub profile_error: Option<String>,
+    pub duplicate_ids: Vec<String>,
+}
+
+/// Stage reported in [`InstallProgressEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallStage {
+    Downloading,
+    Verifying,
+    Scanning,
+    Installing,
+}
+
+/// Progress event emitted during `install_mod`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallProgressEvent {
+    pub mod_id: String,
+    pub stage: InstallStage,
+    pub percent: u8,
+}
+
+/// Result of toggling or removing an installed mod.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum ModActionResult {
+    Ok {
+        snapshot: InstalledModsSnapshot,
+    },
+    GameRunning {
+        snapshot: InstalledModsSnapshot,
+    },
+    Error {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
+}
+
+/// Result of installing a mod from the verified catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum InstallModResult {
+    #[serde(rename_all = "camelCase")]
+    Installed {
+        snapshot: InstalledModsSnapshot,
+        scanned: bool,
+        defender_notice: Option<String>,
+    },
+    GameRunning {
+        snapshot: InstalledModsSnapshot,
+    },
+    Failed {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
+}
+
+/// Saved Windows Defender scan preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefenderPreference {
+    pub prompted: bool,
+    pub enabled: bool,
+}
+
+/// Outcome of asking `War of the Worlds.exe` to close cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum CloseGameResult {
+    Closed,
+    NotRunning,
+    StillRunning { reason: String },
+}
+
+fn is_scanned_clean(disk_mod: &DiskMod, saved: &LauncherState) -> bool {
+    if disk_mod.is_folder {
+        return false;
+    }
+    saved
+        .scanned_mods
+        .get(&disk_mod.manifest.id)
+        .is_some_and(|record| {
+            record.size_bytes == disk_mod.size_bytes
+                && record.modified_secs == disk_mod.modified_secs
+        })
+}
+
+/// Builds an [`InstalledModsSnapshot`] from an explicit game data folder and
+/// saved [`LauncherState`].
+pub fn build_installed_snapshot(
+    data_dir: &Path,
+    saved: &LauncherState,
+    game_running: bool,
+) -> Result<InstalledModsSnapshot, String> {
+    let mods_dir = mods_dir_for(data_dir);
+    let profile_path = profile_path_for(data_dir);
+
+    let disk_mods = scan_mods_dir(&mods_dir)?;
+    let game_mods_dir = saved
+        .game_folder
+        .as_deref()
+        .map(|folder| Path::new(folder).join("Mods"));
+    let duplicate_ids = collect_duplicate_ids(&disk_mods, game_mods_dir.as_deref());
+
+    let (profile, profile_error) = match read_profile(&profile_path) {
+        Ok(profile) => (Some(profile), None),
+        Err(reason) => (None, Some(reason)),
+    };
+
+    let mut seen_ids = BTreeSet::new();
+    let mut mods = Vec::new();
+    for disk_mod in &disk_mods {
+        if !seen_ids.insert(disk_mod.manifest.id.clone()) {
+            continue;
+        }
+        let display_name = if disk_mod.manifest.display_name.trim().is_empty() {
+            disk_mod.manifest.id.clone()
+        } else {
+            disk_mod.manifest.display_name.clone()
+        };
+        let enabled = profile
+            .as_ref()
+            .is_some_and(|p| p.is_enabled(&disk_mod.manifest.id));
+        let scanned = is_scanned_clean(disk_mod, saved);
+        mods.push(InstalledModInfo {
+            id: disk_mod.manifest.id.clone(),
+            display_name,
+            version: disk_mod.manifest.version.clone(),
+            author: disk_mod.manifest.author.clone(),
+            slot: disk_mod.manifest.slot.clone(),
+            enabled,
+            scanned,
+            size_bytes: disk_mod.size_bytes,
+            is_folder: disk_mod.is_folder,
+        });
+    }
+
+    Ok(InstalledModsSnapshot {
+        mods,
+        game_running,
+        profile_error,
+        duplicate_ids,
+    })
+}
+
+/// Toggles an installed mod on or off in `WotWMods\profile.json`.
+pub fn set_mod_enabled_in_dir(
+    data_dir: &Path,
+    saved: &LauncherState,
+    mod_id: &str,
+    enabled: bool,
+    game_running: bool,
+) -> Result<ModActionResult, String> {
+    if !is_valid_mod_id(mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, saved, true)?;
+        return Ok(ModActionResult::GameRunning { snapshot });
+    }
+
+    let mods_dir = mods_dir_for(data_dir);
+    let profile_path = profile_path_for(data_dir);
+    let disk_mods = scan_mods_dir(&mods_dir)?;
+    let manifests: Vec<_> = disk_mods.iter().map(|m| m.manifest.clone()).collect();
+    let Some(target) = manifests.iter().find(|m| m.id == mod_id) else {
+        let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+        return Ok(ModActionResult::Error {
+            reason: "That mod is no longer installed.".to_string(),
+            snapshot,
+        });
+    };
+
+    let mut profile = match read_profile(&profile_path) {
+        Ok(profile) => profile,
+        Err(reason) => {
+            let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+            return Ok(ModActionResult::Error { reason, snapshot });
+        }
+    };
+
+    apply_set_enabled(&mut profile, target, enabled, &manifests);
+    if let Err(reason) = write_profile(&profile_path, &profile) {
+        let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+        return Ok(ModActionResult::Error { reason, snapshot });
+    }
+
+    let snapshot = build_installed_snapshot(data_dir, saved, false)?;
+    Ok(ModActionResult::Ok { snapshot })
+}
+
+/// Disables `mod_id` in `profile.json`, deletes its `.wotwmod` archive or
+/// unpacked folder from `Mods\`, and clears its scan record from `state.json`.
+pub fn remove_mod_in_dir(
+    data_dir: &Path,
+    state_dir: &Path,
+    mod_id: &str,
+    game_running: bool,
+) -> Result<ModActionResult, String> {
+    if !is_valid_mod_id(mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    let saved = state::load_state(state_dir);
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
+        return Ok(ModActionResult::GameRunning { snapshot });
+    }
+
+    let mods_dir = mods_dir_for(data_dir);
+    let profile_path = profile_path_for(data_dir);
+    ensure_not_reparse_point(data_dir)?;
+    ensure_not_reparse_point(&mods_dir)?;
+
+    let disk_mods = scan_mods_dir(&mods_dir)?;
+    let targets: Vec<_> = disk_mods
+        .into_iter()
+        .filter(|entry| entry.manifest.id == mod_id)
+        .collect();
+
+    for target in &targets {
+        if target.path.parent() != Some(mods_dir.as_path()) {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error {
+                reason: "Mod is outside the game's Mods folder.".to_string(),
+                snapshot,
+            });
+        }
+        if let Err(reason) = ensure_not_reparse_point(&target.path) {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error { reason, snapshot });
+        }
+        let verified_id = if target.is_folder {
+            read_manifest_from_folder(&target.path).map(|m| m.id)
+        } else {
+            read_manifest_from_archive(&target.path).map(|m| m.id)
+        };
+        if verified_id.as_deref() != Ok(mod_id) {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error {
+                reason: "The mod file changed on disk. Nothing was removed.".to_string(),
+                snapshot,
+            });
+        }
+    }
+
+    let mut profile = match read_profile(&profile_path) {
+        Ok(profile) => profile,
+        Err(reason) => {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error { reason, snapshot });
+        }
+    };
+
+    let was_enabled = profile.is_enabled(mod_id);
+    if was_enabled {
+        apply_disable_id(&mut profile, mod_id);
+        if let Err(reason) = write_profile(&profile_path, &profile) {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error { reason, snapshot });
+        }
+    }
+
+    for target in &targets {
+        let delete_result = if target.is_folder {
+            fs::remove_dir_all(&target.path)
+        } else {
+            fs::remove_file(&target.path)
+        };
+        if let Err(error) = delete_result {
+            let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+            return Ok(ModActionResult::Error {
+                reason: format!("Could not remove the mod file: {error}"),
+                snapshot,
+            });
+        }
+    }
+
+    let mut updated_state = state::load_state(state_dir);
+    if updated_state.scanned_mods.remove(mod_id).is_some() {
+        let _ = state::save_state(state_dir, &updated_state);
+    }
+
+    let snapshot = build_installed_snapshot(data_dir, &updated_state, false)?;
+    Ok(ModActionResult::Ok { snapshot })
+}
+
+/// Ensures the user's `Mods\` folder exists without following symlinks/junctions
+/// and opens it in Windows Explorer.
+pub fn open_mods_folder_in_explorer() -> Result<(), String> {
+    let data_dir = resolve_game_data_dir()?;
+    let mods_dir = mods_dir_for(&data_dir);
+    ensure_not_reparse_point(&data_dir)?;
+    ensure_not_reparse_point(&mods_dir)?;
+    fs::create_dir_all(&mods_dir)
+        .map_err(|error| format!("Could not create the Mods folder: {error}"))?;
+    ensure_not_reparse_point(&mods_dir)?;
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&mods_dir)
+            .spawn()
+            .map_err(|error| format!("Could not open the Mods folder: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Opening the Mods folder is only supported on Windows.".to_string())
+    }
+}
+
+/// Re-checks the saved game folder on disk and launches the game through Steam
+/// when it is a Steam install. Refuses manual copies.
+pub fn launch_steam_game(saved: &LauncherState) -> Result<(), String> {
+    let folder = saved
+        .game_folder
+        .as_deref()
+        .ok_or_else(|| "Set up your game folder first.".to_string())?;
+    let inspected = game::inspect_game_folder(Path::new(folder))?;
+    if inspected.source != game::GameSource::Steam {
+        return Err(MANUAL_LAUNCH_MESSAGE.to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(STEAM_LAUNCH_URI)
+            .spawn()
+            .map_err(|error| format!("Could not start the game through Steam: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Launching the game through Steam is only supported on Windows.".to_string())
+    }
+}
+
+/// Resolves the current game build by re-reading the saved game folder and
+/// Steam manifest from disk (FIRST-BUILD-SPEC F7).
+pub fn resolve_current_game_build(saved: &LauncherState) -> Option<u64> {
+    let folder = saved.game_folder.as_deref()?;
+    let inspected = game::inspect_game_folder(Path::new(folder)).ok()?;
+    match inspected.source {
+        game::GameSource::Steam => inspected.build,
+        game::GameSource::Manual => saved.manual_build,
+    }
+}
+
+/// Convenience helper returning `<LocalLow>\FlipSwitch Games\War of the Worlds`.
+pub fn resolve_default_data_dir() -> Result<PathBuf, String> {
+    resolve_game_data_dir()
+}

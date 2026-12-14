@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { CataloguePart } from "@/catalogue/types";
 import {
   areAllOptionalPartsSelected,
+  clampInstallPercent,
   formatBytes,
   formatCount,
+  formatInstallStage,
   formatShortDate,
   initialOptionalParts,
   selectedPackPartIds,
@@ -124,5 +126,22 @@ describe("pack-part selection helpers", () => {
     expect(selectedPackPartIds(requiredOnly, new Set())).toEqual([
       "mod.required-a",
     ]);
+  });
+});
+
+describe("install progress helpers", () => {
+  it("maps each install stage to its single-word label", () => {
+    expect(formatInstallStage("downloading")).toBe("Downloading");
+    expect(formatInstallStage("verifying")).toBe("Checking");
+    expect(formatInstallStage("scanning")).toBe("Scanning");
+    expect(formatInstallStage("installing")).toBe("Installing");
+  });
+
+  it("clamps and rounds install progress percentages to 0..100", () => {
+    expect(clampInstallPercent(-10)).toBe(0);
+    expect(clampInstallPercent(Number.NaN)).toBe(0);
+    expect(clampInstallPercent(41.6)).toBe(42);
+    expect(clampInstallPercent(100)).toBe(100);
+    expect(clampInstallPercent(145)).toBe(100);
   });
 });

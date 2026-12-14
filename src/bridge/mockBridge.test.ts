@@ -116,4 +116,61 @@ describe("createMockBridge", () => {
     expect(refreshed.state).toBe("mock");
     expect(load).toHaveBeenCalledTimes(1);
   });
+
+  it("installs, toggles, removes mods and remembers Defender preference in memory", async () => {
+    const base = samplePayload();
+    const payload = {
+      ...base,
+      listings: [
+        {
+          ...base.listings[0],
+          versions: [
+            {
+              version: "1.0.0",
+              gameBuild: 27174492,
+              date: "2026-12-01",
+              notes: "Initial.",
+              bundleSha256: "a".repeat(64),
+              sizeBytes: 1024,
+              fileUrl:
+                "https://files.wotwmods.download/mods/example-core/1.0.0/example-core-1.0.0.wotwmod",
+              fallbackUrl: null,
+              pulled: null,
+              notWorkingOn: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+    const stages: string[] = [];
+    const stop = bridge.mods.onInstallProgress((event) => stages.push(event.stage));
+
+    expect(await bridge.mods.defenderPreference()).toEqual({ prompted: false, enabled: true });
+    expect(await bridge.mods.setDefenderPreference(true)).toEqual({ prompted: true, enabled: true });
+
+    const installed = await bridge.mods.install("example-core", "1.0.0", true);
+    stop();
+    expect(installed.outcome).toBe("installed");
+    expect(stages).toEqual(["downloading", "verifying", "scanning", "installing"]);
+    if (installed.outcome === "installed") {
+      expect(installed.scanned).toBe(true);
+      expect(installed.snapshot.mods).toHaveLength(1);
+      // Fresh installs stay switched off (F3).
+      expect(installed.snapshot.mods[0].enabled).toBe(false);
+    }
+
+    const enabled = await bridge.mods.setEnabled("example-core", true);
+    expect(enabled.outcome).toBe("ok");
+    if (enabled.outcome === "ok") {
+      expect(enabled.snapshot.mods[0].enabled).toBe(true);
+    }
+
+    const removed = await bridge.mods.remove("example-core");
+    expect(removed.outcome).toBe("ok");
+    if (removed.outcome === "ok") {
+      expect(removed.snapshot.mods).toHaveLength(0);
+    }
+  });
 });

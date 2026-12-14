@@ -14,7 +14,9 @@ import {
   RefreshCw,
   ShieldCheck,
   TriangleAlert,
+  X,
 } from "lucide-react";
+import type { InstallProgressEvent } from "@/bridge/types";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import {
@@ -25,9 +27,11 @@ import {
 } from "@/parts/blocks";
 import {
   Button,
+  Confirm,
   HoverText,
   IconButton,
   Menu,
+  ProgressRing,
   Switch,
   Tabs,
   TickBox,
@@ -41,8 +45,10 @@ import {
 } from "@/screens/browse";
 import {
   areAllOptionalPartsSelected,
+  clampInstallPercent,
   formatBytes,
   formatCount,
+  formatInstallStage,
   formatShortDate,
   initialOptionalParts,
   selectedPackPartIds,
@@ -78,6 +84,12 @@ export interface ModPageProps {
   onRemove?: () => void;
   onOpenFolder?: () => void;
   onOpenTool?: () => void;
+  installing?: InstallProgressEvent | null;
+  installError?: string | null;
+  defenderNotice?: string | null;
+  onRetryInstall?: () => void;
+  onDismissNotice?: () => void;
+  localOnly?: boolean;
 }
 
 type ModTabId =
@@ -125,6 +137,12 @@ export function ModPage({
   onRemove,
   onOpenFolder,
   onOpenTool,
+  installing = null,
+  installError = null,
+  defenderNotice = null,
+  onRetryInstall,
+  onDismissNotice,
+  localOnly = false,
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
   const [activeTab, setActiveTab] = useState<ModTabId>("about");
@@ -133,6 +151,7 @@ export function ModPage({
     initialOptionalParts(listing.parts),
   );
   const [failedPictures, setFailedPictures] = useState<Record<string, true>>({});
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
   if (trackedListingId !== listing.id) {
     setTrackedListingId(listing.id);
@@ -140,6 +159,7 @@ export function ModPage({
     setSelectedPicture(0);
     setSelectedOptional(initialOptionalParts(listing.parts));
     setFailedPictures({});
+    setConfirmRemoveOpen(false);
   }
 
   useEffect(() => {
@@ -225,22 +245,41 @@ export function ModPage({
 
   const categoryLabel = kindLabel(listing.category, listing.kind);
 
+  const hasPatchNotes = useMemo(
+    () => sortedVersions.some((version) => version.notes.trim().length > 0),
+    [sortedVersions],
+  );
+
   const tabs = useMemo<TabOption[]>(() => {
-    const items: TabOption[] = [
-      { id: "about", label: "About" },
-      {
+    const items: TabOption[] = [{ id: "about", label: "About" }];
+
+    if (!localOnly || galleryPictures.length > 0) {
+      items.push({
         id: "pictures",
         label: "Pictures",
         count: galleryPictures.length > 0 ? galleryPictures.length : undefined,
-      },
-      { id: "patch-notes", label: "Patch notes", count: sortedVersions.length },
-      { id: "numbers", label: "Numbers" },
-      {
+      });
+    }
+
+    if (!localOnly || hasPatchNotes) {
+      items.push({
+        id: "patch-notes",
+        label: "Patch notes",
+        count: sortedVersions.length,
+      });
+    }
+
+    if (!localOnly || downloadCounts !== undefined) {
+      items.push({ id: "numbers", label: "Numbers" });
+    }
+
+    if (!localOnly) {
+      items.push({
         id: "versions",
         label: "Version history",
         count: sortedVersions.length,
-      },
-    ];
+      });
+    }
 
     if (listing.kind === "pack") {
       items.push({
@@ -252,11 +291,18 @@ export function ModPage({
 
     return items;
   }, [
+    downloadCounts,
     galleryPictures.length,
+    hasPatchNotes,
     listing.kind,
     listing.parts.length,
+    localOnly,
     sortedVersions.length,
   ]);
+
+  const resolvedActiveTab: ModTabId = tabs.some((tab) => tab.id === activeTab)
+    ? activeTab
+    : "about";
 
   const perVersionDownloads = useMemo(() => {
     const byVersion = downloadCounts?.byVersion;
@@ -321,6 +367,27 @@ export function ModPage({
   }
 
   function renderPrimaryAction() {
+    if (installing) {
+      const percent = clampInstallPercent(installing.percent);
+      const stageLabel = formatInstallStage(installing.stage);
+      return (
+        <div
+          className="inline-flex h-(--button-height) items-center gap-2.5 rounded-full border border-line bg-raised px-3.5 text-body text-text"
+          aria-live="polite"
+        >
+          <ProgressRing
+            value={percent}
+            size={20}
+            label={`${stageLabel} ${percent}%`}
+          />
+          <span className="headline text-label leading-none tracking-label">
+            {stageLabel}
+          </span>
+          <span className="numeral text-small text-second">{percent}%</span>
+        </div>
+      );
+    }
+
     if (installed) {
       return (
         <>
@@ -371,7 +438,7 @@ export function ModPage({
             ]}
             onSelect={(id) => {
               if (id === "open-folder") onOpenFolder?.();
-              if (id === "remove") onRemove?.();
+              if (id === "remove" && onRemove) setConfirmRemoveOpen(true);
             }}
           />
         </>
@@ -450,6 +517,18 @@ export function ModPage({
   }
 
   function renderVersionInstallButton(version: CatalogueVersion) {
+    if (installed?.version === version.version) {
+      return <span className="text-small text-second">Installed</span>;
+    }
+
+    if (installing) {
+      return (
+        <Button variant="plain" icon={Download} disabled>
+          Install
+        </Button>
+      );
+    }
+
     if (gameBuild === null) {
       return (
         <HoverText text={CHOOSE_BUILD_HOVER}>
@@ -485,6 +564,12 @@ export function ModPage({
     );
   }
 
+  const headerVersion =
+    installed?.version.trim() || displayVersion?.version || "";
+  const headerDate = installed
+    ? (installedVersionRecord?.date ?? "")
+    : (displayVersion?.date ?? "");
+
   const showStatusRow =
     Boolean(installed?.scanned) ||
     downloadCounts !== undefined ||
@@ -492,9 +577,12 @@ export function ModPage({
 
   const showLatestNote =
     !installed &&
+    !installing &&
     availability.recommendedVersion !== null &&
     availability.latestVersion !== null &&
     (availability.latestNeedsNewerGame || availability.latestIsMarked);
+
+  const showPictureGallery = !localOnly || galleryPictures.length > 0;
 
   return (
     <div className="flex flex-col gap-6 pb-16">
@@ -521,13 +609,25 @@ export function ModPage({
                     <span>with {listing.coOwners.join(", ")}</span>
                   </>
                 )}
-                {displayVersion && (
+                {headerVersion && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="numeral">{displayVersion.version}</span>
+                    <span className="numeral">{headerVersion}</span>
+                  </>
+                )}
+                {headerDate.trim().length > 0 && (
+                  <>
                     <span aria-hidden="true">·</span>
                     <span className="numeral">
-                      {formatShortDate(displayVersion.date)}
+                      {formatShortDate(headerDate)}
+                    </span>
+                  </>
+                )}
+                {localOnly && displayVersion && displayVersion.sizeBytes > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="numeral">
+                      {formatBytes(displayVersion.sizeBytes)}
                     </span>
                   </>
                 )}
@@ -610,56 +710,134 @@ export function ModPage({
             )}
           </div>
         </div>
-      </header>
 
-      <PictureGallery
-        pictures={galleryPictures}
-        selected={selectedPicture}
-        onSelect={setSelectedPicture}
-        className="max-w-[880px]"
-      />
-
-      <Tabs
-        label="Mod sections"
-        tabs={tabs}
-        value={activeTab}
-        onChange={(id) => {
-          if (isModTabId(id)) setActiveTab(id);
-        }}
-      />
-
-      <div role="tabpanel">
-        {activeTab === "about" && (
-          <div className="flex max-w-[720px] flex-col gap-6">
-            <p className="whitespace-pre-line text-body leading-[21px] text-text">
-              {listing.description}
-            </p>
-
-            {(listing.coOwners.length > 0 || listing.donationLink) && (
-              <dl className="flex flex-col gap-3 border-t border-line pt-4">
-                {listing.coOwners.length > 0 && (
-                  <div className="flex flex-col gap-0.5">
-                    <dt className="text-small text-second">Co-owners</dt>
-                    <dd className="whitespace-pre-line text-body text-text">
-                      {listing.coOwners.join(", ")}
-                    </dd>
-                  </div>
+        {(installError || defenderNotice) && (
+          <div className="mt-4 flex flex-col gap-2">
+            {installError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-3"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 text-body text-text">
+                  <TriangleAlert
+                    className="size-4 shrink-0 text-amber"
+                    aria-hidden="true"
+                  />
+                  <span>{installError}</span>
+                </div>
+                {onRetryInstall && (
+                  <Button
+                    variant="plain"
+                    onClick={onRetryInstall}
+                    disabled={Boolean(installing)}
+                  >
+                    Retry
+                  </Button>
                 )}
+              </div>
+            )}
 
-                {listing.donationLink && (
-                  <div className="flex flex-col gap-0.5">
-                    <dt className="text-small text-second">Support</dt>
-                    <dd className="break-all whitespace-pre-line text-body text-text select-text">
-                      {listing.donationLink}
-                    </dd>
-                  </div>
+            {defenderNotice && (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-2.5"
+              >
+                <span className="min-w-0 flex-1 text-body text-text">
+                  {defenderNotice}
+                </span>
+                {onDismissNotice && (
+                  <IconButton
+                    icon={X}
+                    label="Dismiss"
+                    onClick={onDismissNotice}
+                  />
                 )}
-              </dl>
+              </div>
             )}
           </div>
         )}
+      </header>
 
-        {activeTab === "pictures" &&
+      {showPictureGallery && (
+        <PictureGallery
+          pictures={galleryPictures}
+          selected={selectedPicture}
+          onSelect={setSelectedPicture}
+          className="max-w-[880px]"
+        />
+      )}
+
+      <section className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6">
+        <Tabs
+          label="Mod sections"
+          tabs={tabs}
+          value={resolvedActiveTab}
+          onChange={(id) => {
+            if (isModTabId(id)) setActiveTab(id);
+          }}
+        />
+
+        <div role="tabpanel">
+          {resolvedActiveTab === "about" && (
+            <div className="flex max-w-[720px] flex-col gap-6">
+              <p className="whitespace-pre-line text-body leading-[21px] text-text">
+                {listing.description}
+              </p>
+
+              {(localOnly ||
+                listing.coOwners.length > 0 ||
+                listing.donationLink) && (
+                <dl className="flex flex-col gap-3 border-t border-line pt-4">
+                  {localOnly && (
+                    <>
+                      <div className="flex flex-col gap-0.5">
+                        <dt className="text-small text-second">Mod ID</dt>
+                        <dd className="numeral text-body text-text select-text">
+                          {listing.id}
+                        </dd>
+                      </div>
+                      {headerVersion && (
+                        <div className="flex flex-col gap-0.5">
+                          <dt className="text-small text-second">Version</dt>
+                          <dd className="numeral text-body text-text">
+                            {headerVersion}
+                          </dd>
+                        </div>
+                      )}
+                      {displayVersion && displayVersion.sizeBytes > 0 && (
+                        <div className="flex flex-col gap-0.5">
+                          <dt className="text-small text-second">File size</dt>
+                          <dd className="numeral text-body text-text">
+                            {formatBytes(displayVersion.sizeBytes)}
+                          </dd>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {listing.coOwners.length > 0 && (
+                    <div className="flex flex-col gap-0.5">
+                      <dt className="text-small text-second">Co-owners</dt>
+                      <dd className="whitespace-pre-line text-body text-text">
+                        {listing.coOwners.join(", ")}
+                      </dd>
+                    </div>
+                  )}
+
+                  {listing.donationLink && (
+                    <div className="flex flex-col gap-0.5">
+                      <dt className="text-small text-second">Support</dt>
+                      <dd className="break-all whitespace-pre-line text-body text-text select-text">
+                        {listing.donationLink}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              )}
+            </div>
+          )}
+
+          {resolvedActiveTab === "pictures" &&
           (galleryPictures.length === 0 ? (
             <EmptyState title="No pictures" />
           ) : (
@@ -701,7 +879,7 @@ export function ModPage({
             </div>
           ))}
 
-        {activeTab === "patch-notes" &&
+        {resolvedActiveTab === "patch-notes" &&
           (sortedVersions.length === 0 ? (
             <EmptyState title="No patch notes" />
           ) : (
@@ -777,7 +955,7 @@ export function ModPage({
             </div>
           ))}
 
-        {activeTab === "numbers" && (
+        {resolvedActiveTab === "numbers" && (
           <div className="flex flex-col gap-6">
             <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
               <StatCell
@@ -833,7 +1011,7 @@ export function ModPage({
           </div>
         )}
 
-        {activeTab === "versions" &&
+        {resolvedActiveTab === "versions" &&
           (sortedVersions.length === 0 ? (
             <EmptyState title="No versions" />
           ) : (
@@ -921,7 +1099,7 @@ export function ModPage({
             </div>
           ))}
 
-        {activeTab === "pack" &&
+        {resolvedActiveTab === "pack" &&
           listing.kind === "pack" &&
           (listing.parts.length === 0 ? (
             <EmptyState title="No parts" />
@@ -1025,7 +1203,20 @@ export function ModPage({
               </div>
             </div>
           ))}
-      </div>
+        </div>
+      </section>
+
+      <Confirm
+        title="Remove?"
+        open={confirmRemoveOpen && Boolean(installed)}
+        confirmLabel="Remove"
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          setConfirmRemoveOpen(false);
+          onRemove?.();
+        }}
+        onCancel={() => setConfirmRemoveOpen(false)}
+      />
     </div>
   );
 }

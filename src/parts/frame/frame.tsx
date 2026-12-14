@@ -62,6 +62,7 @@ export function Frame({
   }, []);
 
   const hasPushed = Boolean(pushed);
+  const showModBackdrop = Boolean(backdrop) && glass && hasPushed;
 
   return (
     <div
@@ -101,17 +102,32 @@ export function Frame({
           maximized && "pr-4 pb-4",
         )}
       >
-        <div className="relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl bg-card">
+        <div
+          className={cn(
+            "relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl transition-colors duration-(--time-move)",
+            showModBackdrop ? "bg-window/35" : "bg-card",
+          )}
+        >
           <main
             inert={hasPushed ? true : undefined}
             aria-hidden={hasPushed || undefined}
-            className="h-full w-full overflow-y-auto p-6"
+            className={cn(
+              "h-full w-full overflow-y-auto p-6",
+              showModBackdrop && "invisible",
+            )}
           >
             {children}
           </main>
 
           {hasPushed ? (
-            <div className="absolute inset-0 z-10 overflow-y-auto bg-card p-6 animate-in slide-in-from-right duration-(--time-move) ease-out">
+            <div
+              className={cn(
+                "absolute inset-0 z-10 overflow-y-auto p-6 animate-in slide-in-from-right duration-(--time-move) ease-out",
+                showModBackdrop
+                  ? "bg-linear-to-b from-window/15 via-window/55 to-window/92"
+                  : "bg-card",
+              )}
+            >
               {pushed}
             </div>
           ) : null}

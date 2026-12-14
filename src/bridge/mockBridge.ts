@@ -2,8 +2,16 @@ import { validateCatalogue } from "@/catalogue/validate";
 import type {
   Bridge,
   CatalogueStatus,
+  CloseGameResult,
+  DefenderPreference,
   FavouritesBridge,
   FolderPickResult,
+  InstalledModInfo,
+  InstalledModsSnapshot,
+  InstallModResult,
+  InstallProgressEvent,
+  ModActionResult,
+  ModsBridge,
   SetupBridge,
   SetupSnapshot,
   WindowBridge,
@@ -40,6 +48,170 @@ function createMockFavourites(): FavouritesBridge {
         items = items.filter((id) => id !== modId);
       }
       return [...items];
+    },
+  };
+}
+
+function createMockMods(load: () => Promise<unknown>): ModsBridge {
+  const installed = new Map<string, InstalledModInfo>();
+  const listeners = new Set<(event: InstallProgressEvent) => void>();
+  let gameRunning = false;
+  let defenderPref: DefenderPreference = { prompted: false, enabled: true };
+
+  function snapshot(): InstalledModsSnapshot {
+    return {
+      mods: Array.from(installed.values()).map((mod) => ({ ...mod })),
+      gameRunning,
+      profileError: null,
+      duplicateIds: [],
+    };
+  }
+
+  function emitProgress(event: InstallProgressEvent) {
+    for (const listener of listeners) {
+      listener(event);
+    }
+  }
+
+  return {
+    async list(): Promise<InstalledModsSnapshot> {
+      return snapshot();
+    },
+
+    async setEnabled(modId: string, enabled: boolean): Promise<ModActionResult> {
+      if (gameRunning) {
+        return { outcome: "gameRunning", snapshot: snapshot() };
+      }
+      const existing = installed.get(modId);
+      if (!existing) {
+        return {
+          outcome: "error",
+          reason: "That mod is not installed.",
+          snapshot: snapshot(),
+        };
+      }
+      installed.set(modId, { ...existing, enabled });
+      return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    async install(
+      modId: string,
+      version?: string | null,
+      scanWithDefender?: boolean | null,
+    ): Promise<InstallModResult> {
+      if (gameRunning) {
+        return { outcome: "gameRunning", snapshot: snapshot() };
+      }
+      let title: string;
+      let author: string;
+      let slot: string;
+      let resolvedVersion: string;
+      let sizeBytes: number;
+
+      try {
+        const envelope = (await load()) as { payload?: unknown } | null;
+        const catalogue = validateCatalogue(envelope?.payload);
+        const listing = catalogue.listings.find((entry) => entry.id === modId);
+        if (!listing) {
+          return {
+            outcome: "failed",
+            reason: "That mod isn't in the mods list.",
+            snapshot: snapshot(),
+          };
+        }
+        const chosen =
+          (version
+            ? listing.versions.find((entry) => entry.version === version)
+            : listing.versions[listing.versions.length - 1]) ?? null;
+        if (!chosen) {
+          return {
+            outcome: "failed",
+            reason: "That version isn't in the mods list.",
+            snapshot: snapshot(),
+          };
+        }
+        if (chosen.pulled !== null) {
+          return {
+            outcome: "failed",
+            reason: "That version was pulled and can't be installed.",
+            snapshot: snapshot(),
+          };
+        }
+        title = listing.title;
+        author = listing.creator;
+        slot = listing.category;
+        resolvedVersion = chosen.version;
+        sizeBytes = chosen.sizeBytes;
+      } catch {
+        return {
+          outcome: "failed",
+          reason: "Can't reach the mods list.",
+          snapshot: snapshot(),
+        };
+      }
+
+      emitProgress({ modId, stage: "downloading", percent: 30 });
+      emitProgress({ modId, stage: "verifying", percent: 80 });
+      const scan = scanWithDefender ?? defenderPref.enabled;
+      if (scan) {
+        emitProgress({ modId, stage: "scanning", percent: 92 });
+      }
+      emitProgress({ modId, stage: "installing", percent: 100 });
+
+      const previous = installed.get(modId);
+      installed.set(modId, {
+        id: modId,
+        displayName: title,
+        version: resolvedVersion,
+        author,
+        slot,
+        // Fresh installs never switch on automatically (F3).
+        enabled: previous ? previous.enabled : false,
+        scanned: scan,
+        sizeBytes,
+        isFolder: false,
+      });
+
+      return {
+        outcome: "installed",
+        snapshot: snapshot(),
+        scanned: scan,
+        defenderNotice: null,
+      };
+    },
+
+    async remove(modId: string): Promise<ModActionResult> {
+      if (gameRunning) {
+        return { outcome: "gameRunning", snapshot: snapshot() };
+      }
+      installed.delete(modId);
+      return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    async openModsFolder(): Promise<void> {},
+
+    async closeGame(): Promise<CloseGameResult> {
+      if (!gameRunning) return { outcome: "notRunning" };
+      gameRunning = false;
+      return { outcome: "closed" };
+    },
+
+    async launchGame(): Promise<void> {},
+
+    async defenderPreference(): Promise<DefenderPreference> {
+      return { ...defenderPref };
+    },
+
+    async setDefenderPreference(enabled: boolean): Promise<DefenderPreference> {
+      defenderPref = { prompted: true, enabled };
+      return { ...defenderPref };
+    },
+
+    onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }
@@ -159,6 +331,7 @@ export function createMockBridge(load: () => Promise<unknown>): Bridge {
     kind: "mock",
     setup: createMockSetup(load),
     favourites: createMockFavourites(),
+    mods: createMockMods(load),
     window: tabWindow,
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,

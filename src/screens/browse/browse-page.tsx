@@ -1,6 +1,10 @@
 import { useMemo, useState } from "react";
 import { LayoutGrid, LayoutList, Search } from "lucide-react";
-import type { CatalogueStatus } from "@/bridge/types";
+import type {
+  CatalogueStatus,
+  InstallProgressEvent,
+  InstalledModInfo,
+} from "@/bridge/types";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
   Chips,
@@ -9,7 +13,11 @@ import {
   TextField,
   type SegmentedOption,
 } from "@/parts/controls";
-import { Tile, TileGrid, TileList, TileRow } from "@/parts/tile";
+import { Tile, TileGrid, TileList, TileRow, type TileState } from "@/parts/tile";
+import {
+  resolveInstalledUpdate,
+  resolveInstalledVersionMarks,
+} from "@/screens/my-mods/my-mods-logic";
 import {
   DEFAULT_BROWSE_FILTERS,
   filterAndSortListings,
@@ -53,6 +61,11 @@ export interface BrowsePageProps {
   onOpenListing: (listingId: string) => void;
   onRetryCatalogue: () => void;
   downloadCounts?: DownloadCountsMap;
+  installedById?: ReadonlyMap<string, InstalledModInfo>;
+  installing?: Readonly<Record<string, InstallProgressEvent>>;
+  gameRunning?: boolean;
+  onToggleMod?: (modId: string, enabled: boolean) => void;
+  onUpdateMod?: (modId: string, version: string) => void;
 }
 
 export function BrowsePage({
@@ -65,6 +78,11 @@ export function BrowsePage({
   onOpenListing,
   onRetryCatalogue,
   downloadCounts,
+  installedById,
+  installing,
+  gameRunning = false,
+  onToggleMod,
+  onUpdateMod,
 }: BrowsePageProps) {
   const [filters, setFilters] = useState<BrowseFilters>(DEFAULT_BROWSE_FILTERS);
 
@@ -99,6 +117,65 @@ export function BrowsePage({
 
   function handleReset() {
     setFilters(DEFAULT_BROWSE_FILTERS);
+  }
+
+  const allListings = listings ?? [];
+
+  function buildTileData(item: (typeof results)[number]) {
+    const { listing, availability, favourite } = item;
+    const installed = installedById?.get(listing.id);
+    const activeInstall = installing?.[listing.id];
+    const updateStatus = installed
+      ? resolveInstalledUpdate(
+          installed.version,
+          listing,
+          gameBuild,
+          allListings,
+          availability,
+        )
+      : { updateWaiting: false, recommendedVersion: null };
+    const installedMarks = installed
+      ? resolveInstalledVersionMarks(installed.version, listing, gameBuild)
+      : null;
+
+    const state: TileState = {
+      installed: Boolean(installed),
+      on: installed?.enabled ?? false,
+      kind: listing.kind,
+      update: updateStatus.updateWaiting,
+      marked: installedMarks ? installedMarks.marked : availability.marked,
+      needsNewerGame: installedMarks
+        ? installedMarks.needsNewerGame
+        : availability.needsNewerGame,
+      installing: activeInstall ? activeInstall.percent : null,
+      favourite,
+      // FIRST-BUILD-SPEC F2 & DESIGN-LANGUAGE §4.3: Browse never shows the green Defender shield.
+      scanned: false,
+      gameRunning,
+    };
+
+    const version = installed
+      ? installed.version.trim() ||
+        availability.recommendedVersion?.version ||
+        availability.latestVersion?.version
+      : availability.recommendedVersion?.version ??
+        availability.latestVersion?.version;
+
+    const recommended = updateStatus.recommendedVersion;
+
+    return {
+      listing,
+      state,
+      version,
+      onToggle:
+        installed && onToggleMod
+          ? (next: boolean) => onToggleMod(listing.id, next)
+          : undefined,
+      onUpdate:
+        updateStatus.updateWaiting && recommended && onUpdateMod
+          ? () => onUpdateMod(listing.id, recommended)
+          : undefined,
+    };
   }
 
   return (
@@ -207,61 +284,45 @@ export function BrowsePage({
           )
         ) : viewMode === "tiles" ? (
           <TileGrid>
-            {results.map(({ listing, availability, favourite }) => (
-              <Tile
-                key={listing.id}
-                title={listing.title}
-                creator={listing.creator}
-                picture={resolvePictureUrl(listing.screenshots[0])}
-                version={
-                  availability.recommendedVersion?.version ??
-                  availability.latestVersion?.version
-                }
-                state={{
-                  installed: false,
-                  on: false,
-                  kind: listing.kind,
-                  update: false,
-                  marked: availability.marked,
-                  needsNewerGame: availability.needsNewerGame,
-                  installing: null,
-                  favourite,
-                  scanned: false,
-                  gameRunning: false,
-                }}
-                onOpen={() => onOpenListing(listing.id)}
-                onFavourite={(next) => onToggleFavourite(listing.id, next)}
-              />
-            ))}
+            {results.map((item) => {
+              const { listing, state, version, onToggle, onUpdate } =
+                buildTileData(item);
+              return (
+                <Tile
+                  key={listing.id}
+                  title={listing.title}
+                  creator={listing.creator}
+                  picture={resolvePictureUrl(listing.screenshots[0])}
+                  version={version}
+                  state={state}
+                  onOpen={() => onOpenListing(listing.id)}
+                  onToggle={onToggle}
+                  onUpdate={onUpdate}
+                  onFavourite={(next) => onToggleFavourite(listing.id, next)}
+                />
+              );
+            })}
           </TileGrid>
         ) : (
           <TileList>
-            {results.map(({ listing, availability, favourite }) => (
-              <TileRow
-                key={listing.id}
-                title={listing.title}
-                creator={listing.creator}
-                picture={resolvePictureUrl(listing.screenshots[0])}
-                version={
-                  availability.recommendedVersion?.version ??
-                  availability.latestVersion?.version
-                }
-                state={{
-                  installed: false,
-                  on: false,
-                  kind: listing.kind,
-                  update: false,
-                  marked: availability.marked,
-                  needsNewerGame: availability.needsNewerGame,
-                  installing: null,
-                  favourite,
-                  scanned: false,
-                  gameRunning: false,
-                }}
-                onOpen={() => onOpenListing(listing.id)}
-                onFavourite={(next) => onToggleFavourite(listing.id, next)}
-              />
-            ))}
+            {results.map((item) => {
+              const { listing, state, version, onToggle, onUpdate } =
+                buildTileData(item);
+              return (
+                <TileRow
+                  key={listing.id}
+                  title={listing.title}
+                  creator={listing.creator}
+                  picture={resolvePictureUrl(listing.screenshots[0])}
+                  version={version}
+                  state={state}
+                  onOpen={() => onOpenListing(listing.id)}
+                  onToggle={onToggle}
+                  onUpdate={onUpdate}
+                  onFavourite={(next) => onToggleFavourite(listing.id, next)}
+                />
+              );
+            })}
           </TileList>
         )}
       </section>

@@ -61,8 +61,8 @@
   /* 3.6 Glass: what the controls made of it are made of. Rule 8: glass belongs
      to controls only, never to a page. */
   --glass-blur: 16px;
-  --glass-bar: rgb(20 21 24 / 78%);
-  --glass-strip: rgb(11 12 14 / 78%);
+  --glass-bar: rgb(20 21 24 / 64%);
+  --glass-strip: rgb(11 12 14 / 64%);
   --glass-pill: rgb(28 30 34 / 85%);
   --glass-hover-strip: rgb(11 12 14 / 66%);
   --glass-menu: rgb(28 30 34 / 94%);

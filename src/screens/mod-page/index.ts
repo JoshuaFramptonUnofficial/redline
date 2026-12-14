@@ -1,7 +1,9 @@
 export {
   areAllOptionalPartsSelected,
+  clampInstallPercent,
   formatBytes,
   formatCount,
+  formatInstallStage,
   formatShortDate,
   initialOptionalParts,
   selectedPackPartIds,

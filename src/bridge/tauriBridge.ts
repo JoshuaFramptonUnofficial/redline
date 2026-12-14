@@ -1,10 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
   Bridge,
   CatalogueStatus,
+  CloseGameResult,
+  DefenderPreference,
   FolderPickResult,
+  InstalledModsSnapshot,
+  InstallModResult,
+  InstallProgressEvent,
+  ModActionResult,
   SetupSnapshot,
 } from "./types";
 
@@ -14,7 +21,9 @@ import type {
 // Asked for when it is used, not when this file loads: in a browser there is no window.
 const own = () => getCurrentWindow();
 
-async function fetchCatalogueCommand(command: "get_catalogue" | "refresh_catalogue"): Promise<CatalogueStatus> {
+async function fetchCatalogueCommand(
+  command: "get_catalogue" | "refresh_catalogue",
+): Promise<CatalogueStatus> {
   try {
     const answer = await invoke<CatalogueStatus>(command);
     if (answer.state === "verified") {
@@ -45,6 +54,34 @@ export const tauriBridge: Bridge = {
   favourites: {
     list: () => invoke<string[]>("get_favourites"),
     set: (modId, favourite) => invoke<string[]>("set_favourite", { modId, favourite }),
+  },
+  mods: {
+    list: () => invoke<InstalledModsSnapshot>("list_installed_mods"),
+    setEnabled: (modId, enabled) =>
+      invoke<ModActionResult>("set_mod_enabled", { modId, enabled }),
+    install: (modId, version, scanWithDefender) =>
+      invoke<InstallModResult>("install_mod", {
+        modId,
+        version: version ?? null,
+        scanWithDefender: scanWithDefender ?? null,
+      }),
+    remove: (modId) => invoke<ModActionResult>("remove_mod", { modId }),
+    openModsFolder: () => invoke<void>("open_mods_folder"),
+    closeGame: () => invoke<CloseGameResult>("close_game"),
+    launchGame: () => invoke<void>("launch_game"),
+    defenderPreference: () => invoke<DefenderPreference>("get_defender_preference"),
+    setDefenderPreference: (enabled) =>
+      invoke<DefenderPreference>("set_defender_preference", { enabled }),
+    onInstallProgress(listener) {
+      let disposed = false;
+      const pending = listen<InstallProgressEvent>("redline://install-progress", (event) => {
+        if (!disposed) listener(event.payload);
+      });
+      return () => {
+        disposed = true;
+        void pending.then((unlisten) => unlisten());
+      };
+    },
   },
   setup: {
     state: () => invoke<SetupSnapshot>("get_setup_state"),

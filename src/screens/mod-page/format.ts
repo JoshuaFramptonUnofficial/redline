@@ -1,3 +1,4 @@
+import type { InstallStage } from "@/bridge/types";
 import type { CataloguePart } from "@/catalogue/types";
 
 const SHORT_MONTHS = [
@@ -141,4 +142,24 @@ export function selectedPackPartIds(
   }
 
   return result;
+}
+
+/** Single-word player-facing label for an active install stage. */
+export function formatInstallStage(stage: InstallStage): string {
+  switch (stage) {
+    case "downloading":
+      return "Downloading";
+    case "verifying":
+      return "Checking";
+    case "scanning":
+      return "Scanning";
+    case "installing":
+      return "Installing";
+  }
+}
+
+/** Clamps and rounds an install progress percentage to an integer in 0..100. */
+export function clampInstallPercent(percent: number): number {
+  if (!Number.isFinite(percent)) return 0;
+  return Math.min(100, Math.max(0, Math.round(percent)));
 }

@@ -482,8 +482,10 @@ const DEV_BROWSE_LISTINGS = [
         notes:
           "Tripods that rose can move and be piloted again. They walk after the rise, and the rise horn now sounds just before they start moving.\n" +
           "The tripod's idle animation after the rise is a bit slower.",
-        sizeBytes: 0,
-        fallback: false,
+        sizeBytes: 826446301,
+        bundleSha256: "08ebc3d1b97383d48f9d09f5b0d74517fbf3bb45b3c1483dafbef0f6bcd7b93e",
+        fallbackUrl:
+          "https://github.com/JoshuaFramptonUnofficial/05-revive/releases/download/v2.2.1/Project-05-Revive-v2.2.1.wotwmod",
       },
     ],
   },
@@ -618,12 +620,14 @@ function toVersion(listing, versionSpec) {
     gameBuild: versionSpec.gameBuild ?? CURRENT_BUILD,
     date: versionSpec.date,
     notes: versionSpec.notes,
-    bundleSha256: bundleSha256For(listing, versionSpec),
+    bundleSha256: versionSpec.bundleSha256 ?? bundleSha256For(listing, versionSpec),
     sizeBytes: versionSpec.sizeBytes,
     fileUrl: fileUrlFor(listing, versionSpec),
-    fallbackUrl: versionSpec.fallback
-      ? `${FALLBACK_HOST}/mods/${listing.id}/${versionSpec.version}/${fileNameFor(listing, versionSpec)}`
-      : null,
+    fallbackUrl:
+      versionSpec.fallbackUrl ??
+      (versionSpec.fallback
+        ? `${FALLBACK_HOST}/mods/${listing.id}/${versionSpec.version}/${fileNameFor(listing, versionSpec)}`
+        : null),
     pulled: versionSpec.pulled ?? null,
     notWorkingOn: versionSpec.notWorkingOn ?? [],
   };

@@ -6,13 +6,16 @@
 
 pub mod catalogue;
 pub mod game;
+pub mod mods;
 pub mod state;
 mod window;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
+use tauri::Emitter as _;
 use tauri::Manager as _;
 
 /// In-memory holder for the last validated folder returned by the native picker
@@ -381,10 +384,198 @@ fn reset_first_run(
     build_setup_snapshot(&app, &runtime)
 }
 
+/// Loads the verified signed catalogue for commands that need catalogue records.
+fn load_verified_catalogue() -> Result<catalogue::Catalogue, String> {
+    #[cfg(dev)]
+    {
+        catalogue::dev_catalogue::load_dev_catalogue().map_err(|error| error.to_string())
+    }
+    #[cfg(not(dev))]
+    {
+        Err("Can't reach the mods list.".to_string())
+    }
+}
+
+/// Lists installed mods, `profile.json` state, duplicates, and whether the game is running.
+#[tauri::command]
+fn list_installed_mods(app: tauri::AppHandle) -> Result<mods::InstalledModsSnapshot, String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    let data_dir = mods::resolve_default_data_dir()?;
+    mods::build_installed_snapshot(&data_dir, &saved, mods::process::is_game_running())
+}
+
+/// Switches an installed mod on or off in `WotWMods\profile.json`.
+#[tauri::command]
+fn set_mod_enabled(
+    mod_id: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<mods::ModActionResult, String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    let data_dir = mods::resolve_default_data_dir()?;
+    mods::set_mod_enabled_in_dir(
+        &data_dir,
+        &saved,
+        &mod_id,
+        enabled,
+        mods::process::is_game_running(),
+    )
+}
+
+/// Downloads, verifies, optionally Defender-scans, and installs a mod from the verified catalogue.
+#[tauri::command]
+async fn install_mod(
+    mod_id: String,
+    version: Option<String>,
+    scan_with_defender: Option<bool>,
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::InstallModResult, String> {
+    if !catalogue::is_valid_mod_id(&mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let saved = state::load_state(&dir);
+
+    let _slot_guard = match mods_runtime.acquire_install(&mod_id) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            let snapshot = mods::build_installed_snapshot(
+                &data_dir,
+                &saved,
+                mods::process::is_game_running(),
+            )?;
+            return Ok(mods::InstallModResult::Failed { reason, snapshot });
+        }
+    };
+
+    let catalogue = match load_verified_catalogue() {
+        Ok(catalogue) => catalogue,
+        Err(reason) => {
+            let snapshot = mods::build_installed_snapshot(
+                &data_dir,
+                &saved,
+                mods::process::is_game_running(),
+            )?;
+            return Ok(mods::InstallModResult::Failed { reason, snapshot });
+        }
+    };
+
+    let current_build = mods::resolve_current_game_build(&saved);
+    let scan_enabled = scan_with_defender.unwrap_or(saved.defender_scan_enabled);
+    let scanner: mods::installer::DefenderScannerFn =
+        std::sync::Arc::new(mods::defender::scan_file_with_defender);
+    let emit_app = app.clone();
+
+    let outcome = mods::installer::install_mod_into_dirs(
+        &data_dir,
+        &dir,
+        &catalogue,
+        mods::installer::current_unix_secs(),
+        current_build,
+        &mod_id,
+        version.as_deref(),
+        scan_enabled,
+        mods::installer::HostPolicy::Strict,
+        mods::process::is_game_running,
+        scanner,
+        move |event| {
+            let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
+        },
+    )
+    .await;
+
+    let refreshed_state = state::load_state(&dir);
+    let snapshot = mods::build_installed_snapshot(
+        &data_dir,
+        &refreshed_state,
+        mods::process::is_game_running(),
+    )?;
+
+    match outcome {
+        mods::installer::InstallPipelineOutcome::Installed {
+            scanned,
+            defender_notice,
+        } => Ok(mods::InstallModResult::Installed {
+            snapshot,
+            scanned,
+            defender_notice,
+        }),
+        mods::installer::InstallPipelineOutcome::GameRunning => {
+            Ok(mods::InstallModResult::GameRunning { snapshot })
+        }
+        mods::installer::InstallPipelineOutcome::Failed(reason) => {
+            Ok(mods::InstallModResult::Failed { reason, snapshot })
+        }
+    }
+}
+
+/// Disables an installed mod in `profile.json` and deletes it from `Mods\`.
+#[tauri::command]
+fn remove_mod(mod_id: String, app: tauri::AppHandle) -> Result<mods::ModActionResult, String> {
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    mods::remove_mod_in_dir(&data_dir, &dir, &mod_id, mods::process::is_game_running())
+}
+
+/// Opens the game's user `Mods\` folder in Windows Explorer. Takes no arguments (F13).
+#[tauri::command]
+fn open_mods_folder() -> Result<(), String> {
+    mods::open_mods_folder_in_explorer()
+}
+
+/// Asks `War of the Worlds.exe` to close cleanly via `WM_CLOSE` and waits up to 10s.
+#[tauri::command]
+async fn close_game() -> Result<mods::CloseGameResult, String> {
+    tokio::task::spawn_blocking(|| mods::process::close_game_gracefully(Duration::from_secs(10)))
+        .await
+        .map_err(|error| format!("Could not check whether the game closed: {error}"))
+}
+
+/// Launches the game through Steam (`steam://rungameid/5266200`) for Steam installs only.
+#[tauri::command]
+fn launch_game(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    mods::launch_steam_game(&saved)
+}
+
+/// Returns whether the player has answered the Defender prompt and whether scanning is on.
+#[tauri::command]
+fn get_defender_preference(app: tauri::AppHandle) -> Result<mods::DefenderPreference, String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    Ok(mods::DefenderPreference {
+        prompted: saved.defender_prompted,
+        enabled: saved.defender_scan_enabled,
+    })
+}
+
+/// Saves the player's Windows Defender download-scan preference and marks the prompt answered.
+#[tauri::command]
+fn set_defender_preference(
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<mods::DefenderPreference, String> {
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+    saved.defender_prompted = true;
+    saved.defender_scan_enabled = enabled;
+    state::save_state(&dir, &saved)?;
+    Ok(mods::DefenderPreference {
+        prompted: true,
+        enabled,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(SetupRuntime::default())
+        .manage(mods::ModsRuntime::default())
         .setup(|app| {
             window::create(app)?;
             Ok(())
@@ -401,7 +592,16 @@ pub fn run() {
         pick_game_folder,
         confirm_game_folder,
         recheck_game,
-        reset_first_run
+        reset_first_run,
+        list_installed_mods,
+        set_mod_enabled,
+        install_mod,
+        remove_mod,
+        open_mods_folder,
+        close_game,
+        launch_game,
+        get_defender_preference,
+        set_defender_preference
     ]);
 
     #[cfg(not(dev))]
@@ -414,7 +614,16 @@ pub fn run() {
         accept_terms,
         pick_game_folder,
         confirm_game_folder,
-        recheck_game
+        recheck_game,
+        list_installed_mods,
+        set_mod_enabled,
+        install_mod,
+        remove_mod,
+        open_mods_folder,
+        close_game,
+        launch_game,
+        get_defender_preference,
+        set_defender_preference
     ]);
 
     builder

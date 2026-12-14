@@ -7,6 +7,7 @@
 
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::io::Write as _;
@@ -31,6 +32,19 @@ fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Fingerprint of an installed `.wotwmod` file that Windows Defender checked clean on this PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedModRecord {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub modified_secs: u64,
+}
+
 /// Persistent settings and first-run answers saved on this PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +63,14 @@ pub struct LauncherState {
     pub favourites: Vec<String>,
     #[serde(default)]
     pub last_seen_catalogue_number: Option<u64>,
+    #[serde(default)]
+    pub defender_prompted: bool,
+    #[serde(default = "default_true")]
+    pub defender_scan_enabled: bool,
+    #[serde(default)]
+    pub scanned_mods: BTreeMap<String, ScannedModRecord>,
+    #[serde(default)]
+    pub never_install_hashes: Vec<String>,
 }
 
 impl Default for LauncherState {
@@ -61,6 +83,10 @@ impl Default for LauncherState {
             manual_build: None,
             favourites: Vec::new(),
             last_seen_catalogue_number: None,
+            defender_prompted: false,
+            defender_scan_enabled: true,
+            scanned_mods: BTreeMap::new(),
+            never_install_hashes: Vec::new(),
         }
     }
 }
@@ -189,6 +215,16 @@ mod tests {
     #[test]
     fn round_trip_save_and_load() {
         let dir = TempDir::new("roundtrip");
+        let mut scanned_mods = BTreeMap::new();
+        scanned_mods.insert(
+            "legacy05.module3-active-26369083".to_string(),
+            ScannedModRecord {
+                sha256: "08ebc3d1b97383d48f9d09f5b0d74517fbf3bb45b3c1483dafbef0f6bcd7b93e"
+                    .to_string(),
+                size_bytes: 826_446_301,
+                modified_secs: 1_797_200_000,
+            },
+        );
         let saved = LauncherState {
             schema_version: 1,
             terms_accepted_version: CURRENT_TERMS_VERSION,
@@ -200,6 +236,12 @@ mod tests {
                 "community.sound-pack".to_string(),
             ],
             last_seen_catalogue_number: Some(42),
+            defender_prompted: true,
+            defender_scan_enabled: false,
+            scanned_mods,
+            never_install_hashes: vec![
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ],
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");
@@ -209,16 +251,16 @@ mod tests {
     }
 
     #[test]
-    fn loads_legacy_plan3_state_without_favourites_or_catalogue_number() {
+    fn loads_legacy_plan3_and_plan4_state_with_plan5_defaults() {
         let dir = TempDir::new("legacy-plan3");
-        let legacy_json = r#"{
+        let legacy_plan3_json = r#"{
   "schemaVersion": 1,
   "termsAcceptedVersion": 1,
   "crashReports": true,
   "gameFolder": "C:\\Games\\Red Horizon",
   "manualBuild": 27174492
 }"#;
-        fs::write(dir.path().join(STATE_FILE_NAME), legacy_json).expect("write legacy state");
+        fs::write(dir.path().join(STATE_FILE_NAME), legacy_plan3_json).expect("write legacy state");
 
         let loaded = load_state(dir.path());
         assert_eq!(loaded.schema_version, 1);
@@ -228,6 +270,32 @@ mod tests {
         assert_eq!(loaded.manual_build, Some(27_174_492));
         assert!(loaded.favourites.is_empty());
         assert_eq!(loaded.last_seen_catalogue_number, None);
+        assert!(!loaded.defender_prompted);
+        assert!(loaded.defender_scan_enabled);
+        assert!(loaded.scanned_mods.is_empty());
+        assert!(loaded.never_install_hashes.is_empty());
+
+        let legacy_plan4_json = r#"{
+  "schemaVersion": 1,
+  "termsAcceptedVersion": 1,
+  "crashReports": false,
+  "gameFolder": "C:\\Games\\Red Horizon",
+  "manualBuild": null,
+  "favourites": ["legacy05.module3-active-26369083"],
+  "lastSeenCatalogueNumber": 7
+}"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), legacy_plan4_json).expect("write plan4 state");
+
+        let loaded_plan4 = load_state(dir.path());
+        assert_eq!(
+            loaded_plan4.favourites,
+            vec!["legacy05.module3-active-26369083"]
+        );
+        assert_eq!(loaded_plan4.last_seen_catalogue_number, Some(7));
+        assert!(!loaded_plan4.defender_prompted);
+        assert!(loaded_plan4.defender_scan_enabled);
+        assert!(loaded_plan4.scanned_mods.is_empty());
+        assert!(loaded_plan4.never_install_hashes.is_empty());
     }
 
     #[test]

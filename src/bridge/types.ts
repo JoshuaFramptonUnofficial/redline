@@ -71,6 +71,95 @@ export interface FavouritesBridge {
   set(modId: string, favourite: boolean): Promise<string[]>;
 }
 
+/** One mod found on disk in `LocalLow\FlipSwitch Games\War of the Worlds\Mods`. */
+export interface InstalledModInfo {
+  /** Validated mod ID read from `mod.json`. */
+  id: string;
+  /** Display name from `mod.json` (falls back to `id`). */
+  displayName: string;
+  /** Version string from `mod.json`. */
+  version: string;
+  /** Author from `mod.json` (may be empty). */
+  author: string;
+  /** Slot from `mod.json` (e.g. "tripod", "creature", "sound"). */
+  slot: string;
+  /** Whether enabled in `WotWMods\profile.json`. */
+  enabled: boolean;
+  /** True only when Windows Defender checked this exact file clean on this PC. */
+  scanned: boolean;
+  /** File size in bytes (0 for unpacked folders). */
+  sizeBytes: number;
+  /** True when the mod is an unpacked folder rather than a `.wotwmod` archive. */
+  isFolder: boolean;
+}
+
+/** Snapshot of installed mods and game runtime state read from disk. */
+export interface InstalledModsSnapshot {
+  mods: InstalledModInfo[];
+  /** True while `War of the Worlds.exe` is running. */
+  gameRunning: boolean;
+  /** Non-null if `profile.json` had an unknown or corrupt shape and Redline refused to edit it. */
+  profileError: string | null;
+  /** Mod IDs present in both user `Mods\` and `<GameFolder>\Mods` (the game refuses duplicates). */
+  duplicateIds: string[];
+}
+
+export type InstallStage = "downloading" | "verifying" | "scanning" | "installing";
+
+/** Progress event emitted by Rust during `install_mod`. */
+export interface InstallProgressEvent {
+  modId: string;
+  stage: InstallStage;
+  /** Integer 0 to 100. */
+  percent: number;
+}
+
+export type ModActionResult =
+  | { outcome: "ok"; snapshot: InstalledModsSnapshot }
+  | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
+  | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot };
+
+export type InstallModResult =
+  | {
+      outcome: "installed";
+      snapshot: InstalledModsSnapshot;
+      scanned: boolean;
+      /** Non-null when Defender could not run and the mod was installed without a shield. */
+      defenderNotice: string | null;
+    }
+  | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
+  | { outcome: "failed"; reason: string; snapshot: InstalledModsSnapshot };
+
+export interface DefenderPreference {
+  /** True once the player has answered the first-download Defender prompt. */
+  prompted: boolean;
+  /** Whether downloads are scanned with Windows Defender (`MpCmdRun.exe`). */
+  enabled: boolean;
+}
+
+export type CloseGameResult =
+  | { outcome: "closed" }
+  | { outcome: "notRunning" }
+  | { outcome: "stillRunning"; reason: string };
+
+/** Mod installation, switching, removal, folder opening and Steam launch; zero paths or URLs (F13). */
+export interface ModsBridge {
+  list(): Promise<InstalledModsSnapshot>;
+  setEnabled(modId: string, enabled: boolean): Promise<ModActionResult>;
+  install(
+    modId: string,
+    version?: string | null,
+    scanWithDefender?: boolean | null,
+  ): Promise<InstallModResult>;
+  remove(modId: string): Promise<ModActionResult>;
+  openModsFolder(): Promise<void>;
+  closeGame(): Promise<CloseGameResult>;
+  launchGame(): Promise<void>;
+  defenderPreference(): Promise<DefenderPreference>;
+  setDefenderPreference(enabled: boolean): Promise<DefenderPreference>;
+  onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
@@ -79,6 +168,8 @@ export interface Bridge {
   refreshCatalogue(): Promise<CatalogueStatus>;
   /** Persisted favourited listing IDs. */
   readonly favourites: FavouritesBridge;
+  /** Installed mods, switching, downloads, removal and Steam game launch. */
+  readonly mods: ModsBridge;
   /** First-run terms, folder picker and game build detection. */
   readonly setup: SetupBridge;
   /** The window the interface is shown in. */
