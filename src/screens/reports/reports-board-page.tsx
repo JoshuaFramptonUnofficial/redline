@@ -67,6 +67,8 @@ export interface ReportsBoardPageProps {
   onFlushOutbox: () => void;
   onCancelQueued: (queueId: string) => void;
   flushingOutbox: boolean;
+  flashNotice?: { text: string; queued?: boolean } | null;
+  onDismissFlashNotice?: () => void;
 }
 
 export function ReportsBoardPage({
@@ -91,6 +93,8 @@ export function ReportsBoardPage({
   onFlushOutbox,
   onCancelQueued,
   flushingOutbox,
+  flashNotice = null,
+  onDismissFlashNotice,
 }: ReportsBoardPageProps) {
   const [copiedDiscord, setCopiedDiscord] = useState(false);
 
@@ -114,12 +118,12 @@ export function ReportsBoardPage({
   const visibleReports = useMemo(
     () =>
       filterReportsForBoard(reports, {
-        scope,
-        selectedModId,
+        scope: myReportsOnly ? "all" : scope,
+        selectedModId: myReportsOnly ? null : selectedModId,
         installedModIds,
-        showGameBugs,
+        showGameBugs: myReportsOnly ? true : showGameBugs,
       }),
-    [reports, scope, selectedModId, installedModIds, showGameBugs],
+    [reports, myReportsOnly, scope, selectedModId, installedModIds, showGameBugs],
   );
 
   const grouped = useMemo(
@@ -378,6 +382,35 @@ export function ReportsBoardPage({
             </Button>
           </div>
         </div>
+
+        {flashNotice && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-2.5"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 text-body text-text">
+              {flashNotice.queued ? (
+                <CloudOff
+                  className="size-4 shrink-0 text-second"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Check
+                  className="size-4 shrink-0 text-green"
+                  aria-hidden="true"
+                />
+              )}
+              <span>{flashNotice.text}</span>
+            </div>
+            {onDismissFlashNotice && (
+              <IconButton
+                icon={X}
+                label="Dismiss notice"
+                onClick={onDismissFlashNotice}
+              />
+            )}
+          </div>
+        )}
 
         {offline && (
           <div

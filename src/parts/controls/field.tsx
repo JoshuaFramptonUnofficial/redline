@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { TriangleAlert } from "lucide-react";
 import {
   Field as KitField,
   FieldError,
@@ -32,7 +33,8 @@ export function Field({
       </FieldLabel>
       {children}
       {error ? (
-        <FieldError className="text-text">
+        <FieldError className="flex items-center gap-1.5 text-amber">
+          <TriangleAlert className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="text-small leading-normal">{error}</span>
         </FieldError>
       ) : null}

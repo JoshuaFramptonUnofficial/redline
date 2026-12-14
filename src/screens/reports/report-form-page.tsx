@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronUp,
-  CloudOff,
   Copy,
   FileText,
   Film,
@@ -85,12 +84,6 @@ type SubmitNotice = {
   detail: string;
 };
 
-type CompletedState = {
-  outcome: "submitted" | "queued";
-  id: string;
-  modTitle: string;
-};
-
 export function ReportFormPage({
   listings,
   installedMods,
@@ -154,8 +147,16 @@ export function ReportFormPage({
 
   const [submitting, setSubmitting] = useState(false);
   const [submitNotice, setSubmitNotice] = useState<SubmitNotice | null>(null);
-  const [completed, setCompleted] = useState<CompletedState | null>(null);
   const [copiedDiscord, setCopiedDiscord] = useState(false);
+
+  // Keep latest callbacks in refs so parent re-renders never cancel the similar-report
+  // debounce timer or re-run prepareRecentLog / overwrite the user's log checkbox.
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const onPrepareRecentLogRef = useRef(onPrepareRecentLog);
+  onPrepareRecentLogRef.current = onPrepareRecentLog;
+  const onFindSimilarRef = useRef(onFindSimilar);
+  onFindSimilarRef.current = onFindSimilar;
 
   const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
 
@@ -202,18 +203,19 @@ export function ReportFormPage({
       }
 
       event.preventDefault();
-      onBack();
+      onBackRef.current();
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onBack]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     setLogLoading(true);
 
-    void onPrepareRecentLog()
+    void onPrepareRecentLogRef
+      .current()
       .then((summary) => {
         if (cancelled) return;
         setLogSummary(summary);
@@ -231,11 +233,11 @@ export function ReportFormPage({
     return () => {
       cancelled = true;
     };
-  }, [onPrepareRecentLog]);
+  }, []);
 
   useEffect(() => {
     const trimmed = title.trim();
-    if (!selectedModId || isGameBug || trimmed.length < 3) {
+    if (!selectedModId || isGameBug || trimmed.length < 2) {
       setSimilarReports([]);
       setSimilarLoading(false);
       return;
@@ -246,7 +248,8 @@ export function ReportFormPage({
 
     const timer = window.setTimeout(() => {
       setSimilarLoading(true);
-      void onFindSimilar(selectedModId, trimmed)
+      void onFindSimilarRef
+        .current(selectedModId, trimmed)
         .then((matches) => {
           if (similarSeqRef.current !== requestSeq) return;
           setSimilarReports(matches);
@@ -263,7 +266,7 @@ export function ReportFormPage({
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [selectedModId, isGameBug, title, onFindSimilar]);
+  }, [selectedModId, isGameBug, title]);
 
   const imageCount = attachments.filter((att) => att.kind === "image").length;
   const clipCount = attachments.filter((att) => att.kind === "clip").length;
@@ -333,11 +336,40 @@ export function ReportFormPage({
 
     if (hasReportFormErrors(validationErrors)) {
       setErrors(validationErrors);
+      const messages = Object.values(validationErrors).filter(
+        (msg): msg is string => typeof msg === "string" && msg.length > 0,
+      );
+      setSubmitNotice({
+        title: "Check the required fields",
+        detail: messages.join(" "),
+      });
+      const firstErrorElementId = validationErrors.gameBuild
+        ? "report-game-build"
+        : validationErrors.title
+          ? "report-title"
+          : validationErrors.description
+            ? "report-description"
+            : validationErrors.steps
+              ? "report-steps"
+              : validationErrors.reporterDiscord
+                ? "report-discord"
+                : null;
+      if (firstErrorElementId && typeof document !== "undefined") {
+        const el = document.getElementById(firstErrorElementId);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          el.focus();
+        }
+      }
       return;
     }
 
     const parsedBuild = parseGameBuild(gameBuildInput);
     if (!selectedModId || parsedBuild === null) {
+      setSubmitNotice({
+        title: "Check the required fields",
+        detail: "Choose a mod and a valid game build number before sending.",
+      });
       return;
     }
 
@@ -364,24 +396,12 @@ export function ReportFormPage({
 
       if (result.outcome === "submitted") {
         await onClearDraftAttachments().catch(() => undefined);
-        const modTitle = resolveModTitle(selectedModId, listings, installedMods);
-        setCompleted({
-          outcome: "submitted",
-          id: result.id,
-          modTitle,
-        });
         onDone({ outcome: "submitted", id: result.id, modId: selectedModId });
         return;
       }
 
       if (result.outcome === "queued") {
         await onClearDraftAttachments().catch(() => undefined);
-        const modTitle = resolveModTitle(selectedModId, listings, installedMods);
-        setCompleted({
-          outcome: "queued",
-          id: result.queueId,
-          modTitle,
-        });
         onDone({ outcome: "queued", id: result.queueId, modId: selectedModId });
         return;
       }
@@ -410,63 +430,20 @@ export function ReportFormPage({
           ? `${result.message} (Reference: ${result.requestId})`
           : result.message || "Could not send your report. Your draft is still here.",
       });
-    } catch {
+    } catch (err) {
+      const detail =
+        typeof err === "string" && err.trim().length > 0
+          ? err
+          : err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : "Something went wrong while sending. Your draft is still here.";
       setSubmitNotice({
         title: "Could not send report",
-        detail: "Something went wrong while sending. Your draft is still here.",
+        detail,
       });
     } finally {
       setSubmitting(false);
     }
-  }
-
-  if (completed) {
-    return (
-      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 pt-3 pb-16">
-        <header className="rounded-2xl border border-line bg-card p-5">
-          <div className="flex items-center gap-3">
-            <IconButton icon={ChevronLeft} label="Back" onClick={onBack} />
-            <h1 className="headline text-section leading-none text-text">
-              {completed.outcome === "submitted"
-                ? "Report sent"
-                : "Report queued"}
-            </h1>
-          </div>
-        </header>
-
-        <section className="flex flex-col gap-4 rounded-2xl border border-line bg-card p-6">
-          <div className="flex items-start gap-3">
-            {completed.outcome === "queued" ? (
-              <CloudOff
-                className="mt-0.5 size-5 shrink-0 text-second"
-                aria-hidden="true"
-              />
-            ) : (
-              <Check
-                className="mt-0.5 size-5 shrink-0 text-text"
-                aria-hidden="true"
-              />
-            )}
-            <div className="flex flex-col gap-1.5">
-              <p className="text-body text-text">
-                {completed.outcome === "submitted"
-                  ? `Your report for ${completed.modTitle} is now on the board.`
-                  : `You are offline. Your report for ${completed.modTitle} is saved and will send when Redline reconnects.`}
-              </p>
-              <p className="numeral text-small text-second">
-                Reference: {completed.id}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex justify-end pt-2">
-            <Button variant="plain" onClick={onBack}>
-              Back to reports
-            </Button>
-          </div>
-        </section>
-      </div>
-    );
   }
 
   const redactionItems = logSummary
@@ -525,9 +502,8 @@ export function ReportFormPage({
               </Button>
             </div>
           </div>
-        ) : (
-          selectedModId && (
-            <>
+        ) : selectedModId ? (
+          <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Mod version" htmlFor="report-mod-version">
                   <TextField
@@ -890,8 +866,16 @@ export function ReportFormPage({
                   {submitting ? "Sending" : "Submit report"}
                 </Button>
               </div>
-            </>
-          )
+          </>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+            <p className="text-small text-second">
+              Choose a mod above to fill in your report, or pick No mod (game bug).
+            </p>
+            <Button type="button" variant="plain" onClick={onBack}>
+              Cancel
+            </Button>
+          </div>
         )}
       </form>
     </div>

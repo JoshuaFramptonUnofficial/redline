@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -91,6 +91,16 @@ export function ReportDetailPage({
     [report.attachments],
   );
 
+  const imageAttachmentIdsKey = useMemo(
+    () => imageAttachments.map((att) => att.id).join(","),
+    [imageAttachments],
+  );
+
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const onLoadAttachmentPreviewRef = useRef(onLoadAttachmentPreview);
+  onLoadAttachmentPreviewRef.current = onLoadAttachmentPreview;
+
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -122,31 +132,33 @@ export function ReportDetailPage({
       }
 
       event.preventDefault();
-      onBack();
+      onBackRef.current();
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onBack]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const ids = imageAttachmentIdsKey ? imageAttachmentIdsKey.split(",") : [];
 
     setPreviews(() => {
       const initial: Record<string, PreviewState> = {};
-      for (const att of imageAttachments) {
-        initial[att.id] = { status: "loading" };
+      for (const id of ids) {
+        initial[id] = { status: "loading" };
       }
       return initial;
     });
 
-    for (const att of imageAttachments) {
-      void onLoadAttachmentPreview(att.id)
+    for (const id of ids) {
+      void onLoadAttachmentPreviewRef
+        .current(id)
         .then((result) => {
           if (cancelled) return;
           setPreviews((prev) => ({
             ...prev,
-            [att.id]:
+            [id]:
               result && result.dataUrl
                 ? { status: "ready", dataUrl: result.dataUrl }
                 : { status: "unavailable" },
@@ -156,7 +168,7 @@ export function ReportDetailPage({
           if (cancelled) return;
           setPreviews((prev) => ({
             ...prev,
-            [att.id]: { status: "unavailable" },
+            [id]: { status: "unavailable" },
           }));
         });
     }
@@ -164,7 +176,7 @@ export function ReportDetailPage({
     return () => {
       cancelled = true;
     };
-  }, [imageAttachments, onLoadAttachmentPreview]);
+  }, [report.id, imageAttachmentIdsKey]);
 
   async function handleMeToo() {
     if (meTooBusy || alreadyMeToo) return;

@@ -131,6 +131,25 @@ export function SupportFormPage({
 
     if (hasSupportFormErrors(validationErrors)) {
       setErrors(validationErrors);
+      const messages = Object.values(validationErrors).filter(
+        (msg): msg is string => typeof msg === "string" && msg.length > 0,
+      );
+      setNotice({
+        title: "Check the required fields",
+        detail: messages.join(" "),
+      });
+      const firstId = validationErrors.description
+        ? "support-description"
+        : validationErrors.contact
+          ? "support-contact"
+          : null;
+      if (firstId && typeof document !== "undefined") {
+        const el = document.getElementById(firstId);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          el.focus();
+        }
+      }
       return;
     }
 
@@ -191,10 +210,16 @@ export function SupportFormPage({
           ? `${result.message} (Reference: ${result.requestId})`
           : result.message || "Could not send your request. Your message is still here.",
       });
-    } catch {
+    } catch (err) {
+      const detail =
+        typeof err === "string" && err.trim().length > 0
+          ? err
+          : err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : "Something went wrong while sending. Your message is still here.";
       setNotice({
         title: "Could not send request",
-        detail: "Something went wrong while sending. Your message is still here.",
+        detail,
       });
     } finally {
       setSubmitting(false);

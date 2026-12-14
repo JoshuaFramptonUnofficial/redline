@@ -163,7 +163,13 @@ export default function App() {
   const [flushingOutbox, setFlushingOutbox] = useState(false);
   const [openReport, setOpenReport] = useState<BugReport | null>(null);
   const [reportFormOpen, setReportFormOpen] = useState(false);
+  const [reportFormKey, setReportFormKey] = useState(0);
   const [reportFormInitialModId, setReportFormInitialModId] = useState<string | null>(null);
+  const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
+  const [reportsFlashNotice, setReportsFlashNotice] = useState<{
+    text: string;
+    queued?: boolean;
+  } | null>(null);
   const [supportOpen, setSupportOpen] = useState(false);
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
@@ -862,7 +868,7 @@ export default function App() {
   useEffect(() => {
     if (activePage !== "reports") return;
     void loadReportsBoard();
-  }, [activePage, loadReportsBoard]);
+  }, [activePage, reportsRefreshTick, loadReportsBoard]);
 
   const handleFlushOutbox = useCallback(async () => {
     if (outboxFlushInFlightRef.current) return;
@@ -970,14 +976,126 @@ export default function App() {
     setOpenReport(null);
     setSupportOpen(false);
     setReportFormInitialModId(modId ?? null);
+    setReportFormKey((prev) => prev + 1);
     setReportFormOpen(true);
   }, []);
+
+  const handleCloseReportForm = useCallback(() => {
+    void bridge.reports.clearDraftAttachments().catch(() => {});
+    setReportFormOpen(false);
+  }, []);
+
+  const handleFindSimilarReports = useCallback(
+    (modId: string, query: string) => bridge.reports.findSimilar(modId, query),
+    [],
+  );
+
+  const handlePickReportAttachments = useCallback(
+    (kind: "image" | "clip") => bridge.reports.pickAttachments(kind),
+    [],
+  );
+
+  const handleRemoveDraftAttachment = useCallback(
+    (id: string) => bridge.reports.removeDraftAttachment(id),
+    [],
+  );
+
+  const handleClearDraftAttachments = useCallback(
+    () => bridge.reports.clearDraftAttachments(),
+    [],
+  );
+
+  const handlePrepareRecentLog = useCallback(
+    () => bridge.reports.prepareRecentLog(),
+    [],
+  );
+
+  const handleSubmitBugReport = useCallback(
+    async (input: Parameters<typeof bridge.reports.submit>[0]) => {
+      const res = await bridge.reports.submit(input);
+      if (res.outcome === "submitted" || res.outcome === "queued") {
+        void Promise.all([
+          bridge.reports.myReports().catch(() => null),
+          bridge.reports.counts().catch(() => null),
+        ]).then(([snap, counts]) => {
+          if (snap) setMyReportsSnapshot(snap);
+          if (counts) setReportCounts(counts);
+        });
+      }
+      return res;
+    },
+    [],
+  );
+
+  const handleReportFormDone = useCallback(
+    ({
+      outcome,
+      modId,
+    }: {
+      outcome: "submitted" | "queued";
+      id: string;
+      modId: string;
+    }) => {
+      setReportFormOpen(false);
+      setOpenListingId(null);
+      setOpenNewsId(null);
+      setActivePage("reports");
+      if (outcome === "queued") {
+        setMyReportsOnly(true);
+        setReportsFlashNotice({
+          text: "Offline. Report saved to send when Redline reconnects.",
+          queued: true,
+        });
+      } else {
+        setMyReportsOnly(false);
+        if (reportScope === "mod" && modId) {
+          setReportSelectedModId(modId);
+        }
+        setReportsFlashNotice({
+          text: "Report posted to the board.",
+          queued: false,
+        });
+      }
+      setReportsRefreshTick((prev) => prev + 1);
+    },
+    [reportScope],
+  );
+
+  const handleLoadReportAttachmentPreview = useCallback(
+    (attachmentId: string) => bridge.reports.getAttachmentPreview(attachmentId),
+    [],
+  );
+
+  const handleSaveReportAttachment = useCallback(
+    (attachmentId: string) => bridge.reports.saveAttachment(attachmentId),
+    [],
+  );
+
+  const handleSubmitSupport = useCallback(
+    async (input: Parameters<typeof bridge.support.submit>[0]) => {
+      const res = await bridge.support.submit(input);
+      if (res.outcome === "queued") {
+        const list = await bridge.support.listQueued().catch(() => null);
+        if (list) setQueuedSupport(list);
+      }
+      return res;
+    },
+    [],
+  );
 
   const handleOpenSupport = useCallback(() => {
     setSettingsOpen(false);
     setOpenReport(null);
     setReportFormOpen(false);
     setSupportOpen(true);
+  }, []);
+
+  const handleCloseSupport = useCallback(() => {
+    setSupportOpen(false);
+  }, []);
+
+  const handleCloseReportDetail = useCallback(() => {
+    setOpenReport(null);
   }, []);
 
   const pages: PageEntry[] = useMemo(() => {
@@ -1479,10 +1597,11 @@ export default function App() {
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
   const playReady = isParts ? demo.playReady : readyGame.source === "steam";
 
-  // Pre-blurred dimmed backdrop from the open mod's main picture (Plan 4 D9, Plan 6 D3).
-  const modBackdrop = openListing
-    ? resolvePictureUrl(openListing.screenshots[0]) || null
-    : null;
+  // Pre-blurred dimmed backdrop only when a Mod Page is the active top pushed view.
+  const modBackdrop =
+    !supportOpen && !openReport && !reportFormOpen && !openNewsPost && openListing
+      ? resolvePictureUrl(openListing.screenshots[0]) || null
+      : null;
 
   async function handleRecheck() {
     setRechecking(true);
@@ -1553,15 +1672,8 @@ export default function App() {
       <SupportFormPage
         queuedRequests={queuedSupport}
         flushingOutbox={flushingOutbox}
-        onBack={() => setSupportOpen(false)}
-        onSubmit={async (input) => {
-          const res = await bridge.support.submit(input);
-          if (res.outcome === "queued") {
-            const list = await bridge.support.listQueued().catch(() => null);
-            if (list) setQueuedSupport(list);
-          }
-          return res;
-        }}
+        onBack={handleCloseSupport}
+        onSubmit={handleSubmitSupport}
         onFlushOutbox={handleFlushOutbox}
         onCancelQueued={handleCancelQueuedSubmission}
       />
@@ -1571,55 +1683,28 @@ export default function App() {
         modTitle={resolveModTitle(openReport.modId, allListings)}
         alreadyMeToo={myReportsSnapshot.meTooIds.includes(openReport.id)}
         alreadyFlagged={myReportsSnapshot.flaggedIds.includes(openReport.id)}
-        onBack={() => setOpenReport(null)}
+        onBack={handleCloseReportDetail}
         onMeToo={handleMeTooReport}
         onFlag={handleFlagReport}
-        onLoadAttachmentPreview={(attachmentId) =>
-          bridge.reports.getAttachmentPreview(attachmentId)
-        }
-        onSaveAttachment={(attachmentId) => bridge.reports.saveAttachment(attachmentId)}
+        onLoadAttachmentPreview={handleLoadReportAttachmentPreview}
+        onSaveAttachment={handleSaveReportAttachment}
       />
     ) : reportFormOpen ? (
       <ReportFormPage
+        key={reportFormKey}
         listings={allListings}
         installedMods={modsSnapshot?.mods ?? []}
         gameBuild={readyGame.build}
         initialModId={reportFormInitialModId}
-        onBack={() => {
-          void bridge.reports.clearDraftAttachments().catch(() => {});
-          setReportFormOpen(false);
-        }}
-        onFindSimilar={(modId, query) => bridge.reports.findSimilar(modId, query)}
+        onBack={handleCloseReportForm}
+        onFindSimilar={handleFindSimilarReports}
         onOpenSimilarReport={handleOpenSimilarReport}
-        onPickAttachments={(kind) => bridge.reports.pickAttachments(kind)}
-        onRemoveDraftAttachment={(id) => bridge.reports.removeDraftAttachment(id)}
-        onClearDraftAttachments={() => bridge.reports.clearDraftAttachments()}
-        onPrepareRecentLog={() => bridge.reports.prepareRecentLog()}
-        onSubmit={async (input) => {
-          const res = await bridge.reports.submit(input);
-          if (res.outcome === "submitted" || res.outcome === "queued") {
-            void Promise.all([
-              bridge.reports.myReports().catch(() => null),
-              bridge.reports.counts().catch(() => null),
-            ]).then(([snap, counts]) => {
-              if (snap) setMyReportsSnapshot(snap);
-              if (counts) setReportCounts(counts);
-            });
-          }
-          return res;
-        }}
-        onDone={({ outcome, modId }) => {
-          setReportFormOpen(false);
-          setOpenListingId(null);
-          setOpenNewsId(null);
-          setActivePage("reports");
-          if (outcome === "queued") {
-            setMyReportsOnly(true);
-          } else if (reportScope === "mod" && modId) {
-            setReportSelectedModId(modId);
-          }
-          void loadReportsBoard();
-        }}
+        onPickAttachments={handlePickReportAttachments}
+        onRemoveDraftAttachment={handleRemoveDraftAttachment}
+        onClearDraftAttachments={handleClearDraftAttachments}
+        onPrepareRecentLog={handlePrepareRecentLog}
+        onSubmit={handleSubmitBugReport}
+        onDone={handleReportFormDone}
       />
     ) : openNewsPost ? (
       <NewsPage post={openNewsPost} onBack={() => setOpenNewsId(null)} />
@@ -1828,6 +1913,8 @@ export default function App() {
             onFlushOutbox={() => void handleFlushOutbox()}
             onCancelQueued={(queueId) => void handleCancelQueuedSubmission(queueId)}
             flushingOutbox={flushingOutbox}
+            flashNotice={reportsFlashNotice}
+            onDismissFlashNotice={() => setReportsFlashNotice(null)}
           />
         ) : (
           <BrowsePage
