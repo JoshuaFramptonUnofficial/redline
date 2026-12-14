@@ -13,7 +13,7 @@ export type CatalogueStatus =
       stale?: boolean;
       /** True when the cached catalogue is older than 30 days and downloads must wait (F8). */
       expiredForDownloads?: boolean;
-      source?: "cache" | "dev";
+      source?: "live" | "cache" | "dev";
     }
   | { state: "failed"; reason: string }
   | {
@@ -184,12 +184,23 @@ export interface ModsBridge {
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
 }
 
+/** Display-only download counts returned by the API (`GET /downloads/counts`). */
+export interface DownloadCountSummary {
+  total: number;
+  recent7d: number;
+  byVersion?: Record<string, number>;
+}
+
+export type DownloadCountsRecord = Record<string, DownloadCountSummary>;
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
   catalogue(): Promise<CatalogueStatus>;
-  /** Re-checks the cached/signed catalogue (and fetches from the API once Plan 7 lands). */
+  /** Fetches, verifies, and caches the signed catalogue from the API (falls back to cache offline). */
   refreshCatalogue(): Promise<CatalogueStatus>;
+  /** Display-only download counts from the API; returns `{}` gracefully when offline. */
+  downloadCounts(): Promise<DownloadCountsRecord>;
   /** Persisted favourited listing IDs. */
   readonly favourites: FavouritesBridge;
   /** Installed mods, switching, downloads, removal and Steam game launch. */

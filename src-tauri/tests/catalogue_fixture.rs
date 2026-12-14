@@ -3,7 +3,10 @@
 //! way to the interface.
 
 use base64::Engine as _;
-use redline_lib::catalogue::{CatalogueError, ListingKind, TrustedKey, parse_and_verify};
+use redline_lib::catalogue::{
+    CatalogueError, ListingKind, MasterTrustedKey, TrustedKey, parse_and_verify,
+    parse_and_verify_with_master,
+};
 use serde_json::Value;
 
 const ENVELOPE: &str = include_str!("../../fixtures/catalogue/catalogue.json");
@@ -210,4 +213,71 @@ fn a_changed_test_catalogue_is_refused() {
         matches!(result, Err(CatalogueError::BadSignature)),
         "a changed payload must not pass"
     );
+}
+
+#[test]
+fn external_signed_catalogue_verifies_unchanged_when_env_provided() {
+    let Ok(file_path) = std::env::var("REDLINE_TEST_CATALOGUE_FILE") else {
+        return;
+    };
+    let raw = std::fs::read(&file_path).expect("read external signed catalogue");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+
+    let catalogue = if let Ok(master_b64) = std::env::var("REDLINE_TEST_MASTER_PUB") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(master_b64.trim())
+            .expect("master pub base64");
+        let master = MasterTrustedKey {
+            public_key: bytes.try_into().expect("master pub 32 bytes"),
+        };
+        let verified = parse_and_verify_with_master(&raw, &master, None, now_secs)
+            .expect("external master-chained catalogue must verify unchanged");
+
+        // Rollback check: a higher seen number must reject it.
+        let rollback =
+            parse_and_verify_with_master(&raw, &master, Some(verified.number + 1), now_secs);
+        assert!(matches!(rollback, Err(CatalogueError::OldCatalogue { .. })));
+
+        // Tamper check: flipping a single byte in the payload must fail signature verification.
+        let tampered = String::from_utf8(raw.clone()).expect("utf8").replacen(
+            "\"schemaVersion\":1",
+            "\"schemaVersion\":2",
+            1,
+        );
+        let tamper_err = parse_and_verify_with_master(tampered.as_bytes(), &master, None, now_secs);
+        assert!(matches!(tamper_err, Err(CatalogueError::BadSignature)));
+
+        verified
+    } else {
+        let verified = parse_and_verify(&raw, &dev_key("dev"), None)
+            .expect("external dev-signed catalogue must verify unchanged");
+
+        let rollback = parse_and_verify(&raw, &dev_key("dev"), Some(verified.number + 1));
+        assert!(matches!(rollback, Err(CatalogueError::OldCatalogue { .. })));
+
+        let tampered = String::from_utf8(raw.clone()).expect("utf8").replacen(
+            "\"schemaVersion\":1",
+            "\"schemaVersion\":2",
+            1,
+        );
+        let tamper_err = parse_and_verify(tampered.as_bytes(), &dev_key("dev"), None);
+        assert!(matches!(tamper_err, Err(CatalogueError::BadSignature)));
+
+        verified
+    };
+
+    assert_eq!(catalogue.schema_version, 1);
+    assert!(catalogue.number >= 1);
+    let revive = catalogue
+        .listings
+        .iter()
+        .find(|listing| listing.id == "legacy05.module3-active-26369083")
+        .expect("Project 05 Revive listing must be present");
+    assert_eq!(revive.title, "Project 05 Revive");
+    assert_eq!(revive.versions.len(), 1);
+    assert_eq!(revive.versions[0].version, "2.2.1");
+    assert_eq!(revive.versions[0].size_bytes, 826_446_301);
 }

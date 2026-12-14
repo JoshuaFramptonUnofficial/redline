@@ -7,6 +7,7 @@ import type {
   CatalogueStatus,
   CloseGameResult,
   DefenderPreference,
+  DownloadCountsRecord,
   FolderPickResult,
   InstalledModsSnapshot,
   InstallModResult,
@@ -53,6 +54,8 @@ export const tauriBridge: Bridge = {
   kind: "tauri",
   catalogue: () => fetchCatalogueCommand("get_catalogue"),
   refreshCatalogue: () => fetchCatalogueCommand("refresh_catalogue"),
+  downloadCounts: () =>
+    invoke<DownloadCountsRecord>("get_download_counts").catch(() => ({})),
   favourites: {
     list: () => invoke<string[]>("get_favourites"),
     set: (modId, favourite) => invoke<string[]>("set_favourite", { modId, favourite }),

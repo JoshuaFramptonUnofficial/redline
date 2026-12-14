@@ -463,6 +463,7 @@ export function createMockBridge(load: () => Promise<unknown>): Bridge {
     window: tabWindow,
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,
+    downloadCounts: async () => ({}),
   };
 }
 

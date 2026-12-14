@@ -22,9 +22,16 @@ use std::io::Read as _;
 use std::path::Path;
 
 pub mod cache;
+pub mod fetch;
 
 #[cfg(dev)]
 pub mod dev_catalogue;
+
+/// Domain separation prefix signed by the offline master key when authorising a quarterly server key.
+pub const SERVER_KEY_AUTH_DOMAIN: &str = "redline-server-key-v1";
+
+/// Hard upper bound on a quarterly server key authorisation window (100 days).
+pub const MAX_SERVER_KEY_VALIDITY_SECS: i64 = 100 * 24 * 60 * 60;
 
 /// Name of the cached signed catalogue file inside Redline's local config directory.
 pub const CACHE_FILE_NAME: &str = "catalogue.json";
@@ -38,10 +45,24 @@ pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
 );
 
-/// The one signing key the launcher accepts for the mods list.
+/// The one signing key the launcher accepts for single-key verification (e.g. dev builds).
+#[derive(Debug, Clone)]
 pub struct TrustedKey {
     pub key_id: String,
     pub public_key: [u8; 32],
+}
+
+/// The offline master public key used to verify quarterly server key authorisations (CONCEPT §5).
+#[derive(Debug, Clone)]
+pub struct MasterTrustedKey {
+    pub public_key: [u8; 32],
+}
+
+/// Verification key mode supported by [`parse_and_verify_any`].
+#[derive(Debug, Clone)]
+pub enum VerificationKey {
+    Single(TrustedKey),
+    Master(MasterTrustedKey),
 }
 
 /// Everything that can stop a catalogue from being trusted.
@@ -53,6 +74,8 @@ pub enum CatalogueError {
     BadSignature,
     /// Signed with a key the launcher does not trust.
     UntrustedKey { expected: String, got: String },
+    /// Signed with a quarterly server key outside its authorised validity window.
+    ExpiredKey { key_id: String },
     /// Older than a catalogue already seen.
     OldCatalogue { seen: u64, got: u64 },
     /// Made for a newer launcher.
@@ -78,6 +101,12 @@ impl core::fmt::Display for CatalogueError {
                 write!(
                     f,
                     "The mods list was signed by \"{got}\", but Redline only trusts \"{expected}\", so it was not used."
+                )
+            }
+            CatalogueError::ExpiredKey { key_id } => {
+                write!(
+                    f,
+                    "The mods list signing key \"{key_id}\" has expired or is not valid yet, so it was not used."
                 )
             }
             CatalogueError::OldCatalogue { seen, got } => {
@@ -223,36 +252,35 @@ struct Envelope<'a> {
     signature: EnvelopeSignature,
 }
 
+/// Master-signed quarterly authorisation attached to a server key signature.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerKeyAuthorization {
+    pub key_id: String,
+    pub public_key: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub master_signature: String,
+}
+
 /// The signature half of the envelope.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnvelopeSignature {
     key_id: String,
     value: String,
+    #[serde(default)]
+    authorization: Option<ServerKeyAuthorization>,
 }
 
-/// Check a `catalogue.json` file and read it, in that order.
-///
-/// `trusted` is the only key the launcher accepts. `last_seen_number` is the
-/// number of the catalogue already in use: a file with a lower number is a
-/// stale copy and is refused, the same number is accepted as a repeat.
-pub fn parse_and_verify(
-    bytes: &[u8],
-    trusted: &TrustedKey,
+fn verify_payload_signature_and_parse(
+    payload_str: &str,
+    signature_b64: &str,
+    public_key_bytes: &[u8; 32],
     last_seen_number: Option<u64>,
 ) -> Result<Catalogue, CatalogueError> {
-    let envelope: Envelope = serde_json::from_slice(bytes)
-        .map_err(|error| CatalogueError::Malformed(error.to_string()))?;
-
-    if envelope.signature.key_id != trusted.key_id {
-        return Err(CatalogueError::UntrustedKey {
-            expected: trusted.key_id.clone(),
-            got: envelope.signature.key_id.clone(),
-        });
-    }
-
     let signature_bytes = BASE64
-        .decode(&envelope.signature.value)
+        .decode(signature_b64)
         .map_err(|_| CatalogueError::BadSignature)?;
     if signature_bytes.len() != 64 {
         return Err(CatalogueError::BadSignature);
@@ -260,7 +288,7 @@ pub fn parse_and_verify(
 
     // A trusted key that is not a valid Ed25519 key can never verify anything,
     // so the same answer as a wrong signature is the honest one.
-    let verifying_key = match VerifyingKey::from_bytes(&trusted.public_key) {
+    let verifying_key = match VerifyingKey::from_bytes(public_key_bytes) {
         Ok(key) => key,
         Err(_) => return Err(CatalogueError::BadSignature),
     };
@@ -269,13 +297,13 @@ pub fn parse_and_verify(
         Err(_) => return Err(CatalogueError::BadSignature),
     };
     if verifying_key
-        .verify_strict(envelope.payload.get().as_bytes(), &signature)
+        .verify_strict(payload_str.as_bytes(), &signature)
         .is_err()
     {
         return Err(CatalogueError::BadSignature);
     }
 
-    let catalogue: Catalogue = serde_json::from_str(envelope.payload.get())
+    let catalogue: Catalogue = serde_json::from_str(payload_str)
         .map_err(|error| CatalogueError::Malformed(error.to_string()))?;
 
     if catalogue.schema_version != 1 {
@@ -299,6 +327,147 @@ pub fn parse_and_verify(
     }
 
     Ok(catalogue)
+}
+
+/// Check a `catalogue.json` file and read it, in that order.
+///
+/// `trusted` is the only key the launcher accepts. `last_seen_number` is the
+/// number of the catalogue already in use: a file with a lower number is a
+/// stale copy and is refused, the same number is accepted as a repeat.
+pub fn parse_and_verify(
+    bytes: &[u8],
+    trusted: &TrustedKey,
+    last_seen_number: Option<u64>,
+) -> Result<Catalogue, CatalogueError> {
+    let envelope: Envelope = serde_json::from_slice(bytes)
+        .map_err(|error| CatalogueError::Malformed(error.to_string()))?;
+
+    if envelope.signature.key_id != trusted.key_id {
+        return Err(CatalogueError::UntrustedKey {
+            expected: trusted.key_id.clone(),
+            got: envelope.signature.key_id.clone(),
+        });
+    }
+
+    verify_payload_signature_and_parse(
+        envelope.payload.get(),
+        &envelope.signature.value,
+        &trusted.public_key,
+        last_seen_number,
+    )
+}
+
+/// Checks a `catalogue.json` envelope signed by a quarterly server key whose
+/// `signature.authorization` is signed by the offline `master` key (CONCEPT §5).
+pub fn parse_and_verify_with_master(
+    bytes: &[u8],
+    master: &MasterTrustedKey,
+    last_seen_number: Option<u64>,
+    now_unix_secs: u64,
+) -> Result<Catalogue, CatalogueError> {
+    let envelope: Envelope = serde_json::from_slice(bytes)
+        .map_err(|error| CatalogueError::Malformed(error.to_string()))?;
+
+    let Some(auth) = envelope.signature.authorization.as_ref() else {
+        return Err(CatalogueError::BadSignature);
+    };
+
+    if auth.key_id.trim().is_empty() || auth.key_id != envelope.signature.key_id {
+        return Err(CatalogueError::UntrustedKey {
+            expected: auth.key_id.clone(),
+            got: envelope.signature.key_id.clone(),
+        });
+    }
+
+    let not_before = cache::parse_rfc3339_unix_secs(&auth.not_before).ok_or_else(|| {
+        CatalogueError::Malformed("server key authorization notBefore is invalid".to_string())
+    })?;
+    let not_after = cache::parse_rfc3339_unix_secs(&auth.not_after).ok_or_else(|| {
+        CatalogueError::Malformed("server key authorization notAfter is invalid".to_string())
+    })?;
+    if not_before > not_after {
+        return Err(CatalogueError::Malformed(
+            "server key authorization window is inverted".to_string(),
+        ));
+    }
+    if not_after.saturating_sub(not_before) > MAX_SERVER_KEY_VALIDITY_SECS {
+        return Err(CatalogueError::Malformed(
+            "server key authorization exceeds the 100-day quarterly limit".to_string(),
+        ));
+    }
+
+    let now_i64 = i64::try_from(now_unix_secs)
+        .map_err(|_| CatalogueError::Malformed("clock timestamp overflow".to_string()))?;
+    if now_i64 < not_before || now_i64 > not_after {
+        return Err(CatalogueError::ExpiredKey {
+            key_id: auth.key_id.clone(),
+        });
+    }
+
+    let master_verifying_key =
+        VerifyingKey::from_bytes(&master.public_key).map_err(|_| CatalogueError::BadSignature)?;
+    let master_sig_bytes = BASE64
+        .decode(&auth.master_signature)
+        .map_err(|_| CatalogueError::BadSignature)?;
+    if master_sig_bytes.len() != 64 {
+        return Err(CatalogueError::BadSignature);
+    }
+    let master_sig =
+        Signature::from_slice(&master_sig_bytes).map_err(|_| CatalogueError::BadSignature)?;
+
+    let auth_message = format!(
+        "{SERVER_KEY_AUTH_DOMAIN}\n{}\n{}\n{}\n{}",
+        auth.key_id, auth.public_key, auth.not_before, auth.not_after
+    );
+    if master_verifying_key
+        .verify_strict(auth_message.as_bytes(), &master_sig)
+        .is_err()
+    {
+        return Err(CatalogueError::BadSignature);
+    }
+
+    let server_pub_bytes = BASE64
+        .decode(&auth.public_key)
+        .map_err(|_| CatalogueError::BadSignature)?;
+    let server_pub: [u8; 32] = server_pub_bytes
+        .try_into()
+        .map_err(|_| CatalogueError::BadSignature)?;
+
+    verify_payload_signature_and_parse(
+        envelope.payload.get(),
+        &envelope.signature.value,
+        &server_pub,
+        last_seen_number,
+    )
+}
+
+/// Verifies `bytes` against any single key or master->server key in `keys`,
+/// returning the verified [`Catalogue`] on the first match.
+pub fn parse_and_verify_any(
+    bytes: &[u8],
+    keys: &[VerificationKey],
+    last_seen_number: Option<u64>,
+    now_unix_secs: u64,
+) -> Result<Catalogue, CatalogueError> {
+    if keys.is_empty() {
+        return Err(CatalogueError::BadSignature);
+    }
+
+    let mut last_error: Option<CatalogueError> = None;
+    for key in keys {
+        let outcome = match key {
+            VerificationKey::Single(trusted) => parse_and_verify(bytes, trusted, last_seen_number),
+            VerificationKey::Master(master) => {
+                parse_and_verify_with_master(bytes, master, last_seen_number, now_unix_secs)
+            }
+        };
+        match outcome {
+            Ok(catalogue) => return Ok(catalogue),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or(CatalogueError::BadSignature))
 }
 
 /// Returns `true` if `name` is a Windows reserved device name (case-insensitive).

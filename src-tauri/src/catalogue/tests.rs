@@ -430,3 +430,117 @@ fn dev_browse_fixture_verifies_and_holds_only_project_05_revive() {
     let builds: Vec<u64> = catalogue.builds.iter().map(|entry| entry.build).collect();
     assert_eq!(builds, vec![26_369_083, 26_748_874, 27_174_492]);
 }
+
+fn master_signed_envelope(
+    master: &SigningKey,
+    server: &SigningKey,
+    key_id: &str,
+    auth_key_id: &str,
+    not_before: &str,
+    not_after: &str,
+    payload_text: &str,
+) -> String {
+    let server_pub = BASE64.encode(server.verifying_key().to_bytes());
+    let auth_msg =
+        format!("{SERVER_KEY_AUTH_DOMAIN}\n{auth_key_id}\n{server_pub}\n{not_before}\n{not_after}");
+    let master_sig = BASE64.encode(master.sign(auth_msg.as_bytes()).to_bytes());
+    let payload_sig = BASE64.encode(server.sign(payload_text.as_bytes()).to_bytes());
+    format!(
+        r#"{{"payload":{payload_text},"signature":{{"keyId":"{key_id}","value":"{payload_sig}","authorization":{{"keyId":"{auth_key_id}","publicKey":"{server_pub}","notBefore":"{not_before}","notAfter":"{not_after}","masterSignature":"{master_sig}"}}}}}}"#
+    )
+}
+
+#[test]
+fn master_chain_accepts_valid_quarterly_server_key() {
+    let master = SigningKey::from_bytes(&[10u8; 32]);
+    let server = SigningKey::from_bytes(&[20u8; 32]);
+    let trusted_master = MasterTrustedKey {
+        public_key: master.verifying_key().to_bytes(),
+    };
+    let envelope = master_signed_envelope(
+        &master,
+        &server,
+        "server-2026q4",
+        "server-2026q4",
+        "2026-12-01T00:00:00Z",
+        "2027-03-01T00:00:00Z",
+        &payload_with_number(3),
+    );
+
+    // 2026-12-14T12:00:00Z == 1_797_249_600
+    let catalogue =
+        parse_and_verify_with_master(envelope.as_bytes(), &trusted_master, Some(2), 1_797_249_600)
+            .expect("valid quarterly server key chain should pass");
+    assert_eq!(catalogue.number, 3);
+}
+
+#[test]
+fn master_chain_rejects_expired_overlong_mismatched_and_tampered_certs() {
+    let master = SigningKey::from_bytes(&[10u8; 32]);
+    let other_master = SigningKey::from_bytes(&[99u8; 32]);
+    let server = SigningKey::from_bytes(&[20u8; 32]);
+    let trusted_master = MasterTrustedKey {
+        public_key: master.verifying_key().to_bytes(),
+    };
+    let now_secs: u64 = 1_797_249_600; // 2026-12-14T12:00:00Z
+
+    // Expired cert (ended 2026-12-10).
+    let expired = master_signed_envelope(
+        &master,
+        &server,
+        "server-2026q3",
+        "server-2026q3",
+        "2026-09-15T00:00:00Z",
+        "2026-12-10T00:00:00Z",
+        &payload_with_number(1),
+    );
+    assert!(matches!(
+        parse_and_verify_with_master(expired.as_bytes(), &trusted_master, None, now_secs),
+        Err(CatalogueError::ExpiredKey { .. })
+    ));
+
+    // Over 100-day validity window.
+    let overlong = master_signed_envelope(
+        &master,
+        &server,
+        "server-long",
+        "server-long",
+        "2026-12-01T00:00:00Z",
+        "2027-06-01T00:00:00Z",
+        &payload_with_number(1),
+    );
+    assert!(matches!(
+        parse_and_verify_with_master(overlong.as_bytes(), &trusted_master, None, now_secs),
+        Err(CatalogueError::Malformed(_))
+    ));
+
+    // Mismatched keyId between envelope signature and authorization.
+    let mismatched = master_signed_envelope(
+        &master,
+        &server,
+        "server-2026q4",
+        "server-other",
+        "2026-12-01T00:00:00Z",
+        "2027-03-01T00:00:00Z",
+        &payload_with_number(1),
+    );
+    assert!(matches!(
+        parse_and_verify_with_master(mismatched.as_bytes(), &trusted_master, None, now_secs),
+        Err(CatalogueError::UntrustedKey { .. })
+    ));
+
+    // Signed by a different master key.
+    let wrong_master = master_signed_envelope(
+        &other_master,
+        &server,
+        "server-2026q4",
+        "server-2026q4",
+        "2026-12-01T00:00:00Z",
+        "2027-03-01T00:00:00Z",
+        &payload_with_number(1),
+    );
+    assert!(matches!(
+        parse_and_verify_with_master(wrong_master.as_bytes(), &trusted_master, None, now_secs),
+        Err(CatalogueError::BadSignature)
+    ));
+}

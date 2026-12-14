@@ -4,6 +4,7 @@ import { bridge } from "@/bridge";
 import type {
   CatalogueStatus,
   DefenderPreference,
+  DownloadCountsRecord,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstallProgressEvent,
@@ -122,6 +123,7 @@ export default function App() {
   const [rechecking, setRechecking] = useState(false);
   const [demo, setDemo] = useState<FrameDemo>(START_DEMO);
   const [catalogueStatus, setCatalogueStatus] = useState<CatalogueStatus | null>(null);
+  const [downloadCounts, setDownloadCounts] = useState<DownloadCountsRecord>({});
   const [refreshingCatalogue, setRefreshingCatalogue] = useState(false);
   const [favouritesList, setFavouritesList] = useState<string[]>([]);
   const [viewMode, setViewMode] = useState<BrowseViewMode>("tiles");
@@ -185,20 +187,45 @@ export default function App() {
     void Promise.all([
       bridge.setup.state(),
       bridge.catalogue(),
+      bridge.downloadCounts().catch(() => ({}) as DownloadCountsRecord),
       bridge.favourites.list().catch(() => [] as string[]),
       bridge.mods.list().catch(() => null),
       bridge.mods.defenderPreference().catch(() => ({ prompted: false, enabled: true })),
       bridge.mods.updatePreferences().catch(() => DEFAULT_UPDATE_PREFS),
     ]).then(
-      ([nextSetup, nextCatalogue, nextFavourites, nextMods, nextDefender, nextUpdatePrefs]) => {
+      ([
+        nextSetup,
+        nextCatalogue,
+        nextCounts,
+        nextFavourites,
+        nextMods,
+        nextDefender,
+        nextUpdatePrefs,
+      ]) => {
         if (cancelled) return;
         setSnapshot(nextSetup);
         setCatalogueStatus(nextCatalogue);
+        setDownloadCounts(nextCounts);
         setFavouritesList(nextFavourites);
         if (nextMods) setModsSnapshot(nextMods);
         setDefenderPref(nextDefender);
         setDefenderTick(nextDefender.enabled);
         setUpdatePrefs(nextUpdatePrefs);
+
+        // Background live refresh on startup: updates to the latest verified signed
+        // catalogue and download counts without blocking initial render from cache.
+        void Promise.all([
+          bridge.refreshCatalogue(),
+          bridge.downloadCounts().catch(() => null),
+        ]).then(([refreshedCatalogue, refreshedCounts]) => {
+          if (cancelled) return;
+          if (refreshedCatalogue.state === "verified" || nextCatalogue.state === "failed") {
+            setCatalogueStatus(refreshedCatalogue);
+          }
+          if (refreshedCounts) {
+            setDownloadCounts(refreshedCounts);
+          }
+        });
       },
     );
     return () => {
@@ -271,9 +298,17 @@ export default function App() {
           // Player stopped the download; leave the page clean without an error banner.
         } else if (result.outcome === "failed") {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
-        } else if (result.defenderNotice) {
-          const notice = result.defenderNotice;
-          setDefenderNotices((prev) => ({ ...prev, [modId]: notice }));
+        } else {
+          if (result.defenderNotice) {
+            const notice = result.defenderNotice;
+            setDefenderNotices((prev) => ({ ...prev, [modId]: notice }));
+          }
+          window.setTimeout(() => {
+            void bridge
+              .downloadCounts()
+              .then((counts) => setDownloadCounts(counts))
+              .catch(() => {});
+          }, 800);
         }
       } catch (error) {
         setInstallErrors((prev) => ({
@@ -328,9 +363,17 @@ export default function App() {
           // Player cancelled pack installation.
         } else if (result.outcome === "failed") {
           setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
-        } else if (result.defenderNotice) {
-          const notice = result.defenderNotice;
-          setDefenderNotices((prev) => ({ ...prev, [packId]: notice }));
+        } else {
+          if (result.defenderNotice) {
+            const notice = result.defenderNotice;
+            setDefenderNotices((prev) => ({ ...prev, [packId]: notice }));
+          }
+          window.setTimeout(() => {
+            void bridge
+              .downloadCounts()
+              .then((counts) => setDownloadCounts(counts))
+              .catch(() => {});
+          }, 800);
         }
       } catch (error) {
         setInstallErrors((prev) => ({
@@ -685,8 +728,12 @@ export default function App() {
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      void bridge.refreshCatalogue().then((next) => {
+      void Promise.all([
+        bridge.refreshCatalogue(),
+        bridge.downloadCounts().catch(() => null),
+      ]).then(([next, counts]) => {
         setCatalogueStatus(next);
+        if (counts) setDownloadCounts(counts);
       });
     }, AUTO_UPDATE_CHECK_INTERVAL_MS);
     return () => window.clearInterval(interval);
@@ -972,8 +1019,12 @@ export default function App() {
   const handleRefreshCatalogue = useCallback(async () => {
     setRefreshingCatalogue(true);
     try {
-      const next = await bridge.refreshCatalogue();
+      const [next, counts] = await Promise.all([
+        bridge.refreshCatalogue(),
+        bridge.downloadCounts().catch(() => null),
+      ]);
       setCatalogueStatus(next);
+      if (counts) setDownloadCounts(counts);
     } finally {
       setRefreshingCatalogue(false);
     }
@@ -1259,6 +1310,7 @@ export default function App() {
         allListings={allListings}
         gameBuild={readyGame.build}
         favourite={favourites.has(openListing.id)}
+        downloadCounts={downloadCounts[openListing.id]}
         localOnly={openListingIsLocalOnly}
         installed={openInstalledState}
         installedById={installedById}
@@ -1371,6 +1423,7 @@ export default function App() {
             gameBuild={readyGame.build}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
             favourites={favourites}
+            downloadCounts={downloadCounts}
             offlineNotice={offlineBannerText}
             onRefreshCatalogue={() => void handleRefreshCatalogue()}
             refreshingCatalogue={refreshingCatalogue}
@@ -1415,6 +1468,7 @@ export default function App() {
             catalogueStatus={catalogueStatus}
             gameBuild={readyGame.build}
             favourites={favourites}
+            downloadCounts={downloadCounts}
             installedById={installedById}
             installing={installingMap}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}

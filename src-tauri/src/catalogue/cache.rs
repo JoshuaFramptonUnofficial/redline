@@ -14,7 +14,8 @@ use super::Catalogue;
 use super::CatalogueError;
 use super::MAX_CATALOGUE_BYTES;
 use super::TrustedKey;
-use super::parse_and_verify;
+use super::VerificationKey;
+use super::parse_and_verify_any;
 
 /// Name of the signed catalogue cache file inside Redline's local config folder.
 pub const CATALOGUE_CACHE_FILE_NAME: &str = "catalogue-cache.json";
@@ -184,14 +185,15 @@ pub fn catalogue_age_flags(generated_at: &str, now_unix_secs: u64) -> (bool, boo
     )
 }
 
-/// Verifies `raw_bytes` with [`parse_and_verify`] (refusing invalid signatures or
-/// numbers lower than `min_number`) and writes them atomically to
-/// `dir/catalogue-cache.json`.
-pub fn save_signed_catalogue_cache(
+/// Verifies `raw_bytes` against `keys` (single key or master->server chain,
+/// refusing invalid signatures or numbers lower than `min_number`) and writes
+/// them atomically to `dir/catalogue-cache.json`.
+pub fn save_signed_catalogue_cache_with_keys(
     dir: &Path,
     raw_bytes: &[u8],
-    trusted: &TrustedKey,
+    keys: &[VerificationKey],
     min_number: Option<u64>,
+    now_unix_secs: u64,
 ) -> Result<Catalogue, CatalogueError> {
     if raw_bytes.len() as u64 > MAX_CATALOGUE_BYTES {
         return Err(CatalogueError::Malformed(format!(
@@ -199,7 +201,7 @@ pub fn save_signed_catalogue_cache(
         )));
     }
 
-    let catalogue = parse_and_verify(raw_bytes, trusted, min_number)?;
+    let catalogue = parse_and_verify_any(raw_bytes, keys, min_number, now_unix_secs)?;
 
     fs::create_dir_all(dir).map_err(|error| {
         CatalogueError::Malformed(format!("could not create catalogue cache folder: {error}"))
@@ -233,12 +235,24 @@ pub fn save_signed_catalogue_cache(
     Ok(catalogue)
 }
 
-/// Reads and verifies `dir/catalogue-cache.json` (capped at [`MAX_CATALOGUE_BYTES`]).
+/// Verifies `raw_bytes` with a single [`TrustedKey`] and writes them atomically
+/// to `dir/catalogue-cache.json`.
+pub fn save_signed_catalogue_cache(
+    dir: &Path,
+    raw_bytes: &[u8],
+    trusted: &TrustedKey,
+    min_number: Option<u64>,
+) -> Result<Catalogue, CatalogueError> {
+    let keys = [VerificationKey::Single(trusted.clone())];
+    save_signed_catalogue_cache_with_keys(dir, raw_bytes, &keys, min_number, 0)
+}
+
+/// Reads and verifies `dir/catalogue-cache.json` against `keys` (capped at [`MAX_CATALOGUE_BYTES`]).
 ///
 /// Returns `Ok(None)` if no cache file exists yet.
-pub fn load_signed_catalogue_cache(
+pub fn load_signed_catalogue_cache_with_keys(
     dir: &Path,
-    trusted: &TrustedKey,
+    keys: &[VerificationKey],
     min_number: Option<u64>,
     now_unix_secs: u64,
 ) -> Result<Option<CachedCatalogue>, CatalogueError> {
@@ -279,7 +293,7 @@ pub fn load_signed_catalogue_cache(
         )));
     }
 
-    let catalogue = parse_and_verify(&bytes, trusted, min_number)?;
+    let catalogue = parse_and_verify_any(&bytes, keys, min_number, now_unix_secs)?;
     let (stale, expired_for_downloads) =
         catalogue_age_flags(&catalogue.generated_at, now_unix_secs);
 
@@ -288,6 +302,17 @@ pub fn load_signed_catalogue_cache(
         stale,
         expired_for_downloads,
     }))
+}
+
+/// Reads and verifies `dir/catalogue-cache.json` with a single [`TrustedKey`].
+pub fn load_signed_catalogue_cache(
+    dir: &Path,
+    trusted: &TrustedKey,
+    min_number: Option<u64>,
+    now_unix_secs: u64,
+) -> Result<Option<CachedCatalogue>, CatalogueError> {
+    let keys = [VerificationKey::Single(trusted.clone())];
+    load_signed_catalogue_cache_with_keys(dir, &keys, min_number, now_unix_secs)
 }
 
 #[cfg(test)]

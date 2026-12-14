@@ -10,6 +10,7 @@ pub mod mods;
 pub mod state;
 mod window;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -30,8 +31,9 @@ struct SetupRuntime {
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum CatalogueSource {
-    /// Loaded from the local signed cache once the production signing key arrives (Plan 7).
-    #[allow(dead_code)]
+    /// Fetched live from the API, verified, and saved to the local signed cache.
+    Live,
+    /// Loaded from the verified local signed cache (`catalogue-cache.json`).
     Cache,
     /// Loaded from the real-only developer catalogue signed with the dev key.
     #[cfg_attr(not(dev), allow(dead_code))]
@@ -43,9 +45,6 @@ enum CatalogueSource {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 enum CatalogueStatus {
-    /// A release build has no catalogue source until the server and production
-    /// signing key exist (Plan 7), so until then only a developer build constructs this.
-    #[cfg_attr(not(dev), allow(dead_code))]
     #[serde(rename_all = "camelCase")]
     Verified {
         catalogue: catalogue::Catalogue,
@@ -106,14 +105,36 @@ enum FolderPickResult {
     },
 }
 
-/// The mods list, checked before anything else sees it.
-///
-/// A developer build carries the real-only dev catalogue (`dev-browse.json`),
-/// signed with the public dev key, because there is no server yet. Any release
-/// build has no server or production signing key until Plan 7, and never trusts
-/// the dev key or embeds the dev catalogue.
-#[tauri::command]
-fn get_catalogue() -> CatalogueStatus {
+/// Loads the verified local signed cache if present and valid.
+fn load_verified_cache(dir: &Path) -> Option<catalogue::cache::CachedCatalogue> {
+    let keys = catalogue::fetch::resolve_verification_keys();
+    if keys.is_empty() {
+        return None;
+    }
+    let saved = state::load_state(dir);
+    let now_secs = mods::installer::current_unix_secs();
+    catalogue::cache::load_signed_catalogue_cache_with_keys(
+        dir,
+        &keys,
+        saved.last_seen_catalogue_number,
+        now_secs,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Returns the best locally available verified catalogue (signed local cache first,
+/// falling back to `dev-browse.json` in developer builds when no cache exists yet).
+fn fallback_catalogue_status(dir: &Path) -> CatalogueStatus {
+    if let Some(cached) = load_verified_cache(dir) {
+        return CatalogueStatus::Verified {
+            catalogue: cached.catalogue,
+            stale: cached.stale,
+            expired_for_downloads: cached.expired_for_downloads,
+            source: CatalogueSource::Cache,
+        };
+    }
+
     #[cfg(dev)]
     {
         match catalogue::dev_catalogue::load_dev_catalogue() {
@@ -136,14 +157,68 @@ fn get_catalogue() -> CatalogueStatus {
     }
 }
 
-/// Re-checks the mods list on demand (delegates to [`get_catalogue`] until Plan 7 HTTP fetch).
+/// The mods list, checked before anything else sees it.
+///
+/// Loads from the verified local signed cache immediately (or the real-only dev
+/// fixture in developer builds before the first live fetch). Call
+/// [`refresh_catalogue`] to fetch, verify, and cache the latest signed list.
 #[tauri::command]
-fn refresh_catalogue() -> CatalogueStatus {
-    get_catalogue()
+fn get_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
+    match state_dir(&app) {
+        Ok(dir) => fallback_catalogue_status(&dir),
+        Err(reason) => CatalogueStatus::Failed { reason },
+    }
+}
+
+/// Fetches the latest signed catalogue from the API, verifies its Ed25519
+/// signature and monotonic number, atomically updates the local cache, and falls
+/// back cleanly to the verified local cache when offline.
+#[tauri::command]
+async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
+    let dir = match state_dir(&app) {
+        Ok(dir) => dir,
+        Err(reason) => return CatalogueStatus::Failed { reason },
+    };
+
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let keys = catalogue::fetch::resolve_verification_keys();
+    let now_secs = mods::installer::current_unix_secs();
+
+    match catalogue::fetch::fetch_and_cache_catalogue(&api_base, policy, &dir, &keys, now_secs)
+        .await
+    {
+        catalogue::fetch::FetchCatalogueOutcome::Live(cached) => CatalogueStatus::Verified {
+            catalogue: cached.catalogue,
+            stale: cached.stale,
+            expired_for_downloads: cached.expired_for_downloads,
+            source: CatalogueSource::Live,
+        },
+        catalogue::fetch::FetchCatalogueOutcome::NotModified(cached) => CatalogueStatus::Verified {
+            catalogue: cached.catalogue,
+            stale: cached.stale,
+            expired_for_downloads: cached.expired_for_downloads,
+            source: CatalogueSource::Live,
+        },
+        catalogue::fetch::FetchCatalogueOutcome::Unreachable(_) => fallback_catalogue_status(&dir),
+        catalogue::fetch::FetchCatalogueOutcome::Rejected(reason) => {
+            CatalogueStatus::Failed { reason }
+        }
+    }
+}
+
+/// Fetches display-only download counts from the API (`GET /downloads/counts`).
+/// Takes no arguments (F13) and returns an empty map gracefully when offline.
+#[tauri::command]
+async fn get_download_counts() -> BTreeMap<String, catalogue::fetch::DownloadCountSummary> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    catalogue::fetch::fetch_download_counts(&api_base, policy).await
 }
 
 /// Known builds from the verified signed catalogue, newest first.
-fn known_builds() -> Vec<catalogue::GameBuild> {
+fn known_builds(dir: &Path) -> Vec<catalogue::GameBuild> {
+    if let Some(cached) = load_verified_cache(dir) {
+        return game::sort_known_builds(&cached.catalogue.builds);
+    }
     #[cfg(dev)]
     {
         match catalogue::dev_catalogue::load_dev_catalogue() {
@@ -181,7 +256,7 @@ fn build_setup_snapshot(
 ) -> Result<SetupSnapshot, String> {
     let dir = state_dir(app)?;
     let saved = state::load_state(&dir);
-    let builds = known_builds();
+    let builds = known_builds(&dir);
 
     let game_state = match saved.game_folder.as_deref() {
         Some(saved_folder) => match game::inspect_game_folder(Path::new(saved_folder)) {
@@ -309,7 +384,7 @@ fn confirm_game_folder(
     .ok_or_else(|| game::INVALID_FOLDER_MESSAGE.to_string())?;
 
     let inspected = game::inspect_game_folder(&target)?;
-    let builds = known_builds();
+    let builds = known_builds(&dir);
 
     let next_manual_build = match inspected.source {
         game::GameSource::Steam => None,
@@ -388,7 +463,10 @@ fn reset_first_run(
 }
 
 /// Loads the verified signed catalogue for commands that need catalogue records.
-fn load_verified_catalogue() -> Result<catalogue::Catalogue, String> {
+fn load_verified_catalogue(dir: &Path) -> Result<catalogue::Catalogue, String> {
+    if let Some(cached) = load_verified_cache(dir) {
+        return Ok(cached.catalogue);
+    }
     #[cfg(dev)]
     {
         catalogue::dev_catalogue::load_dev_catalogue().map_err(|error| error.to_string())
@@ -397,6 +475,15 @@ fn load_verified_catalogue() -> Result<catalogue::Catalogue, String> {
     {
         Err("Can't reach the mods list.".to_string())
     }
+}
+
+/// Fires a best-effort non-blocking download-count ping once after a verified install succeeds.
+fn spawn_report_verified_download(mod_id: String, version: String) {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    tauri::async_runtime::spawn(async move {
+        let _ =
+            catalogue::fetch::report_verified_download(&api_base, policy, &mod_id, &version).await;
+    });
 }
 
 /// Lists installed mods, `profile.json` state, duplicates, and whether the game is running.
@@ -474,7 +561,7 @@ async fn install_mod(
         }
     };
 
-    let catalogue = match load_verified_catalogue() {
+    let catalogue = match load_verified_catalogue(&dir) {
         Ok(catalogue) => catalogue,
         Err(reason) => {
             let snapshot = mods::build_installed_snapshot(
@@ -522,11 +609,16 @@ async fn install_mod(
         mods::installer::InstallPipelineOutcome::Installed {
             scanned,
             defender_notice,
-        } => Ok(mods::InstallModResult::Installed {
-            snapshot,
-            scanned,
-            defender_notice,
-        }),
+        } => {
+            if let Some(installed) = snapshot.mods.iter().find(|item| item.id == mod_id) {
+                spawn_report_verified_download(mod_id.clone(), installed.version.clone());
+            }
+            Ok(mods::InstallModResult::Installed {
+                snapshot,
+                scanned,
+                defender_notice,
+            })
+        }
         mods::installer::InstallPipelineOutcome::GameRunning => {
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
@@ -573,7 +665,7 @@ async fn install_pack(
         }
     };
 
-    let catalogue = match load_verified_catalogue() {
+    let catalogue = match load_verified_catalogue(&dir) {
         Ok(catalogue) => catalogue,
         Err(reason) => {
             let snapshot = mods::build_installed_snapshot(
@@ -621,11 +713,18 @@ async fn install_pack(
         mods::installer::InstallPipelineOutcome::Installed {
             scanned,
             defender_notice,
-        } => Ok(mods::InstallModResult::Installed {
-            snapshot,
-            scanned,
-            defender_notice,
-        }),
+        } => {
+            for part_id in &part_ids {
+                if let Some(installed) = snapshot.mods.iter().find(|item| item.id == *part_id) {
+                    spawn_report_verified_download(part_id.clone(), installed.version.clone());
+                }
+            }
+            Ok(mods::InstallModResult::Installed {
+                snapshot,
+                scanned,
+                defender_notice,
+            })
+        }
         mods::installer::InstallPipelineOutcome::GameRunning => {
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
@@ -766,6 +865,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         get_catalogue,
         refresh_catalogue,
+        get_download_counts,
         get_favourites,
         set_favourite,
         get_setup_state,
@@ -795,6 +895,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         get_catalogue,
         refresh_catalogue,
+        get_download_counts,
         get_favourites,
         set_favourite,
         get_setup_state,
