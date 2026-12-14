@@ -299,6 +299,48 @@ export default function App() {
     };
   }, []);
 
+  // Periodically refresh the signed catalogue in the background (~1 minute) and when the
+  // window regains focus so new notices, news posts, and listing updates show up live.
+  useEffect(() => {
+    if (activePage === "parts") return;
+    let cancelled = false;
+    let lastCheckedAt = Date.now();
+
+    const silentRefresh = () => {
+      if (cancelled || document.hidden) return;
+      lastCheckedAt = Date.now();
+      void Promise.all([
+        bridge.refreshCatalogue(),
+        bridge.downloadCounts().catch(() => null),
+        bridge.reports.counts().catch(() => null),
+      ]).then(([refreshedCatalogue, refreshedCounts, refreshedReportCounts]) => {
+        if (cancelled) return;
+        if (refreshedCatalogue.state === "verified") {
+          setCatalogueStatus(refreshedCatalogue);
+        }
+        if (refreshedCounts) {
+          setDownloadCounts(refreshedCounts);
+        }
+        if (refreshedReportCounts) {
+          setReportCounts(refreshedReportCounts);
+        }
+      });
+    };
+
+    const intervalId = window.setInterval(silentRefresh, 60_000);
+    const handleFocus = () => {
+      if (Date.now() - lastCheckedAt >= 15_000) {
+        silentRefresh();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [activePage]);
+
   // Track browser/OS online status for offline notices and queued downloads (F8).
   useEffect(() => {
     function handleOnline() {
