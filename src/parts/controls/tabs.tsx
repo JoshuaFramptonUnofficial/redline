@@ -83,8 +83,8 @@ export function Tabs({ label, tabs, value, onChange, className }: TabsProps) {
             <span
               aria-hidden="true"
               className={cn(
-                "block h-(--line-red) w-(--line-section) transition-opacity duration-(--time-state)",
-                active ? "bg-red opacity-100" : "bg-transparent opacity-0",
+                "block h-(--line-red) w-(--line-section) origin-left transition-[opacity,transform] duration-(--time-state) ease-(--ease-out)",
+                active ? "scale-x-100 bg-red opacity-100" : "scale-x-50 bg-transparent opacity-0",
               )}
             />
           </button>

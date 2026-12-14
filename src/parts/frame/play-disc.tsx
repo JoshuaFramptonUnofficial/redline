@@ -62,9 +62,9 @@ export function PlayDisc({
           }
         }}
         className={cn(
-          "relative inline-flex size-14 items-center justify-center rounded-full bg-red transition-colors duration-(--time-state) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
+          "relative inline-flex size-14 items-center justify-center rounded-full bg-red transition-[background-color,opacity,transform] duration-(--time-state) ease-(--ease-out) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
           interactive
-            ? "cursor-pointer hover:bg-red-hover active:bg-red-press"
+            ? "cursor-pointer hover:bg-red-hover active:scale-95 active:bg-red-press"
             : "cursor-default",
           dimmed && "opacity-45",
           className,

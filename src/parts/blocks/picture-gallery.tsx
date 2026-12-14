@@ -59,11 +59,12 @@ export function PictureGallery({
           </div>
         ) : (
           <img
+            key={current.src}
             src={current.src}
             alt={current.alt}
             draggable={false}
             onError={() => markFailed(current.src)}
-            className="size-full object-cover select-none"
+            className="motion-panel-in size-full object-cover select-none"
           />
         )}
       </div>

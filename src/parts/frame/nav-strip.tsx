@@ -40,7 +40,7 @@ export function NavStrip({ pages, active, onNavigate, onSettings, className }: N
                 aria-current={isActive ? "page" : undefined}
                 onClick={() => onNavigate(page.id)}
                 className={cn(
-                  "relative inline-flex size-10 items-center justify-center rounded-lg transition-colors duration-(--time-state) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
+                  "relative inline-flex size-10 cursor-pointer items-center justify-center rounded-lg transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
                   isActive ? "bg-raised text-text" : "text-second hover:bg-hover hover:text-text",
                 )}
               >
@@ -63,7 +63,7 @@ export function NavStrip({ pages, active, onNavigate, onSettings, className }: N
               type="button"
               aria-label="Settings"
               onClick={onSettings}
-              className="inline-flex size-10 items-center justify-center rounded-lg text-second transition-colors duration-(--time-state) hover:bg-hover hover:text-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+              className="inline-flex size-10 cursor-pointer items-center justify-center rounded-lg text-second transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) hover:bg-hover hover:text-text active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
             >
               <Settings className="size-5" aria-hidden="true" />
             </button>

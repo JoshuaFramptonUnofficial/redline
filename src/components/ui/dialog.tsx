@@ -32,7 +32,7 @@ function DialogOverlay({
       data-slot="dialog-overlay"
       className={cn(
         // A flat dim over the window, and no blur of the page behind: glass belongs to controls only (DESIGN-LANGUAGE 3.6).
-        "fixed inset-0 isolate z-50 bg-dim duration-(--time-state) data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        "fixed inset-0 isolate z-50 bg-dim duration-(--time-move) ease-(--ease-out) data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}

@@ -46,6 +46,7 @@
   --time-state: 120ms;
   --time-move: 200ms;
   --time-hover: 400ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* The fixed sizes of the frame and the parts (4.1, 4.3, 4.4, 5.2, 5.6). */
   --bar-height: 32px;
@@ -202,6 +203,68 @@ body,
 /* A mod that is off: its picture at 45% brightness and 60% saturation. */
 @utility off-picture {
   filter: var(--off-picture);
+}
+
+/* Smooth GPU-composited transitions for screen switches, pushed pages, and panels (3.5).
+   Nothing bounces; all animations collapse under prefers-reduced-motion below. */
+@keyframes redline-screen-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes redline-push-in {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes redline-push-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+}
+
+@keyframes redline-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@utility motion-screen-in {
+  animation: redline-screen-in 180ms var(--ease-out) both;
+}
+
+@utility motion-push-in {
+  animation: redline-push-in var(--time-move) var(--ease-out) both;
+}
+
+@utility motion-push-out {
+  animation: redline-push-out 170ms var(--ease-out) both;
+}
+
+@utility motion-panel-in {
+  animation: redline-panel-in 150ms var(--ease-out) both;
 }
 
 @layer base {

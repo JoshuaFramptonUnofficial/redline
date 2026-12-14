@@ -51,7 +51,7 @@ export function Confirm({
       <DialogContent
         showCloseButton={false}
         className={cn(
-          "flex max-w-[calc(100vw-64px)] flex-col gap-4 rounded-2xl border border-line bg-card p-6 text-text shadow-none ring-0 duration-(--time-state) ease-out",
+          "flex max-w-[calc(100vw-64px)] flex-col gap-4 rounded-2xl border border-line bg-card p-6 text-text shadow-none ring-0 duration-(--time-move) ease-(--ease-out)",
           secondaryAction ? "w-[440px] sm:max-w-[440px]" : "w-[360px] sm:max-w-[360px]",
         )}
       >

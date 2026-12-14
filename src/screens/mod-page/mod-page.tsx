@@ -1005,7 +1005,7 @@ export function ModPage({
           }}
         />
 
-        <div role="tabpanel">
+        <div key={resolvedActiveTab} role="tabpanel" className="motion-panel-in">
           {resolvedActiveTab === "about" && (
             <div className="flex max-w-[720px] flex-col gap-6">
               <p className="whitespace-pre-line text-body leading-[21px] text-text">

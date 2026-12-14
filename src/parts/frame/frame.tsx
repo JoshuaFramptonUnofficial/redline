@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { bridge } from "@/bridge";
 import type { StatusLevel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
@@ -7,6 +7,8 @@ import { BlurredBackdrop } from "./blurred-backdrop";
 import { NavStrip, type PageEntry } from "./nav-strip";
 import { PlayDisc } from "./play-disc";
 import { TitleBar } from "./title-bar";
+
+const PUSH_EXIT_MS = 180;
 
 export interface FramePlayProps {
   ready: boolean;
@@ -74,8 +76,34 @@ export function Frame({
     };
   }, []);
 
+  // Keep the closing pushed page and its backdrop mounted briefly so closing animates out smoothly.
   const hasPushed = Boolean(pushed);
+  const lastPushedRef = useRef<{ node: ReactNode; backdrop: string | null } | null>(null);
+  const [exitingPushed, setExitingPushed] = useState<{
+    node: ReactNode;
+    backdrop: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (hasPushed) {
+      lastPushedRef.current = { node: pushed, backdrop: backdrop ?? null };
+      setExitingPushed((current) => (current === null ? current : null));
+      return;
+    }
+
+    const closing = lastPushedRef.current;
+    if (!closing) return;
+    lastPushedRef.current = null;
+    setExitingPushed(closing);
+    const timer = window.setTimeout(() => {
+      setExitingPushed(null);
+    }, PUSH_EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [hasPushed, pushed, backdrop]);
+
+  const activeBackdrop = hasPushed ? (backdrop ?? null) : (exitingPushed?.backdrop ?? null);
   const showModBackdrop = Boolean(backdrop) && glass && hasPushed;
+  const exitingHadBackdrop = Boolean(exitingPushed?.backdrop) && glass;
 
   return (
     <div
@@ -95,7 +123,12 @@ export function Frame({
             draggable={false}
             className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none"
           />
-          {backdrop ? <BlurredBackdrop src={backdrop} /> : null}
+          {activeBackdrop ? (
+            <BlurredBackdrop
+              src={activeBackdrop}
+              className={!hasPushed ? "opacity-0" : undefined}
+            />
+          ) : null}
         </>
       ) : null}
 
@@ -122,7 +155,7 @@ export function Frame({
       >
         <div
           className={cn(
-            "relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl transition-colors duration-(--time-move)",
+            "relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl transition-colors duration-(--time-move) ease-(--ease-out)",
             showModBackdrop ? "bg-transparent" : "bg-card",
           )}
         >
@@ -130,23 +163,37 @@ export function Frame({
             inert={hasPushed ? true : undefined}
             aria-hidden={hasPushed || undefined}
             className={cn(
-              "h-full w-full overflow-y-auto p-6",
-              showModBackdrop && "invisible",
+              "h-full w-full overflow-y-auto p-6 transition-opacity duration-(--time-move) ease-(--ease-out)",
+              showModBackdrop && "invisible opacity-0",
             )}
           >
-            {children}
+            <div key={active} className="motion-screen-in min-h-full">
+              {children}
+            </div>
           </main>
 
           {hasPushed ? (
             <div
               className={cn(
-                "absolute inset-0 z-10 overflow-y-auto p-6 animate-in slide-in-from-right duration-(--time-move) ease-out",
+                "motion-push-in absolute inset-0 z-10 overflow-y-auto p-6",
                 showModBackdrop
                   ? "bg-linear-to-b from-window/10 via-window/35 to-window/85"
                   : "bg-card",
               )}
             >
               {pushed}
+            </div>
+          ) : exitingPushed ? (
+            <div
+              aria-hidden="true"
+              className={cn(
+                "motion-push-out pointer-events-none absolute inset-0 z-10 overflow-y-auto p-6",
+                exitingHadBackdrop
+                  ? "bg-linear-to-b from-window/10 via-window/35 to-window/85"
+                  : "bg-card",
+              )}
+            >
+              {exitingPushed.node}
             </div>
           ) : null}
 

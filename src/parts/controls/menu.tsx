@@ -40,7 +40,7 @@ export function Menu({ trigger, items, onSelect, align = "end" }: MenuProps) {
         side="bottom"
         align={align}
         sideOffset={4}
-        className="glass w-auto min-w-40 rounded-lg border border-line bg-glass-menu p-1 text-text shadow-md ring-0 duration-(--time-state)"
+        className="glass w-auto min-w-40 rounded-lg border border-line bg-glass-menu p-1 text-text shadow-md ring-0 duration-150 ease-(--ease-out)"
       >
         {items.map((item) => {
           const Icon = item.icon;
