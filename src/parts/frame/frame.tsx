@@ -4,6 +4,8 @@ import type { StatusLevel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import backdropUrl from "./backdrop.png";
 import { BlurredBackdrop } from "./blurred-backdrop";
+import type { FrameNotice } from "./notice";
+import { NoticesDialog } from "./notices-dialog";
 import { NavStrip, type PageEntry } from "./nav-strip";
 import { PlayDisc } from "./play-disc";
 import { TitleBar } from "./title-bar";
@@ -27,6 +29,10 @@ export interface FrameProps {
   onNavigate(id: string): void;
   onSettings?(): void;
   notice?: { level: StatusLevel; message: string } | null;
+  /** Every active notice, most severe first. Overrides `notice` and makes the pill open a list. */
+  notices?: readonly FrameNotice[];
+  /** Hides a dismissible notice for the session. */
+  onDismissNotice?(id: string): void;
   offline?: boolean;
   offlineText?: string;
   play: FramePlayProps;
@@ -45,6 +51,8 @@ export function Frame({
   onNavigate,
   onSettings,
   notice,
+  notices,
+  onDismissNotice,
   offline = false,
   offlineText,
   play,
@@ -58,6 +66,13 @@ export function Frame({
   useEffect(() => {
     document.documentElement.dataset.glass = glass ? "on" : "off";
   }, [glass]);
+
+  const [noticesOpen, setNoticesOpen] = useState(false);
+  // The list closes by itself once the last notice is gone.
+  const noticeTotal = notices?.length ?? 0;
+  useEffect(() => {
+    if (noticeTotal === 0) setNoticesOpen(false);
+  }, [noticeTotal]);
 
   // A window with no frame of its own runs a few pixels past the screen's edges when it is
   // maximised, which would hide the page's margin on the right and at the bottom.
@@ -134,6 +149,8 @@ export function Frame({
 
       <TitleBar
         notice={notice}
+        notices={notices}
+        onOpenNotices={notices ? () => setNoticesOpen(true) : undefined}
         offline={offline}
         offlineText={offlineText}
         className="relative z-20 col-span-2"
@@ -214,6 +231,15 @@ export function Frame({
           </div>
         </div>
       </div>
+
+      {notices ? (
+        <NoticesDialog
+          open={noticesOpen}
+          notices={notices}
+          onClose={() => setNoticesOpen(false)}
+          onDismiss={(id) => onDismissNotice?.(id)}
+        />
+      ) : null}
     </div>
   );
 }

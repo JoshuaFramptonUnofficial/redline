@@ -39,6 +39,15 @@ use super::tools::resolve_local_app_data_dir;
 /// Manifest filename inside `%LOCALAPPDATA%\Redline\Overlays\<id>\`.
 pub const OVERLAY_MANIFEST_FILE: &str = "manifest.json";
 
+/// Every conflict error starts with this text, so the commands can tell a conflict
+/// between two enabled overlays apart from any other failure.
+pub const OVERLAY_CONFLICT_PREFIX: &str = "Cannot enable this overlay because ";
+
+/// `true` when `reason` is the error returned for a path claimed by another enabled overlay.
+pub fn is_overlay_conflict_error(reason: &str) -> bool {
+    reason.starts_with(OVERLAY_CONFLICT_PREFIX)
+}
+
 /// One file owned by an installed overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -346,6 +355,7 @@ pub fn install_overlay_from_verified_zip(
         scanned,
         excluded_defender,
         start_file: normalized_start,
+        file_count: u32::try_from(manifest.files.len()).unwrap_or(u32::MAX),
         installed_at: current_iso_timestamp(),
     };
 
@@ -417,7 +427,7 @@ pub fn enable_overlay_in_dirs(
         for (orig_path, lower_path) in &target_paths_lower {
             if other_files.contains(lower_path) {
                 return Err(format!(
-                    "Cannot enable this overlay because \"{other_id}\" already manages \"{orig_path}\". Disable \"{other_id}\" first."
+                    "{OVERLAY_CONFLICT_PREFIX}\"{other_id}\" already manages \"{orig_path}\". Disable \"{other_id}\" first."
                 ));
             }
         }
@@ -510,7 +520,9 @@ pub fn enable_overlay_in_dirs(
                     &backed_up_paths,
                     &created_dirs,
                 );
-                return Err(format!("Could not verify target folder for \"{rel_path}\"."));
+                return Err(format!(
+                    "Could not verify target folder for \"{rel_path}\"."
+                ));
             }
         };
         if !canonical_parent.starts_with(&canonical_game) {
@@ -844,8 +856,11 @@ mod tests {
         assert!(game_dir.join("MelonLoader/Dependencies/core.dll").is_file());
 
         // Simulate runtime player config added to UserData/ by MelonLoader.
-        fs::write(game_dir.join("UserData/MelonPreferences.cfg"), b"player-prefs")
-            .expect("write runtime prefs");
+        fs::write(
+            game_dir.join("UserData/MelonPreferences.cfg"),
+            b"player-prefs",
+        )
+        .expect("write runtime prefs");
 
         // Install & auto-enable Slythixx's Military Mod alongside MelonLoader.
         let mil_rec = install_overlay_from_verified_zip(
@@ -993,6 +1008,10 @@ mod tests {
             conflict.contains("crow.reshade-a"),
             "conflict message should name conflicting overlay, got: {conflict}"
         );
+        assert!(is_overlay_conflict_error(&conflict));
+        assert!(!is_overlay_conflict_error(
+            "Could not back up \"dxgi.dll\"."
+        ));
 
         // Disabling reshade A restores original unmanaged dxgi.dll verbatim!
         disable_overlay_in_dirs(
@@ -1026,7 +1045,7 @@ mod tests {
             "mod.json",
         ];
 
-        for (idx, bad_path) in forbidden.iter().enumerate() {
+        for (idx, &bad_path) in forbidden.iter().enumerate() {
             let zip_path = dir.path().join(format!("bad-{idx}.zip"));
             write_overlay_zip(&zip_path, &[(bad_path, b"evil")]);
             let res = install_overlay_from_verified_zip(
@@ -1046,5 +1065,171 @@ mod tests {
             );
             assert!(res.is_err(), "protected path '{bad_path}' must be rejected");
         }
+    }
+
+    #[test]
+    fn overlay_changes_are_refused_while_the_game_runs_and_change_nothing() {
+        let dir = TestDir::new("game-running");
+        let overlays_root = dir.path().join("Overlays");
+        let state_dir = dir.path().join("State");
+        let game_dir = make_game_dir(dir.path());
+        let zip_path = dir.path().join("o.zip");
+        write_overlay_zip(&zip_path, &[("dxgi.dll", b"x")]);
+
+        install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            "crow.reshade",
+            "1.0.0",
+            &"a".repeat(64),
+            10,
+            &zip_path,
+            None,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("install disabled");
+
+        assert_eq!(
+            enable_overlay_in_dirs(&overlays_root, &game_dir, &state_dir, "crow.reshade", true)
+                .expect("enable while running"),
+            OverlayOpOutcome::GameRunning
+        );
+        assert!(!game_dir.join("dxgi.dll").exists());
+
+        enable_overlay_in_dirs(&overlays_root, &game_dir, &state_dir, "crow.reshade", false)
+            .expect("enable");
+        assert_eq!(
+            disable_overlay_in_dirs(&overlays_root, &game_dir, &state_dir, "crow.reshade", true)
+                .expect("disable while running"),
+            OverlayOpOutcome::GameRunning
+        );
+        assert_eq!(
+            remove_overlay_in_dirs(
+                &overlays_root,
+                Some(&game_dir),
+                &state_dir,
+                "crow.reshade",
+                true
+            )
+            .expect("remove while running"),
+            OverlayOpOutcome::GameRunning
+        );
+        assert!(game_dir.join("dxgi.dll").is_file());
+
+        // Updating or enabling an overlay needs the game closed as well.
+        assert!(
+            install_overlay_from_verified_zip(
+                &overlays_root,
+                Some(&game_dir),
+                &state_dir,
+                "crow.reshade",
+                "1.1.0",
+                &"b".repeat(64),
+                10,
+                &zip_path,
+                None,
+                false,
+                false,
+                false,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn updating_an_enabled_overlay_swaps_its_files_and_records_the_file_count() {
+        let dir = TestDir::new("update-enabled");
+        let overlays_root = dir.path().join("Overlays");
+        let state_dir = dir.path().join("State");
+        let game_dir = make_game_dir(dir.path());
+
+        let v1 = dir.path().join("v1.zip");
+        write_overlay_zip(&v1, &[("Mods/a.dll", b"a1"), ("Mods/b.dll", b"b1")]);
+        let v2 = dir.path().join("v2.zip");
+        write_overlay_zip(&v2, &[("Mods/a.dll", b"a2")]);
+
+        let first = install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            "slythixx.mod-a",
+            "1.0.0",
+            &"1".repeat(64),
+            10,
+            &v1,
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .expect("install v1");
+        assert!(first.enabled);
+        assert_eq!(first.file_count, 2);
+
+        let second = install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            "slythixx.mod-a",
+            "2.0.0",
+            &"2".repeat(64),
+            10,
+            &v2,
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("install v2");
+        // It was enabled before the update, so it is enabled again afterwards.
+        assert!(second.enabled);
+        assert_eq!(second.file_count, 1);
+        assert_eq!(second.version, "2.0.0");
+        assert_eq!(
+            fs::read(game_dir.join("Mods/a.dll")).expect("read a.dll"),
+            b"a2"
+        );
+        assert!(!game_dir.join("Mods/b.dll").exists());
+    }
+
+    #[test]
+    fn manifest_paths_are_revalidated_so_an_edited_manifest_cannot_escape() {
+        assert!(verify_overlay_rel_path("Mods/ok.dll").is_ok());
+        for bad in [
+            "../evil.dll",
+            "C:/evil.dll",
+            "mod.json",
+            "UnityPlayer.dll",
+            "War of the Worlds_Data/x",
+        ] {
+            assert!(
+                verify_overlay_rel_path(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+
+        let dir = TestDir::new("tampered-manifest");
+        let overlay_dir = dir.path().join("Overlays").join("bad.overlay");
+        let manifest = OverlayManifest {
+            id: "bad.overlay".to_string(),
+            version: "1.0.0".to_string(),
+            archive_sha256: "a".repeat(64),
+            files: vec![OverlayFileEntry {
+                rel_path: "../evil.dll".to_string(),
+                sha256: "b".repeat(64),
+                size_bytes: 1,
+            }],
+            backed_up_paths: Vec::new(),
+            created_dirs: Vec::new(),
+        };
+        save_overlay_manifest(&overlay_dir, &manifest).expect("save tampered manifest");
+        assert!(load_overlay_manifest(&overlay_dir).is_err());
     }
 }

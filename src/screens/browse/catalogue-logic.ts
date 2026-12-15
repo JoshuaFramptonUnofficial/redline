@@ -362,6 +362,7 @@ function compareTitleAsc(a: CatalogueListing, b: CatalogueListing): number {
 function matchesKind(listing: CatalogueListing, kinds: readonly string[]): boolean {
   if (kinds.length === 0) return true;
   if (kinds.includes("tool") && listing.kind === "tool") return true;
+  if (kinds.includes("overlay") && listing.kind === "overlay") return true;
   return kinds.includes(listing.category);
 }
 

@@ -41,3 +41,38 @@ function isExpired(until: string | null | undefined, nowMs: number): boolean {
   if (Number.isNaN(endMs)) return false;
   return endMs <= nowMs;
 }
+
+/** One entry in the title bar's list: a signed catalogue notice or a local launcher one. */
+export interface FrameNotice extends Notice {
+  /** Stable key; a dismissed id stays hidden for the session. */
+  id: string;
+  /** Local launcher notices can carry one action, such as Clean cache or Restart to update. */
+  action?: { label: string; onClick: () => void };
+  /** True lets the player hide the notice for this session (info notices only by default). */
+  dismissible?: boolean;
+}
+
+/**
+ * Every active notice, most severe first and in the given order within a level. Drops blank
+ * messages, expired notices and the ids the player dismissed.
+ */
+export function activeNotices<T extends FrameNotice>(
+  notices: readonly T[],
+  dismissed: ReadonlySet<string> = new Set(),
+  now: Date = new Date(),
+): T[] {
+  const nowMs = now.getTime();
+  return notices
+    .filter(
+      (notice) =>
+        notice.message.trim().length > 0 &&
+        !isExpired(notice.until, nowMs) &&
+        !dismissed.has(notice.id),
+    )
+    .map((notice, index) => ({ notice, index }))
+    .sort(
+      (a, b) =>
+        SEVERITY[b.notice.level] - SEVERITY[a.notice.level] || a.index - b.index,
+    )
+    .map(({ notice }) => notice);
+}

@@ -1,6 +1,31 @@
 import { describe, expect, it } from "vitest";
 import type { StatusMessage } from "@/catalogue/types";
-import { mostSevereNotice } from "./notice";
+import { activeNotices, mostSevereNotice, type FrameNotice } from "./notice";
+
+describe("activeNotices", () => {
+  const now = new Date("2026-12-13T12:00:00Z");
+  const make = (id: string, level: FrameNotice["level"], extra: Partial<FrameNotice> = {}) => ({
+    id,
+    level,
+    message: `Message ${id}`,
+    ...extra,
+  });
+
+  it("orders by severity and keeps the given order within a level", () => {
+    const list = [make("a", "info"), make("b", "warning"), make("c", "critical"), make("d", "warning")];
+    expect(activeNotices(list, new Set(), now).map((n) => n.id)).toEqual(["c", "b", "d", "a"]);
+  });
+
+  it("drops expired, blank and dismissed notices", () => {
+    const list = [
+      make("old", "critical", { until: "2026-12-13T11:00:00Z" }),
+      make("blank", "warning", { message: "  " }),
+      make("gone", "info"),
+      make("kept", "info", { until: "2026-12-14T00:00:00Z" }),
+    ];
+    expect(activeNotices(list, new Set(["gone"]), now).map((n) => n.id)).toEqual(["kept"]);
+  });
+});
 
 const NOW = new Date("2026-12-13T12:00:00Z");
 

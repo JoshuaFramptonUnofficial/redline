@@ -37,9 +37,11 @@ use crate::mods::scanner::ensure_not_reparse_point;
 use crate::mods::tools::resolve_local_app_data_dir;
 
 /// Default HTTPS endpoint for the signed Redline launcher update manifest.
-pub const DEFAULT_UPDATER_MANIFEST_URL: &str = "https://files.wotwmods.download/updater/latest.json";
+pub const DEFAULT_UPDATER_MANIFEST_URL: &str =
+    "https://files.wotwmods.download/updater/latest.json";
 
-/// Optional environment override for the base64-encoded 32-byte Ed25519 updater key.
+/// Optional environment override for the base64-encoded 32-byte Ed25519 updater key
+/// (developer builds only).
 pub const UPDATER_PUBLIC_KEY_ENV: &str = "REDLINE_UPDATER_PUBLIC_KEY";
 
 /// Optional environment override for the updater manifest URL (dev/test only).
@@ -48,6 +50,13 @@ pub const UPDATER_MANIFEST_URL_ENV: &str = "REDLINE_UPDATER_URL";
 /// Placeholder for the offline Ed25519 updater verifying key (populated in Plan 12).
 /// `None` means self-update gracefully reports `Unavailable` in dev builds unless overridden.
 const EMBEDDED_UPDATER_PUBLIC_KEY_B64: Option<&str> = None;
+
+/// Event emitted while the launcher installer downloads: `{ percent }` (0 to 100).
+pub const UPDATE_PROGRESS_EVENT: &str = "redline://update-progress";
+
+/// Event emitted once a verified installer is on disk and waits for a restart. The payload
+/// is the `available` form of [`LauncherUpdateStatus`] with `downloaded: true`.
+pub const UPDATE_READY_EVENT: &str = "redline://update-ready";
 
 /// Maximum manifest download size (256 KiB).
 pub const MAX_UPDATE_MANIFEST_BYTES: u64 = 256 * 1024;
@@ -143,9 +152,63 @@ pub enum UpdateCheckResult {
     rename_all_fields = "camelCase"
 )]
 pub enum DownloadUpdateResult {
-    Ready { version: String, required: bool },
+    Ready {
+        version: String,
+        required: bool,
+    },
+    /// No update has been found by a check, so there is nothing to download.
+    #[serde(rename = "unavailable")]
     NoUpdateAvailable,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
+}
+
+/// Payload of [`UPDATE_PROGRESS_EVENT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UpdateProgressEvent {
+    pub percent: u8,
+}
+
+/// What the interface is told after a check: only plain facts about the release, never
+/// a URL or a path (F13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LauncherUpdateStatus {
+    UpToDate,
+    Unavailable {
+        reason: String,
+    },
+    Available {
+        version: String,
+        notes: String,
+        required: bool,
+        /// `true` once the verified installer for this version is already on disk.
+        downloaded: bool,
+    },
+}
+
+impl LauncherUpdateStatus {
+    /// Maps a check result to the interface's shape. `downloaded_version` is the version
+    /// of the installer already downloaded and verified in this session, if any.
+    pub fn from_check(result: &UpdateCheckResult, downloaded_version: Option<&str>) -> Self {
+        match result {
+            UpdateCheckResult::UpToDate { .. } => Self::UpToDate,
+            UpdateCheckResult::Unavailable { reason } => Self::Unavailable {
+                reason: reason.clone(),
+            },
+            UpdateCheckResult::Available { update, .. } => Self::Available {
+                version: update.version.clone(),
+                notes: update.notes.clone(),
+                required: update.required,
+                downloaded: downloaded_version == Some(update.version.as_str()),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +265,13 @@ impl UpdaterRuntime {
             .lock()
             .map_err(|_| "Updater state lock failed.".to_string())?;
         Ok(guard.downloaded.clone())
+    }
+
+    /// Version and `required` flag of the verified installer already downloaded, if any.
+    pub fn downloaded_info(&self) -> Result<Option<(String, bool)>, String> {
+        Ok(self
+            .get_downloaded()?
+            .map(|installer| (installer.version, installer.required)))
     }
 }
 
@@ -357,7 +427,8 @@ pub fn verify_signed_update_manifest(
     let mut manifest: UpdateManifest = serde_json::from_str(envelope.payload.get())
         .map_err(|error| format!("Update manifest payload is malformed: {error}"))?;
 
-    if parse_semver(&manifest.version).is_none() || !is_safe_version_filename_token(&manifest.version)
+    if parse_semver(&manifest.version).is_none()
+        || !is_safe_version_filename_token(&manifest.version)
     {
         return Err("Update manifest contains an invalid version.".to_string());
     }
@@ -384,10 +455,15 @@ pub fn verify_signed_update_manifest(
 }
 
 fn resolve_updater_public_key() -> Option<[u8; 32]> {
-    let raw = std::env::var(UPDATER_PUBLIC_KEY_ENV)
+    // The environment override is for developer builds only, so a release build trusts
+    // nothing but the key compiled into it.
+    #[cfg(dev)]
+    let from_env = std::env::var(UPDATER_PUBLIC_KEY_ENV)
         .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| EMBEDDED_UPDATER_PUBLIC_KEY_B64.map(str::to_string))?;
+        .filter(|value| !value.trim().is_empty());
+    #[cfg(not(dev))]
+    let from_env: Option<String> = None;
+    let raw = from_env.or_else(|| EMBEDDED_UPDATER_PUBLIC_KEY_B64.map(str::to_string))?;
     let decoded = BASE64.decode(raw.trim()).ok()?;
     let key: [u8; 32] = decoded.try_into().ok()?;
     // Reject all-zero placeholder keys.
@@ -526,14 +602,35 @@ pub async fn check_launcher_update_with_config(
     }
 }
 
+/// Checks for an update and maps the result to what the interface is told (see
+/// [`LauncherUpdateStatus`]). Never fails: any problem is `Unavailable`.
+pub async fn check_launcher_update_status(runtime: &UpdaterRuntime) -> LauncherUpdateStatus {
+    let result = check_launcher_update(runtime).await;
+    let downloaded = runtime.downloaded_info().ok().flatten();
+    LauncherUpdateStatus::from_check(&result, downloaded.as_ref().map(|(v, _)| v.as_str()))
+}
+
 /// Downloads and SHA-256-verifies the latest checked launcher installer into
-/// `%LOCALAPPDATA%\Redline\Updates\redline-setup-<version>.exe`.
-pub async fn download_launcher_update(runtime: &UpdaterRuntime) -> DownloadUpdateResult {
+/// `%LOCALAPPDATA%\Redline\Updates\redline-setup-<version>.exe`, reporting whole
+/// percent steps (0 to 100) to `on_progress`.
+pub async fn download_launcher_update<F>(
+    runtime: &UpdaterRuntime,
+    on_progress: F,
+) -> DownloadUpdateResult
+where
+    F: FnMut(u8),
+{
     let updates_dir = match resolve_updates_dir() {
         Ok(dir) => dir,
         Err(reason) => return DownloadUpdateResult::Failed { reason },
     };
-    download_launcher_update_into_dir(runtime, &updates_dir, UpdaterHostPolicy::Strict).await
+    download_launcher_update_with_progress(
+        runtime,
+        &updates_dir,
+        UpdaterHostPolicy::Strict,
+        on_progress,
+    )
+    .await
 }
 
 /// Testable installer download against an explicit directory and host policy.
@@ -542,6 +639,19 @@ pub async fn download_launcher_update_into_dir(
     updates_dir: &Path,
     policy: UpdaterHostPolicy,
 ) -> DownloadUpdateResult {
+    download_launcher_update_with_progress(runtime, updates_dir, policy, |_| {}).await
+}
+
+/// Installer download with a progress callback (whole percent, 0 to 100).
+pub async fn download_launcher_update_with_progress<F>(
+    runtime: &UpdaterRuntime,
+    updates_dir: &Path,
+    policy: UpdaterHostPolicy,
+    mut on_progress: F,
+) -> DownloadUpdateResult
+where
+    F: FnMut(u8),
+{
     let manifest = match runtime.get_latest_manifest() {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return DownloadUpdateResult::NoUpdateAvailable,
@@ -579,6 +689,7 @@ pub async fn download_launcher_update_into_dir(
             sha256: manifest.sha256.clone(),
             required: manifest.required,
         });
+        on_progress(100);
         return DownloadUpdateResult::Ready {
             version: manifest.version,
             required: manifest.required,
@@ -627,6 +738,8 @@ pub async fn download_launcher_update_into_dir(
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
+    let mut last_percent: u8 = 0;
+    on_progress(0);
 
     loop {
         match response.chunk().await {
@@ -647,6 +760,11 @@ pub async fn download_launcher_update_into_dir(
                     };
                 }
                 hasher.update(&chunk);
+                let percent = ((downloaded * 100) / manifest.size_bytes.max(1)).min(100) as u8;
+                if percent != last_percent {
+                    last_percent = percent;
+                    on_progress(percent);
+                }
             }
             Ok(None) => break,
             Err(error) => {
@@ -759,7 +877,8 @@ mod tests {
         fn new(label: &str) -> Self {
             let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
-            let path = std::env::temp_dir().join(format!("redline-updater-test-{label}-{pid}-{id}"));
+            let path =
+                std::env::temp_dir().join(format!("redline-updater-test-{label}-{pid}-{id}"));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp dir");
             Self { path }
@@ -815,7 +934,9 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(validate_updater_url("http://files.wotwmods.download/updater/latest.json").is_err());
+        assert!(
+            validate_updater_url("http://files.wotwmods.download/updater/latest.json").is_err()
+        );
         assert!(
             validate_updater_url("https://files.wotwmods.download:8443/updater/latest.json")
                 .is_err()
@@ -848,9 +969,8 @@ mod tests {
         };
         let signed = sign_manifest(&signing, &manifest);
 
-        let verified =
-            verify_signed_update_manifest(&signed, &pub_key, UpdaterHostPolicy::Strict)
-                .expect("valid signature");
+        let verified = verify_signed_update_manifest(&signed, &pub_key, UpdaterHostPolicy::Strict)
+            .expect("valid signature");
         assert_eq!(verified.version, "0.2.0");
         assert!(
             verified.required,
@@ -862,12 +982,8 @@ mod tests {
             .expect("utf8")
             .replace("0.2.0", "0.2.1");
         assert!(
-            verify_signed_update_manifest(
-                tampered.as_bytes(),
-                &pub_key,
-                UpdaterHostPolicy::Strict
-            )
-            .is_err()
+            verify_signed_update_manifest(tampered.as_bytes(), &pub_key, UpdaterHostPolicy::Strict)
+                .is_err()
         );
 
         // Wrong key rejected.
@@ -975,5 +1091,186 @@ mod tests {
             sha256_file_lower(&saved_installer).expect("hash saved"),
             installer_sha
         );
+    }
+
+    fn manifest_with_notes(notes: &str, required: bool) -> UpdateManifest {
+        UpdateManifest {
+            version: "0.2.0".to_string(),
+            notes: notes.to_string(),
+            pub_date: "2026-12-15T00:00:00Z".to_string(),
+            url: "https://files.wotwmods.download/updater/redline-0.2.0.exe".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 1_024,
+            required,
+        }
+    }
+
+    #[test]
+    fn required_flag_comes_from_the_signed_field_or_a_leading_required_tag_in_the_notes() {
+        let signing = SigningKey::from_bytes(&[5u8; 32]);
+        let pub_key = signing.verifying_key().to_bytes();
+        let verify = |manifest: &UpdateManifest| {
+            verify_signed_update_manifest(
+                &sign_manifest(&signing, manifest),
+                &pub_key,
+                UpdaterHostPolicy::Strict,
+            )
+            .expect("valid manifest")
+            .required
+        };
+
+        assert!(!verify(&manifest_with_notes("Bug fixes.", false)));
+        assert!(verify(&manifest_with_notes("Bug fixes.", true)));
+        assert!(verify(&manifest_with_notes(
+            "[REQUIRED] Security fix.",
+            false
+        )));
+        assert!(verify(&manifest_with_notes(
+            "  [required] security fix",
+            false
+        )));
+        // A tag that is not at the start of the notes does not force the update.
+        assert!(!verify(&manifest_with_notes(
+            "Not [REQUIRED] after all.",
+            false
+        )));
+    }
+
+    #[test]
+    fn manifest_with_a_bad_version_digest_size_or_host_is_refused() {
+        let signing = SigningKey::from_bytes(&[6u8; 32]);
+        let pub_key = signing.verifying_key().to_bytes();
+        let check = |manifest: UpdateManifest| {
+            verify_signed_update_manifest(
+                &sign_manifest(&signing, &manifest),
+                &pub_key,
+                UpdaterHostPolicy::Strict,
+            )
+        };
+
+        assert!(check(manifest_with_notes("ok", false)).is_ok());
+
+        let mut bad_version = manifest_with_notes("ok", false);
+        bad_version.version = "../0.2.0".to_string();
+        assert!(check(bad_version).is_err());
+
+        let mut bad_sha = manifest_with_notes("ok", false);
+        bad_sha.sha256 = "xyz".to_string();
+        assert!(check(bad_sha).is_err());
+
+        let mut zero_size = manifest_with_notes("ok", false);
+        zero_size.size_bytes = 0;
+        assert!(check(zero_size).is_err());
+
+        let mut bad_host = manifest_with_notes("ok", false);
+        bad_host.url = "https://evil.example/redline-setup.exe".to_string();
+        assert!(check(bad_host).is_err());
+    }
+
+    #[test]
+    fn update_status_maps_check_results_without_exposing_urls() {
+        let update = UpdateInfo {
+            version: "0.2.0".to_string(),
+            notes: "What is new".to_string(),
+            pub_date: "2026-12-15T00:00:00Z".to_string(),
+            size_bytes: 10,
+            required: true,
+        };
+        let available = UpdateCheckResult::Available {
+            current_version: "0.1.0".to_string(),
+            update,
+        };
+
+        let fresh = LauncherUpdateStatus::from_check(&available, None);
+        assert_eq!(
+            fresh,
+            LauncherUpdateStatus::Available {
+                version: "0.2.0".to_string(),
+                notes: "What is new".to_string(),
+                required: true,
+                downloaded: false,
+            }
+        );
+        let ready = LauncherUpdateStatus::from_check(&available, Some("0.2.0"));
+        assert!(matches!(
+            ready,
+            LauncherUpdateStatus::Available {
+                downloaded: true,
+                ..
+            }
+        ));
+        let other_version = LauncherUpdateStatus::from_check(&available, Some("0.1.5"));
+        assert!(matches!(
+            other_version,
+            LauncherUpdateStatus::Available {
+                downloaded: false,
+                ..
+            }
+        ));
+
+        let json = serde_json::to_value(&ready).expect("serialize available");
+        assert_eq!(json["state"], "available");
+        assert_eq!(json["version"], "0.2.0");
+        assert_eq!(json["required"], true);
+        assert_eq!(json["downloaded"], true);
+        assert!(json.get("url").is_none());
+
+        let up_to_date = UpdateCheckResult::UpToDate {
+            current_version: "0.2.0".to_string(),
+        };
+        let json = serde_json::to_value(LauncherUpdateStatus::from_check(&up_to_date, None))
+            .expect("serialize up to date");
+        assert_eq!(json["state"], "upToDate");
+
+        let unavailable = UpdateCheckResult::Unavailable {
+            reason: "offline".to_string(),
+        };
+        let json = serde_json::to_value(LauncherUpdateStatus::from_check(&unavailable, None))
+            .expect("serialize unavailable");
+        assert_eq!(json["state"], "unavailable");
+        assert_eq!(json["reason"], "offline");
+    }
+
+    #[test]
+    fn download_results_serialize_with_interface_outcomes() {
+        let ready = serde_json::to_value(DownloadUpdateResult::Ready {
+            version: "0.2.0".to_string(),
+            required: false,
+        })
+        .expect("serialize ready");
+        assert_eq!(ready["outcome"], "ready");
+        assert_eq!(ready["version"], "0.2.0");
+        let none = serde_json::to_value(DownloadUpdateResult::NoUpdateAvailable)
+            .expect("serialize unavailable");
+        assert_eq!(none["outcome"], "unavailable");
+        let failed = serde_json::to_value(DownloadUpdateResult::Failed {
+            reason: "nope".to_string(),
+        })
+        .expect("serialize failed");
+        assert_eq!(failed["outcome"], "failed");
+        assert_eq!(failed["reason"], "nope");
+    }
+
+    #[test]
+    fn check_fails_soft_when_no_updater_key_is_configured() {
+        // A developer who exported a real key for a manual test is not what this checks.
+        if std::env::var(UPDATER_PUBLIC_KEY_ENV).is_ok() {
+            return;
+        }
+        let runtime = UpdaterRuntime::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let status = rt.block_on(check_launcher_update_status(&runtime));
+        assert!(matches!(status, LauncherUpdateStatus::Unavailable { .. }));
+        // Nothing was found, so there is nothing to download either.
+        let dl = rt.block_on(download_launcher_update_into_dir(
+            &runtime,
+            &std::env::temp_dir().join("redline-updater-no-key"),
+            UpdaterHostPolicy::Strict,
+        ));
+        assert_eq!(dl, DownloadUpdateResult::NoUpdateAvailable);
+        assert!(runtime.downloaded_info().expect("lock").is_none());
     }
 }

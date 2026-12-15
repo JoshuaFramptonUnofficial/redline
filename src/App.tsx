@@ -1,14 +1,20 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Home, LayoutGrid, LifeBuoy, MessageSquare, SlidersHorizontal } from "lucide-react";
+import { Compass, Home, LayoutGrid, MessageSquare, SlidersHorizontal } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
+  CacheStatus,
   CatalogueStatus,
+  DefenderChoice,
+  DefenderExceptionResult,
+  DefenderExceptionTarget,
   DefenderPreference,
   DownloadCountsRecord,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstallProgressEvent,
+  LauncherSettings,
+  LauncherUpdateStatus,
   MyReportsSnapshot,
   QueuedSupportRequest,
   ReportCountsRecord,
@@ -17,11 +23,11 @@ import type {
   SimilarReportsTarget,
   UpdatePreferences,
 } from "@/bridge/types";
+import { findDependentsOf, planRequiredDependencies } from "@/catalogue/dependencies";
 import type { CatalogueListing } from "@/catalogue/types";
-import { ScanFileRow, SectionTitle } from "@/parts/blocks";
-import { Button, Confirm, Sheet, Switch, TickBox } from "@/parts/controls";
-import { Frame, mostSevereNotice, SetupFrame } from "@/parts/frame";
-import type { PageEntry } from "@/parts/frame";
+import { Confirm, TickBox } from "@/parts/controls";
+import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
+import type { FrameNotice, PageEntry } from "@/parts/frame";
 import type { FrameDemo } from "@/parts/parts-page";
 import { NOTICE_SAMPLES } from "@/parts/parts-page/notice-samples";
 import {
@@ -35,9 +41,23 @@ import {
   type BrowseViewMode,
 } from "@/screens/browse";
 import { FirstRunFlow } from "@/screens/first-run";
-import { GameStatusPage } from "@/screens/game-status";
 import { HomePage, NewsPage } from "@/screens/home";
-import { ModPage, type ModAutoUpdateMode, type ModQueuedReason } from "@/screens/mod-page";
+import {
+  buildEnableChain,
+  buildInstallChain,
+  chainExtraItems,
+  chainNeedsDefenderHeadsUp,
+  mergeInstalledItems,
+  planHasWork,
+  presenceFrom,
+  type InstallChain,
+} from "@/screens/install-flow";
+import {
+  formatBytes,
+  ModPage,
+  type ModAutoUpdateMode,
+  type ModQueuedReason,
+} from "@/screens/mod-page";
 import {
   buildInstalledModEntries,
   countWaitingUpdates,
@@ -55,6 +75,7 @@ import {
   resolveReportSubjectTitle,
   type ReportScope,
 } from "@/screens/reports";
+import { SettingsSheet } from "@/screens/settings";
 import { SupportFormPage } from "@/screens/support";
 
 // The parts page shows every part in every state (docs/archive/PLAN-02-THE-PARTS.md, D8).
@@ -82,6 +103,13 @@ const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
   saveVersionWarning: false,
 };
 
+const DEFAULT_SETTINGS: LauncherSettings = {
+  startPage: "home",
+  glassEnabled: true,
+  cacheAutoClean: false,
+  crashReports: false,
+};
+
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
   reports: [],
   queued: [],
@@ -98,20 +126,55 @@ type QueuedModAction =
   | { type: "installPack"; packId: string; partIds: string[]; scanWithDefender: boolean }
   | { type: "remove"; modId: string }
   | { type: "removeMany"; modIds: string[] }
-  | { type: "setManyEnabled"; modIds: string[]; enabled: boolean };
+  | { type: "setManyEnabled"; modIds: string[]; enabled: boolean }
+  | { type: "chain"; chain: InstallChain; choice: DefenderChoice; modScan: boolean };
 
+// A chain is a tool, an overlay, or any listing that needs other listings installed first.
 type PendingInstallTarget =
   | { kind: "mod"; modId: string; version: string | null }
-  | { kind: "pack"; packId: string; partIds: string[] };
+  | { kind: "pack"; packId: string; partIds: string[] }
+  | { kind: "chain"; chain: InstallChain };
 
 type QueuedOfflineDownload =
   | { kind: "mod"; modId: string; version: string | null; reason: ModQueuedReason }
-  | { kind: "pack"; packId: string; partIds: string[]; reason: ModQueuedReason };
+  | { kind: "pack"; packId: string; partIds: string[]; reason: ModQueuedReason }
+  | { kind: "chain"; chain: InstallChain; reason: ModQueuedReason };
 
 interface SharedPartConfirmState {
   title: string;
   affectedPackTitles: string[];
   onProceed: () => void;
+}
+
+/** One confirmation that names listings: what a dependency needs, or what a switch-off affects. */
+interface ListPromptState {
+  title: string;
+  intro: string;
+  items: string[];
+  confirmLabel: string;
+  onProceed: () => void;
+}
+
+/** The every-time Defender heads-up for tools and overlays (F14). */
+interface ExtrasPromptState {
+  chain: InstallChain;
+  error: string | null;
+  busy: boolean;
+}
+
+interface LowSpacePromptState {
+  listingId: string;
+  freeBytes: number;
+  requiredBytes: number;
+  /** Goes ahead anyway; the player's call when less than twice the file's size is free. */
+  retry: () => void;
+}
+
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
 }
 
 function needsFirstRun(snapshot: SetupSnapshot): boolean {
@@ -185,6 +248,19 @@ export default function App() {
   });
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFS);
   const [confirmAutoUpdateOpen, setConfirmAutoUpdateOpen] = useState(false);
+  const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS);
+  const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
+  const [cleaningCache, setCleaningCache] = useState(false);
+  const [cacheMessage, setCacheMessage] = useState<string | null>(null);
+  const [launcherUpdate, setLauncherUpdate] = useState<LauncherUpdateStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  const [dismissedNoticeIds, setDismissedNoticeIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  const [listPrompt, setListPrompt] = useState<ListPromptState | null>(null);
+  const [extrasPrompt, setExtrasPrompt] = useState<ExtrasPromptState | null>(null);
+  const [lowSpacePrompt, setLowSpacePrompt] = useState<LowSpacePromptState | null>(null);
 
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
@@ -218,6 +294,8 @@ export default function App() {
   const outboxFlushInFlightRef = useRef(false);
   const startupOutboxFlushedRef = useRef(false);
   const prevNetworkOfflineRef = useRef(networkOffline);
+  // Which installed ids are tools or overlays; they live outside the mods list (see mergeInstalledItems).
+  const extraKindsRef = useRef<Map<string, "tool" | "overlay">>(new Map());
 
   const refreshMods = useCallback(async () => {
     try {
@@ -231,6 +309,78 @@ export default function App() {
       return null;
     }
   }, []);
+
+  const refreshCache = useCallback(async () => {
+    try {
+      setCacheStatus(await bridge.cache.status());
+    } catch {
+      // Keep the last reading; the gauge is only a hint.
+    }
+  }, []);
+
+  const handleCleanCache = useCallback(async () => {
+    setCleaningCache(true);
+    setCacheMessage(null);
+    try {
+      const result = await bridge.cache.clean();
+      switch (result.outcome) {
+        case "cleaned":
+          setCacheStatus(result.status);
+          setCacheMessage(
+            `Freed ${formatBytes(result.freedBytes)} (${result.removedCount} ${result.removedCount === 1 ? "folder" : "folders"}).`,
+          );
+          break;
+        case "nothingToClean":
+          setCacheMessage("Nothing to clean: every download belongs to an installed mod.");
+          void refreshCache();
+          break;
+        case "gameRunning":
+          setCacheMessage("Close the game first, then clean the cache.");
+          break;
+        case "error":
+          setCacheMessage(result.reason);
+          void refreshCache();
+          break;
+      }
+    } catch (error) {
+      setCacheMessage(typeof error === "string" ? error : "The cache could not be cleaned.");
+    } finally {
+      setCleaningCache(false);
+    }
+  }, [refreshCache]);
+
+  const downloadLauncherUpdate = useCallback(async (status: LauncherUpdateStatus) => {
+    if (status.state !== "available") return;
+    setUpdateProgress(0);
+    try {
+      const result = await bridge.updater.download();
+      if (result.outcome === "ready") {
+        setLauncherUpdate({ ...status, downloaded: true });
+      }
+    } finally {
+      setUpdateProgress(null);
+    }
+  }, []);
+
+  // Checks quietly and, when something is waiting, downloads it in the background (F11).
+  const checkLauncherUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    try {
+      const status = await bridge.updater.check();
+      setLauncherUpdate(status);
+      if (status.state === "available" && !status.downloaded) {
+        await downloadLauncherUpdate(status);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [downloadLauncherUpdate]);
+
+  useEffect(() => {
+    void checkLauncherUpdate();
+  }, [checkLauncherUpdate]);
+
+  useEffect(() => bridge.updater.onProgress((percent) => setUpdateProgress(percent)), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -246,6 +396,8 @@ export default function App() {
       bridge.mods.defenderPreference().catch(() => ({ prompted: false, enabled: true })),
       bridge.mods.updatePreferences().catch(() => DEFAULT_UPDATE_PREFS),
       bridge.reports.launcherVersion().catch(() => "0.1.0"),
+      bridge.settings.get().catch(() => DEFAULT_SETTINGS),
+      bridge.cache.status().catch(() => null),
     ]).then(
       ([
         nextSetup,
@@ -259,6 +411,8 @@ export default function App() {
         nextDefender,
         nextUpdatePrefs,
         nextLauncherVersion,
+        nextSettings,
+        nextCache,
       ]) => {
         if (cancelled) return;
         setSnapshot(nextSetup);
@@ -273,6 +427,9 @@ export default function App() {
         setDefenderTick(nextDefender.enabled);
         setUpdatePrefs(nextUpdatePrefs);
         setLauncherVersion(nextLauncherVersion);
+        setSettings(nextSettings);
+        setActivePage(nextSettings.startPage);
+        setCacheStatus(nextCache);
 
         // Background live refresh on startup: updates to the latest verified signed
         // catalogue, download counts, and open report counts without blocking initial render.
@@ -374,7 +531,12 @@ export default function App() {
   }, []);
 
   const executeInstall = useCallback(
-    async (modId: string, version: string | null, scanWithDefender: boolean) => {
+    async (
+      modId: string,
+      version: string | null,
+      scanWithDefender: boolean,
+      ignoreLowSpace = false,
+    ): Promise<void> => {
       setLastInstallAttempt((prev) => ({
         ...prev,
         [modId]: { target: { kind: "mod", modId, version }, scanWithDefender },
@@ -397,20 +559,37 @@ export default function App() {
       }));
 
       try {
-        const result = await bridge.mods.install(modId, version, scanWithDefender);
+        const result = await bridge.mods.install(
+          modId,
+          version,
+          scanWithDefender,
+          ignoreLowSpace,
+        );
         setModsSnapshot(result.snapshot);
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "install", modId, version, scanWithDefender });
         } else if (result.outcome === "cancelled") {
           // Player stopped the download; leave the page clean without an error banner.
-        } else if (result.outcome === "failed") {
+        } else if (
+          result.outcome === "failed" ||
+          result.outcome === "conflict" ||
+          result.outcome === "defenderCancelled"
+        ) {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
+        } else if (result.outcome === "lowDiskSpace") {
+          setLowSpacePrompt({
+            listingId: modId,
+            freeBytes: result.freeBytes,
+            requiredBytes: result.requiredBytes,
+            retry: () => void executeInstall(modId, version, scanWithDefender, true),
+          });
         } else {
           if (result.defenderNotice) {
             const notice = result.defenderNotice;
             setDefenderNotices((prev) => ({ ...prev, [modId]: notice }));
           }
+          void refreshCache();
           window.setTimeout(() => {
             void bridge
               .downloadCounts()
@@ -435,11 +614,16 @@ export default function App() {
         });
       }
     },
-    [],
+    [refreshCache],
   );
 
   const executeInstallPack = useCallback(
-    async (packId: string, partIds: string[], scanWithDefender: boolean) => {
+    async (
+      packId: string,
+      partIds: string[],
+      scanWithDefender: boolean,
+      ignoreLowSpace = false,
+    ): Promise<void> => {
       setLastInstallAttempt((prev) => ({
         ...prev,
         [packId]: { target: { kind: "pack", packId, partIds }, scanWithDefender },
@@ -462,20 +646,37 @@ export default function App() {
       }));
 
       try {
-        const result = await bridge.mods.installPack(packId, partIds, scanWithDefender);
+        const result = await bridge.mods.installPack(
+          packId,
+          partIds,
+          scanWithDefender,
+          ignoreLowSpace,
+        );
         setModsSnapshot(result.snapshot);
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "installPack", packId, partIds, scanWithDefender });
         } else if (result.outcome === "cancelled") {
           // Player cancelled pack installation.
-        } else if (result.outcome === "failed") {
+        } else if (
+          result.outcome === "failed" ||
+          result.outcome === "conflict" ||
+          result.outcome === "defenderCancelled"
+        ) {
           setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
+        } else if (result.outcome === "lowDiskSpace") {
+          setLowSpacePrompt({
+            listingId: packId,
+            freeBytes: result.freeBytes,
+            requiredBytes: result.requiredBytes,
+            retry: () => void executeInstallPack(packId, partIds, scanWithDefender, true),
+          });
         } else {
           if (result.defenderNotice) {
             const notice = result.defenderNotice;
             setDefenderNotices((prev) => ({ ...prev, [packId]: notice }));
           }
+          void refreshCache();
           window.setTimeout(() => {
             void bridge
               .downloadCounts()
@@ -502,12 +703,166 @@ export default function App() {
         });
       }
     },
-    [],
+    [refreshCache],
+  );
+
+  // Installs a chain in order: required dependencies, then the listing, then whatever must be
+  // switched on with it. Stops at the first problem and reports it on the listing's own page.
+  const runChain = useCallback(
+    async (
+      chain: InstallChain,
+      choice: DefenderChoice,
+      modScan: boolean,
+      ignoreLowSpace = false,
+    ): Promise<void> => {
+      const { mainId } = chain;
+      const stepIds = chain.steps.map((step) => step.listingId);
+      setLastInstallAttempt((prev) => ({
+        ...prev,
+        [mainId]: { target: { kind: "chain", chain }, scanWithDefender: choice === "scan" },
+      }));
+      setInstallErrors((prev) => withoutKey(prev, mainId));
+      setDefenderNotices((prev) => withoutKey(prev, mainId));
+      if (chain.steps.length > 0) {
+        setInstallingMap((prev) => ({
+          ...prev,
+          [mainId]: prev[mainId] ?? { modId: mainId, stage: "downloading", percent: 0 },
+        }));
+      }
+
+      const remaining = [...chain.steps];
+      try {
+        while (remaining.length > 0) {
+          const step = remaining[0];
+          const result =
+            step.kind === "tool"
+              ? await bridge.mods.installTool(
+                  step.listingId,
+                  step.version,
+                  choice,
+                  ignoreLowSpace,
+                )
+              : step.kind === "overlay"
+                ? await bridge.mods.installOverlay(
+                    step.listingId,
+                    step.version,
+                    choice,
+                    step.enable,
+                    ignoreLowSpace,
+                  )
+                : await bridge.mods.install(step.listingId, step.version, modScan, ignoreLowSpace);
+          setModsSnapshot(result.snapshot);
+          if (result.outcome === "gameRunning") {
+            setCloseGameError(null);
+            setGameOpenPrompt({
+              type: "chain",
+              chain: { ...chain, steps: [...remaining] },
+              choice,
+              modScan,
+            });
+            return;
+          }
+          if (result.outcome === "cancelled") return;
+          if (result.outcome === "lowDiskSpace") {
+            setLowSpacePrompt({
+              listingId: step.listingId,
+              freeBytes: result.freeBytes,
+              requiredBytes: result.requiredBytes,
+              retry: () =>
+                void runChain({ ...chain, steps: [...remaining] }, choice, modScan, true),
+            });
+            return;
+          }
+          if (result.outcome === "defenderCancelled" && result.uacCancelled) {
+            // Back to the heads-up: never skip Defender silently.
+            setExtrasPrompt({
+              chain: { ...chain, steps: [...remaining] },
+              busy: false,
+              error: "Administrator permission was cancelled \u2014 no exception was added.",
+            });
+            return;
+          }
+          if (result.outcome !== "installed") {
+            const reason = result.reason;
+            setInstallErrors((prev) => ({
+              ...prev,
+              [mainId]: step.listingId === mainId ? reason : `${step.listingId}: ${reason}`,
+            }));
+            return;
+          }
+          if (step.kind === "mod" && step.enable) {
+            const enabled = await bridge.mods.setEnabled(step.listingId, true);
+            setModsSnapshot(enabled.snapshot);
+          }
+          if (result.defenderNotice && step.listingId === mainId) {
+            const notice = result.defenderNotice;
+            setDefenderNotices((prev) => ({ ...prev, [mainId]: notice }));
+          }
+          remaining.shift();
+        }
+
+        const pending = [...chain.enableIds];
+        while (pending.length > 0) {
+          const target = pending[0];
+          const enabled =
+            target.kind === "overlay"
+              ? await bridge.mods.setOverlayEnabled(target.id, true)
+              : await bridge.mods.setEnabled(target.id, true);
+          setModsSnapshot(enabled.snapshot);
+          if (enabled.outcome === "gameRunning") {
+            setCloseGameError(null);
+            setGameOpenPrompt({
+              type: "chain",
+              chain: { ...chain, steps: [], enableIds: [...pending] },
+              choice,
+              modScan,
+            });
+            return;
+          }
+          if (enabled.outcome === "conflict" || enabled.outcome === "error") {
+            const reason = enabled.reason;
+            setInstallErrors((prev) => ({ ...prev, [mainId]: reason }));
+            return;
+          }
+          pending.shift();
+        }
+
+        window.setTimeout(() => {
+          void bridge
+            .downloadCounts()
+            .then((counts) => setDownloadCounts(counts))
+            .catch(() => {});
+        }, 800);
+        void refreshCache();
+      } catch (error) {
+        setInstallErrors((prev) => ({
+          ...prev,
+          [mainId]:
+            typeof error === "string"
+              ? error
+              : "The download failed. Nothing more was installed.",
+        }));
+      } finally {
+        setInstallingMap((prev) => {
+          const next = { ...prev };
+          delete next[mainId];
+          for (const id of stepIds) delete next[id];
+          return next;
+        });
+      }
+    },
+    [refreshCache],
   );
 
   const executeRemove = useCallback(async (modId: string, isLocalOnly: boolean) => {
     try {
-      const result = await bridge.mods.remove(modId);
+      const extraKind = extraKindsRef.current.get(modId);
+      const result =
+        extraKind === "overlay"
+          ? await bridge.mods.removeOverlay(modId)
+          : extraKind === "tool"
+            ? await bridge.mods.removeTool(modId)
+            : await bridge.mods.remove(modId);
       setModsSnapshot(result.snapshot);
       if (result.outcome === "gameRunning") {
         setCloseGameError(null);
@@ -604,12 +959,16 @@ export default function App() {
         case "setManyEnabled":
           void executeSetManyEnabled(action.modIds, action.enabled);
           break;
+        case "chain":
+          void runChain(action.chain, action.choice, action.modScan);
+          break;
       }
     },
     [
       allListings,
       executeInstall,
       executeInstallPack,
+      runChain,
       executeRemove,
       executeRemoveMany,
       executeSetManyEnabled,
@@ -643,27 +1002,42 @@ export default function App() {
 
   const favourites = useMemo(() => new Set(favouritesList), [favouritesList]);
 
+  const installedItems = useMemo(
+    () => mergeInstalledItems(modsSnapshot, allListings),
+    [modsSnapshot, allListings],
+  );
+
   const installedById = useMemo(() => {
     const map = new Map<string, InstalledModInfo>();
-    for (const mod of modsSnapshot?.mods ?? []) {
-      map.set(mod.id, mod);
+    for (const item of installedItems) {
+      map.set(item.id, item);
     }
     return map;
-  }, [modsSnapshot]);
+  }, [installedItems]);
+
+  extraKindsRef.current = new Map<string, "tool" | "overlay">([
+    ...(modsSnapshot?.tools ?? []).map((tool) => [tool.id, "tool"] as const),
+    ...(modsSnapshot?.overlays ?? []).map((overlay) => [overlay.id, "overlay"] as const),
+  ]);
+
+  const myModsSnapshot = useMemo(
+    () => (modsSnapshot ? { ...modsSnapshot, mods: installedItems } : null),
+    [modsSnapshot, installedItems],
+  );
 
   const readyGameBuild = snapshot?.game.status === "ready" ? snapshot.game.build : null;
 
   const installedEntries = useMemo(() => {
     if (!modsSnapshot) return [];
     return buildInstalledModEntries({
-      mods: modsSnapshot.mods,
+      mods: installedItems,
       listings: allListings,
       gameBuild: readyGameBuild,
       favourites,
       installing: installingMap,
       duplicateIds: modsSnapshot.duplicateIds,
     });
-  }, [modsSnapshot, allListings, readyGameBuild, favourites, installingMap]);
+  }, [modsSnapshot, installedItems, allListings, readyGameBuild, favourites, installingMap]);
 
   const waitingUpdateCount = useMemo(
     () => countWaitingUpdates(installedEntries),
@@ -726,8 +1100,29 @@ export default function App() {
     return null;
   }, [loadedCatalogue, catalogueExpired30d, networkOffline, isServerUnreachable, catalogueStale]);
 
+  // Tools and overlays ask about Defender every time; plain mods keep the one-time question.
+  const startChain = useCallback(
+    (chain: InstallChain) => {
+      if (chainNeedsDefenderHeadsUp(chain)) {
+        setExtrasPrompt({ chain, error: null, busy: false });
+        return;
+      }
+      if (chain.steps.length > 0 && !defenderPref.prompted) {
+        setDefenderTick(defenderPref.enabled);
+        setDefenderPrompt({ kind: "chain", chain });
+        return;
+      }
+      void runChain(chain, "scan", defenderPref.enabled);
+    },
+    [defenderPref, runChain],
+  );
+
   const startTargetWithDefenderCheck = useCallback(
     (target: PendingInstallTarget) => {
+      if (target.kind === "chain") {
+        startChain(target.chain);
+        return;
+      }
       if (!defenderPref.prompted) {
         setDefenderTick(defenderPref.enabled);
         setDefenderPrompt(target);
@@ -739,12 +1134,17 @@ export default function App() {
         void executeInstallPack(target.packId, target.partIds, defenderPref.enabled);
       }
     },
-    [defenderPref, executeInstall, executeInstallPack],
+    [defenderPref, executeInstall, executeInstallPack, startChain],
   );
 
   const queueOrStartTarget = useCallback(
     (target: PendingInstallTarget, isUpdateOrRollback: boolean) => {
-      const targetId = target.kind === "mod" ? target.modId : target.packId;
+      const targetId =
+        target.kind === "mod"
+          ? target.modId
+          : target.kind === "pack"
+            ? target.packId
+            : target.chain.mainId;
       if (networkOffline || catalogueExpired30d) {
         const reason: ModQueuedReason = catalogueExpired30d ? "staleCatalogue" : "offline";
         setQueuedDownloads((prev) => ({
@@ -752,7 +1152,9 @@ export default function App() {
           [targetId]:
             target.kind === "mod"
               ? { kind: "mod", modId: target.modId, version: target.version, reason }
-              : { kind: "pack", packId: target.packId, partIds: target.partIds, reason },
+              : target.kind === "pack"
+                ? { kind: "pack", packId: target.packId, partIds: target.partIds, reason }
+                : { kind: "chain", chain: target.chain, reason },
         }));
         return;
       }
@@ -777,12 +1179,14 @@ export default function App() {
     for (const item of entries) {
       if (item.kind === "mod") {
         startTargetWithDefenderCheck({ kind: "mod", modId: item.modId, version: item.version });
-      } else {
+      } else if (item.kind === "pack") {
         startTargetWithDefenderCheck({
           kind: "pack",
           packId: item.packId,
           partIds: item.partIds,
         });
+      } else {
+        startTargetWithDefenderCheck({ kind: "chain", chain: item.chain });
       }
     }
   }, [
@@ -858,10 +1262,7 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, []);
 
-  const installedModIds = useMemo(
-    () => (modsSnapshot?.mods ?? []).map((mod) => mod.id),
-    [modsSnapshot],
-  );
+  const installedModIds = useMemo(() => installedItems.map((item) => item.id), [installedItems]);
 
   const loadReportsBoard = useCallback(async () => {
     setBoardLoading(true);
@@ -1240,12 +1641,69 @@ export default function App() {
     [allListings, installedById, readyGameBuild, installingMap, executeSetManyEnabled],
   );
 
+  // Mods switch through the profile, overlays through their manifest; both answer the same way.
+  const setEnabledById = useCallback(async (id: string, enabled: boolean) => {
+    const result =
+      extraKindsRef.current.get(id) === "overlay"
+        ? await bridge.mods.setOverlayEnabled(id, enabled)
+        : await bridge.mods.setEnabled(id, enabled);
+    setModsSnapshot(result.snapshot);
+    if (result.outcome === "conflict" || result.outcome === "error") {
+      const reason = result.reason;
+      setInstallErrors((prev) => ({ ...prev, [id]: reason }));
+    }
+    return result;
+  }, []);
+
   const handleToggleMod = useCallback(
     (id: string, enabled: boolean) => {
       const pack = allListings.find((item) => item.id === id && item.kind === "pack");
       if (pack) {
         handleSetPackEnabled(id, enabled);
         return;
+      }
+
+      const listing = allListings.find((item) => item.id === id);
+      const lookup = presenceFrom(installedById);
+
+      // Switching on something that needs other listings: install or switch those on first.
+      if (listing && enabled) {
+        const plan = planRequiredDependencies(id, allListings, lookup);
+        if (planHasWork(plan)) {
+          setListPrompt({
+            title: "Turn on what this needs?",
+            intro: `${listing.title} needs:`,
+            items: [
+              ...plan.toInstall.map((item) => `${item.title} (install and turn on)`),
+              ...plan.toEnable.map((item) => `${item.title} (turn on)`),
+            ],
+            confirmLabel: "Turn on all",
+            onProceed: () => startChain(buildEnableChain(listing, plan)),
+          });
+          return;
+        }
+      }
+
+      // Switching off something other switched-on listings need: name them and turn them off too.
+      if (listing && !enabled) {
+        const dependents = findDependentsOf(id, allListings, lookup, { onlyEnabled: true });
+        if (dependents.length > 0) {
+          setListPrompt({
+            title: `Turn off ${listing.title}?`,
+            intro: "These need it and will be turned off too:",
+            items: dependents.map((item) => item.title),
+            confirmLabel: "Turn off all",
+            onProceed: () => {
+              void (async () => {
+                for (const dependent of [...dependents].reverse()) {
+                  await setEnabledById(dependent.id, false);
+                }
+                await setEnabledById(id, false);
+              })().catch(() => void refreshMods());
+            },
+          });
+          return;
+        }
       }
 
       if (!enabled) {
@@ -1255,34 +1713,57 @@ export default function App() {
             title: "Disable part?",
             affectedPackTitles: affected.map((item) => item.title),
             onProceed: () => {
-              void bridge.mods
-                .setEnabled(id, false)
-                .then((result) => setModsSnapshot(result.snapshot))
-                .catch(() => void refreshMods());
+              void setEnabledById(id, false).catch(() => void refreshMods());
             },
           });
           return;
         }
       }
 
-      void bridge.mods
-        .setEnabled(id, enabled)
-        .then((result) => {
-          setModsSnapshot(result.snapshot);
-        })
-        .catch(() => {
-          void refreshMods();
-        });
+      void setEnabledById(id, enabled).catch(() => {
+        void refreshMods();
+      });
     },
-    [allListings, installedById, handleSetPackEnabled, refreshMods],
+    [allListings, installedById, handleSetPackEnabled, refreshMods, setEnabledById, startChain],
   );
 
   const handleRequestInstall = useCallback(
     (modId: string, version: string | null) => {
       const isAlreadyInstalled = installedById.has(modId);
+      const listing = allListings.find((item) => item.id === modId);
+      if (listing && listing.kind !== "pack") {
+        const plan = planRequiredDependencies(modId, allListings, presenceFrom(installedById));
+        if (plan.missingFromCatalogue.length > 0) {
+          setInstallErrors((prev) => ({
+            ...prev,
+            [modId]: `${listing.title} needs something that is no longer in the mods list.`,
+          }));
+          return;
+        }
+        // A tool, an overlay, or anything with unmet requirements goes through a chain.
+        if (listing.kind !== "mod" || planHasWork(plan)) {
+          const chain = buildInstallChain(listing, version, plan);
+          const proceed = () => queueOrStartTarget({ kind: "chain", chain }, isAlreadyInstalled);
+          if (planHasWork(plan)) {
+            setListPrompt({
+              title: "Install what this needs?",
+              intro: `${listing.title} needs:`,
+              items: [
+                ...plan.toInstall.map((item) => `${item.title} (install and turn on)`),
+                ...plan.toEnable.map((item) => `${item.title} (turn on)`),
+              ],
+              confirmLabel: "Install and turn on",
+              onProceed: proceed,
+            });
+          } else {
+            proceed();
+          }
+          return;
+        }
+      }
       queueOrStartTarget({ kind: "mod", modId, version }, isAlreadyInstalled);
     },
-    [installedById, queueOrStartTarget],
+    [allListings, installedById, queueOrStartTarget],
   );
 
   const handleRequestInstallPack = useCallback(
@@ -1349,6 +1830,30 @@ export default function App() {
         return;
       }
 
+      // Removing something other installed listings need: name them and remove them too.
+      const dependents = findDependentsOf(
+        listing.id,
+        allListings,
+        presenceFrom(installedById),
+      );
+      if (dependents.length > 0) {
+        setListPrompt({
+          title: `Remove ${listing.title}?`,
+          intro: "These need it and will be removed too:",
+          items: dependents.map((item) => item.title),
+          confirmLabel: "Remove all",
+          onProceed: () => {
+            void (async () => {
+              for (const dependent of [...dependents].reverse()) {
+                await executeRemove(dependent.id, false);
+              }
+              await executeRemove(listing.id, isLocalOnly);
+            })();
+          },
+        });
+        return;
+      }
+
       const affected = findAffectedInstalledPacks([listing.id], allListings, installedById);
       if (affected.length > 0) {
         setSharedPartPrompt({
@@ -1376,19 +1881,80 @@ export default function App() {
         setDefenderPref(saved);
         if (target.kind === "mod") {
           void executeInstall(target.modId, target.version, saved.enabled);
-        } else {
+        } else if (target.kind === "pack") {
           void executeInstallPack(target.packId, target.partIds, saved.enabled);
+        } else {
+          void runChain(target.chain, "scan", saved.enabled);
         }
       })
       .catch(() => {
         setDefenderPref({ prompted: true, enabled: scan });
         if (target.kind === "mod") {
           void executeInstall(target.modId, target.version, scan);
-        } else {
+        } else if (target.kind === "pack") {
           void executeInstallPack(target.packId, target.partIds, scan);
+        } else {
+          void runChain(target.chain, "scan", scan);
         }
       });
-  }, [defenderPrompt, defenderTick, executeInstall, executeInstallPack]);
+  }, [defenderPrompt, defenderTick, executeInstall, executeInstallPack, runChain]);
+
+  // The every-time heads-up for tools and overlays: Scan anyway, Add exception, or Cancel.
+  const handleExtrasScan = useCallback(() => {
+    if (!extrasPrompt || extrasPrompt.busy) return;
+    const { chain } = extrasPrompt;
+    setExtrasPrompt(null);
+    void runChain(chain, "scan", defenderPref.enabled);
+  }, [extrasPrompt, runChain, defenderPref.enabled]);
+
+  const handleExtrasException = useCallback(async () => {
+    if (!extrasPrompt || extrasPrompt.busy) return;
+    const { chain } = extrasPrompt;
+    setExtrasPrompt({ chain, error: null, busy: true });
+
+    const targets: DefenderExceptionTarget[] = [];
+    let overlaySeen = false;
+    for (const step of chain.steps) {
+      if (step.kind === "tool") {
+        targets.push({ kind: "tool", id: step.listingId });
+      } else if (step.kind === "overlay" && !overlaySeen) {
+        overlaySeen = true;
+        targets.push({ kind: "overlay" });
+      }
+    }
+
+    for (const target of targets) {
+      let result: DefenderExceptionResult;
+      try {
+        result = await bridge.mods.addDefenderException(target);
+      } catch (error) {
+        result = {
+          outcome: "failed",
+          reason: typeof error === "string" ? error : "Windows would not add the exception.",
+        };
+      }
+      if (result.outcome === "uacCancelled") {
+        // Back to the dialog: never skip Defender silently.
+        setExtrasPrompt({
+          chain,
+          busy: false,
+          error: "Administrator permission was cancelled \u2014 no exception was added.",
+        });
+        return;
+      }
+      if (result.outcome === "failed") {
+        setExtrasPrompt({
+          chain,
+          busy: false,
+          error: `The exception could not be added. ${result.reason}`,
+        });
+        return;
+      }
+    }
+
+    setExtrasPrompt(null);
+    void runChain(chain, "exception", defenderPref.enabled);
+  }, [extrasPrompt, runChain, defenderPref.enabled]);
 
   const handleCloseGameAndApply = useCallback(async () => {
     if (!gameOpenPrompt) return;
@@ -1500,6 +2066,89 @@ export default function App() {
     },
     [updatePrefs, persistUpdatePrefs],
   );
+
+  const handleChangeSettings = useCallback((next: LauncherSettings) => {
+    setSettings(next);
+    setSnapshot((prev) => (prev ? { ...prev, crashReports: next.crashReports } : prev));
+    void bridge.settings
+      .set(next)
+      .then((saved) => {
+        setSettings(saved);
+        setSnapshot((prev) => (prev ? { ...prev, crashReports: saved.crashReports } : prev));
+      })
+      .catch(() => {
+        void bridge.settings.get().then(setSettings).catch(() => {});
+      });
+  }, []);
+
+  const handleChangeDefender = useCallback((enabled: boolean) => {
+    setDefenderPref({ prompted: true, enabled });
+    void bridge.mods
+      .setDefenderPreference(enabled)
+      .then((saved) => setDefenderPref(saved))
+      .catch(() => {
+        void bridge.mods.defenderPreference().then(setDefenderPref).catch(() => {});
+      });
+  }, []);
+
+  const handleDismissNotice = useCallback((id: string) => {
+    setDismissedNoticeIds((prev) => new Set(prev).add(id));
+  }, []);
+
+  const handleOpenFolder = useCallback((id: string) => {
+    const kind = extraKindsRef.current.get(id);
+    const opened =
+      kind === "tool"
+        ? bridge.mods.openToolFolder(id)
+        : kind === "overlay"
+          ? bridge.mods.openOverlayFolder()
+          : bridge.mods.openModsFolder();
+    void opened.catch(() => {});
+  }, []);
+
+  const handleRestartToUpdate = useCallback(() => {
+    void bridge.updater.restartToInstall().catch(() => {});
+  }, []);
+
+  // Signed catalogue notices and local launcher ones, most severe first, in one list (F12).
+  const frameNotices = useMemo<FrameNotice[]>(() => {
+    const list: FrameNotice[] = [];
+    (loadedCatalogue?.status ?? []).forEach((item, index) => {
+      list.push({
+        id: `status-${index}-${item.level}-${item.message}`,
+        level: item.level,
+        message: item.message,
+        until: item.until,
+        dismissible: item.level === "info",
+      });
+    });
+    if (cacheStatus?.overThreshold) {
+      list.push({
+        id: "cache-over-threshold",
+        level: "warning",
+        message: `The mod download cache is ${formatBytes(cacheStatus.totalBytes)}, and ${formatBytes(cacheStatus.reclaimableBytes)} of it is not used by any installed mod.`,
+        dismissible: true,
+        action:
+          cacheStatus.reclaimableCount > 0
+            ? { label: "Clean cache", onClick: () => void handleCleanCache() }
+            : undefined,
+      });
+    }
+    if (launcherUpdate?.state === "available") {
+      list.push({
+        id: `launcher-update-${launcherUpdate.version}`,
+        level: launcherUpdate.required ? "critical" : "info",
+        message: launcherUpdate.downloaded
+          ? `Redline ${launcherUpdate.version} is ready. Restart to install it.`
+          : `Redline ${launcherUpdate.version} is available.`,
+        dismissible: !launcherUpdate.required,
+        action: launcherUpdate.downloaded
+          ? { label: "Restart to update", onClick: handleRestartToUpdate }
+          : undefined,
+      });
+    }
+    return activeNotices(list, dismissedNoticeIds);
+  }, [loadedCatalogue, cacheStatus, launcherUpdate, dismissedNoticeIds, handleCleanCache, handleRestartToUpdate]);
 
   if (!snapshot) {
     return <SetupFrame />;
@@ -1657,13 +2306,14 @@ export default function App() {
       .recommendedVersion;
   })();
 
-  const catalogueNotice = loadedCatalogue ? mostSevereNotice(loadedCatalogue.status) : null;
-  const notice = isParts
-    ? demo.notice !== "none"
+  const extrasItems = extrasPrompt ? chainExtraItems(extrasPrompt.chain, allListings) : [];
+  const requiredUpdate =
+    launcherUpdate?.state === "available" && launcherUpdate.required ? launcherUpdate : null;
+
+  // The parts page shows one sample notice; the real window shows the whole list.
+  const notice =
+    isParts && demo.notice !== "none"
       ? { level: demo.notice, message: NOTICE_SAMPLES[demo.notice] }
-      : null
-    : catalogueNotice
-      ? { level: catalogueNotice.level, message: catalogueNotice.message }
       : null;
 
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
@@ -1769,7 +2419,7 @@ export default function App() {
       <ReportFormPage
         key={reportFormKey}
         listings={allListings}
-        installedMods={modsSnapshot?.mods ?? []}
+        installedMods={installedItems}
         gameBuild={readyGame.build}
         launcherVersion={launcherVersion}
         initialModId={reportFormInitialModId}
@@ -1840,7 +2490,9 @@ export default function App() {
             ? undefined
             : () => {
                 const previous = lastInstallAttempt[openListing.id];
-                if (previous?.target.kind === "pack") {
+                if (previous?.target.kind === "chain") {
+                  startChain(previous.target.chain);
+                } else if (previous?.target.kind === "pack") {
                   void executeInstallPack(
                     previous.target.packId,
                     previous.target.partIds,
@@ -1872,7 +2524,12 @@ export default function App() {
             : undefined
         }
         onRemove={() => handleRequestRemove(openListing, openListingIsLocalOnly)}
-        onOpenFolder={handleOpenModsFolder}
+        onOpenFolder={() => handleOpenFolder(openListing.id)}
+        onOpenTool={
+          openListing.kind === "tool"
+            ? () => void bridge.mods.openTool(openListing.id).catch(() => {})
+            : undefined
+        }
         autoUpdateMode={
           openListingIsLocalOnly || openListing.kind !== "mod"
             ? undefined
@@ -1892,8 +2549,13 @@ export default function App() {
         pages={pages}
         active={activePage}
         onNavigate={handleNavigate}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={() => {
+          setSettingsOpen(true);
+          void refreshCache();
+        }}
         notice={notice}
+        notices={isParts ? undefined : frameNotices}
+        onDismissNotice={handleDismissNotice}
         offline={isParts ? demo.offline : isOfflineIndicator}
         offlineText={isParts ? undefined : offlineHoverText}
         play={{
@@ -1905,7 +2567,7 @@ export default function App() {
           onPlay: handlePlay,
           onStop: handleStopGame,
         }}
-        glass={demo.glass}
+        glass={isParts ? demo.glass : settings.glassEnabled}
         backdrop={modBackdrop}
         pushed={pushedContent}
       >
@@ -1942,7 +2604,7 @@ export default function App() {
           />
         ) : activePage === "my-mods" ? (
           <MyModsPage
-            snapshot={modsSnapshot}
+            snapshot={myModsSnapshot}
             listings={allListings}
             gameBuild={readyGame.build}
             favourites={favourites}
@@ -2021,86 +2683,159 @@ export default function App() {
         )}
       </Frame>
 
-      {/* Settings sheet (Plan 6 temporary home for Game folder/build & Auto-update; expanded in Plan 11). */}
-      <Sheet title="Settings" open={settingsOpen} onClose={() => setSettingsOpen(false)}>
-        <div className="flex flex-col gap-8 p-6">
-          <GameStatusPage
-            snapshot={snapshot}
-            game={readyGame}
-            rechecking={rechecking}
-            onChangeFolder={() => {
-              setSettingsOpen(false);
-              setChangingFolder(true);
-            }}
-            onRecheck={() => void handleRecheck()}
-            onResetFirstRun={
-              bridge.setup.resetFirstRun ? () => void handleResetFirstRun() : undefined
-            }
-          />
+      <SettingsSheet
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        snapshot={snapshot}
+        game={readyGame}
+        rechecking={rechecking}
+        onChangeFolder={() => {
+          setSettingsOpen(false);
+          setChangingFolder(true);
+        }}
+        onRecheck={() => void handleRecheck()}
+        onResetFirstRun={bridge.setup.resetFirstRun ? () => void handleResetFirstRun() : undefined}
+        settings={settings}
+        onChangeSettings={handleChangeSettings}
+        defenderPref={defenderPref}
+        onChangeDefender={handleChangeDefender}
+        onScanFile={() => bridge.mods.scanFile()}
+        listings={allListings}
+        updatePrefs={updatePrefs}
+        onChangeUpdatePrefs={persistUpdatePrefs}
+        onRequestEnableAutoUpdate={() => setConfirmAutoUpdateOpen(true)}
+        launcherVersion={launcherVersion}
+        update={launcherUpdate}
+        checkingUpdate={checkingUpdate}
+        updateProgress={updateProgress}
+        onCheckUpdate={() => void checkLauncherUpdate()}
+        onDownloadUpdate={() => launcherUpdate && void downloadLauncherUpdate(launcherUpdate)}
+        onRestartToUpdate={handleRestartToUpdate}
+        cache={cacheStatus}
+        gameRunning={Boolean(modsSnapshot?.gameRunning)}
+        cleaningCache={cleaningCache}
+        cacheMessage={cacheMessage}
+        onCleanCache={() => void handleCleanCache()}
+        onContactSupport={handleOpenSupport}
+      />
 
-          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
-            <SectionTitle>Downloads</SectionTitle>
-            <div className="rounded-2xl border border-line bg-raised/40 p-5">
-              <ScanFileRow onScan={() => bridge.mods.scanFile()} />
-            </div>
-          </section>
+      {/* Dependencies: what an install or switch-on needs, or what a switch-off or removal affects. */}
+      <Confirm
+        title={listPrompt?.title ?? "Needed by other mods"}
+        open={listPrompt !== null}
+        confirmLabel={listPrompt?.confirmLabel ?? "Proceed"}
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          const action = listPrompt?.onProceed;
+          setListPrompt(null);
+          action?.();
+        }}
+        onCancel={() => setListPrompt(null)}
+        extra={
+          listPrompt ? (
+            <ul className="flex flex-col gap-1 rounded-lg border border-line bg-raised p-3 text-body text-text">
+              {listPrompt.items.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          ) : undefined
+        }
+      >
+        {listPrompt?.intro}
+      </Confirm>
 
-          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
-            <SectionTitle>Updates</SectionTitle>
-            <div className="flex flex-col gap-4 rounded-2xl border border-line bg-raised/40 p-5">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-body text-text">Auto-update mods</span>
-                  <span className="text-small text-second">
-                    Applies while the game is closed. Marked updates are skipped.
-                  </span>
-                </div>
-                <Switch
-                  checked={updatePrefs.autoUpdateEnabled}
-                  onChange={(next) => {
-                    if (next && !updatePrefs.autoUpdateEnabled) {
-                      setConfirmAutoUpdateOpen(true);
-                    } else {
-                      persistUpdatePrefs({ ...updatePrefs, autoUpdateEnabled: false });
-                    }
-                  }}
-                  label="Auto-update mods"
-                />
-              </div>
+      {/* Every-time Defender heads-up for tools and overlays (F14). */}
+      <Confirm
+        title={
+          extrasItems.length === 1 ? `Install ${extrasItems[0].title}?` : "Install these add-ons?"
+        }
+        open={extrasPrompt !== null}
+        confirmLabel="Scan anyway"
+        cancelLabel="Cancel"
+        confirmDisabled={Boolean(extrasPrompt?.busy)}
+        secondaryAction={{
+          label: extrasPrompt?.busy ? "Waiting for Windows\u2026" : "Add exception",
+          onClick: () => void handleExtrasException(),
+          disabled: Boolean(extrasPrompt?.busy),
+        }}
+        onConfirm={handleExtrasScan}
+        onCancel={() => {
+          if (!extrasPrompt?.busy) setExtrasPrompt(null);
+        }}
+        extra={
+          <>
+            <p className="text-small text-second">
+              Scan anyway checks the download with Windows Defender and stops if it finds
+              something known. Add exception asks Windows for administrator permission to leave
+              the install folder out of Defender&apos;s scans.
+            </p>
+            {extrasPrompt?.error ? (
+              <p role="alert" className="text-small text-amber">
+                {extrasPrompt.error}
+              </p>
+            ) : null}
+          </>
+        }
+      >
+        {extrasItems.map((item) => `${item.title} by ${item.creator}`).join(", ")} may hook into
+        the game or other programs (injection), and antivirus programs sometimes flag that by
+        mistake. You download and use {extrasItems.length === 1 ? "it" : "them"} at your own risk.
+      </Confirm>
 
-              <div className="flex items-center justify-between gap-4 border-t border-line pt-4">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-body text-text">Warn about save versions</span>
-                  <span className="text-small text-second">
-                    Ask before updating or installing an older version.
-                  </span>
-                </div>
-                <Switch
-                  checked={updatePrefs.saveVersionWarning}
-                  onChange={(saveVersionWarning) =>
-                    persistUpdatePrefs({ ...updatePrefs, saveVersionWarning })
-                  }
-                  label="Warn about save versions"
-                />
-              </div>
-            </div>
-          </section>
-          <section className="flex max-w-[720px] flex-col gap-4 border-t border-line pt-6">
-            <SectionTitle>Support</SectionTitle>
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-raised/40 p-5">
-              <div className="flex flex-col gap-0.5">
-                <span className="text-body text-text">Need help or want to appeal?</span>
-                <span className="text-small text-second">
-                  Send a support request directly to the Redline admin.
-                </span>
-              </div>
-              <Button variant="plain" icon={LifeBuoy} onClick={handleOpenSupport}>
-                Contact support
-              </Button>
-            </div>
-          </section>
-        </div>
-      </Sheet>
+      {/* Not enough free disk space for a download (F10). */}
+      <Confirm
+        title="Not enough free space"
+        open={lowSpacePrompt !== null}
+        confirmLabel={cleaningCache ? "Cleaning\u2026" : "Clean cache"}
+        cancelLabel="Close"
+        secondaryAction={
+          lowSpacePrompt && lowSpacePrompt.freeBytes >= lowSpacePrompt.requiredBytes / 2
+            ? {
+                label: "Install anyway",
+                onClick: () => {
+                  const retry = lowSpacePrompt.retry;
+                  setLowSpacePrompt(null);
+                  retry();
+                },
+              }
+            : undefined
+        }
+        confirmDisabled={cleaningCache || !cacheStatus || cacheStatus.reclaimableCount === 0}
+        onConfirm={() => {
+          setLowSpacePrompt(null);
+          void handleCleanCache();
+        }}
+        onCancel={() => setLowSpacePrompt(null)}
+      >
+        {lowSpacePrompt
+          ? `${allListings.find((item) => item.id === lowSpacePrompt.listingId)?.title ?? lowSpacePrompt.listingId} needs about ${formatBytes(lowSpacePrompt.requiredBytes)} of free space, and only ${formatBytes(lowSpacePrompt.freeBytes)} is free on the drive. Clean the mod download cache, or free some space, then try again.`
+          : null}
+      </Confirm>
+
+      {/* A security update the player cannot skip (F11). */}
+      <Confirm
+        title="Redline update required"
+        open={requiredUpdate !== null}
+        dismissible={false}
+        confirmLabel={
+          requiredUpdate?.downloaded
+            ? "Restart to update"
+            : updateProgress !== null
+              ? `Downloading ${updateProgress}%`
+              : "Download update"
+        }
+        confirmDisabled={!requiredUpdate?.downloaded && updateProgress !== null}
+        cancelLabel="Later"
+        onCancel={() => {}}
+        onConfirm={() => {
+          if (!requiredUpdate) return;
+          if (requiredUpdate.downloaded) handleRestartToUpdate();
+          else if (launcherUpdate) void downloadLauncherUpdate(launcherUpdate);
+        }}
+      >
+        Redline {requiredUpdate?.version} fixes a security problem and has to be installed before
+        Redline goes on.
+      </Confirm>
 
       {/* Auto-update opt-in save-pinning warning (FIRST-BUILD-SPEC F6). */}
       <Confirm

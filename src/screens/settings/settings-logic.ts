@@ -1,0 +1,66 @@
+import type {
+  CacheStatus,
+  LauncherUpdateStatus,
+  StartPage,
+  UpdatePreferences,
+} from "@/bridge/types";
+import type { CatalogueListing } from "@/catalogue/types";
+
+export const START_PAGE_OPTIONS: { id: StartPage; label: string }[] = [
+  { id: "home", label: "Home" },
+  { id: "browse", label: "Browse" },
+  { id: "my-mods", label: "My Mods" },
+];
+
+export function isStartPage(value: string): value is StartPage {
+  return value === "home" || value === "browse" || value === "my-mods";
+}
+
+/** How full the PackageCache gauge is against the 10 GB line: 0 to 100, whole numbers. */
+export function cacheGaugePercent(status: CacheStatus): number {
+  if (status.thresholdBytes <= 0) return 0;
+  const percent = Math.round((status.totalBytes / status.thresholdBytes) * 100);
+  return Math.min(100, Math.max(0, percent));
+}
+
+/** The one-line answer the Settings "Launcher updates" row shows. */
+export function describeLauncherUpdate(
+  status: LauncherUpdateStatus | null,
+  launcherVersion: string,
+): string {
+  if (status === null) return `Redline ${launcherVersion}.`;
+  switch (status.state) {
+    case "upToDate":
+      return `Redline ${launcherVersion} is up to date.`;
+    case "unavailable":
+      return `Redline ${launcherVersion}. Updates can't be checked right now.`;
+    case "available":
+      return status.downloaded
+        ? `Redline ${status.version} is ready. Restart to install it.`
+        : `Redline ${status.version} is available.`;
+  }
+}
+
+export interface ModOverrideEntry {
+  id: string;
+  title: string;
+  mode: "always" | "never";
+}
+
+/**
+ * Mods set to Always or Never update, with their titles (the id when the listing is not in the
+ * catalogue), sorted by title. Mods on the global setting are not listed.
+ */
+export function listModOverrides(
+  prefs: UpdatePreferences,
+  listings: readonly CatalogueListing[],
+): ModOverrideEntry[] {
+  const titles = new Map(listings.map((listing) => [listing.id, listing.title] as const));
+  return Object.entries(prefs.perModOverrides)
+    .map(([id, always]) => ({
+      id,
+      title: titles.get(id) ?? id,
+      mode: always ? ("always" as const) : ("never" as const),
+    }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}

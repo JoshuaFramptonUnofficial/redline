@@ -166,7 +166,7 @@ describe("validateCatalogue", () => {
     const listing = (sample.listings as Record<string, unknown>[])[0];
     listing.kind = "theme";
     expect(() => validateCatalogue(sample)).toThrowError(
-      'kind: expected "mod", "pack" or "tool"',
+      'kind: expected "mod", "pack", "tool" or "overlay"',
     );
   });
 

@@ -77,6 +77,9 @@ pub const STALE_CATALOGUE_MESSAGE: &str =
 pub const PULLED_VERSION_MESSAGE: &str = "This version has been pulled and can't be installed.";
 pub const BLOCKED_HASH_MESSAGE: &str = "This file is blocked and can't be installed.";
 pub const NO_GAME_BUILD_MESSAGE: &str = "Set up your game folder before installing mods.";
+/// Shown when the player declines Windows's UAC prompt for "Add exception" (PLAN-11 Q2).
+pub const UAC_CANCELLED_MESSAGE: &str =
+    "Administrator permission was cancelled — no exception was added.";
 
 const MAX_REDIRECTS: usize = 5;
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(120);
@@ -108,7 +111,12 @@ pub enum InstallPipelineOutcome {
         available_bytes: u64,
         required_bytes: u64,
     },
-    DefenderCancelled(String),
+    /// The player's "Add exception" step did not complete, so nothing was downloaded.
+    /// `uac_cancelled` is `true` when the player declined Windows's UAC prompt.
+    DefenderCancelled {
+        reason: String,
+        uac_cancelled: bool,
+    },
     Failed(String),
 }
 
@@ -1187,8 +1195,14 @@ where
                     required_bytes,
                 };
             }
-            InstallPipelineOutcome::DefenderCancelled(reason) => {
-                return InstallPipelineOutcome::DefenderCancelled(reason);
+            InstallPipelineOutcome::DefenderCancelled {
+                reason,
+                uac_cancelled,
+            } => {
+                return InstallPipelineOutcome::DefenderCancelled {
+                    reason,
+                    uac_cancelled,
+                };
             }
             InstallPipelineOutcome::Failed(reason) => {
                 return InstallPipelineOutcome::Failed(reason);
@@ -1246,9 +1260,8 @@ fn select_version_for_tool_or_overlay<'a>(
         .enumerate()
         .filter(|(_, entry)| {
             let build_ok = entry.game_build == 0
-                || current_build.is_none_or(|b| {
-                    entry.game_build <= b && !entry.not_working_on.contains(&b)
-                });
+                || current_build
+                    .is_none_or(|b| entry.game_build <= b && !entry.not_working_on.contains(&b));
             entry.pulled.is_none()
                 && !is_hash_blocked(&entry.bundle_sha256, never_install_hashes)
                 && build_ok
@@ -1486,13 +1499,16 @@ where
             match res {
                 DefenderExclusionResult::Added => true,
                 DefenderExclusionResult::Cancelled => {
-                    return InstallPipelineOutcome::DefenderCancelled(
-                        "Administrator permission was cancelled — no exception was added."
-                            .to_string(),
-                    );
+                    return InstallPipelineOutcome::DefenderCancelled {
+                        reason: UAC_CANCELLED_MESSAGE.to_string(),
+                        uac_cancelled: true,
+                    };
                 }
                 DefenderExclusionResult::Failed { reason } => {
-                    return InstallPipelineOutcome::DefenderCancelled(reason);
+                    return InstallPipelineOutcome::DefenderCancelled {
+                        reason,
+                        uac_cancelled: false,
+                    };
                 }
             }
         }
@@ -1721,13 +1737,16 @@ where
             match res {
                 DefenderExclusionResult::Added => true,
                 DefenderExclusionResult::Cancelled => {
-                    return InstallPipelineOutcome::DefenderCancelled(
-                        "Administrator permission was cancelled — no exception was added."
-                            .to_string(),
-                    );
+                    return InstallPipelineOutcome::DefenderCancelled {
+                        reason: UAC_CANCELLED_MESSAGE.to_string(),
+                        uac_cancelled: true,
+                    };
                 }
                 DefenderExclusionResult::Failed { reason } => {
-                    return InstallPipelineOutcome::DefenderCancelled(reason);
+                    return InstallPipelineOutcome::DefenderCancelled {
+                        reason,
+                        uac_cancelled: false,
+                    };
                 }
             }
         }

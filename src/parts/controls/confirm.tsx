@@ -26,6 +26,8 @@ export interface ConfirmProps {
   extra?: ReactNode;
   /** Optional second action button rendered beside Cancel and Confirm. */
   secondaryAction?: ConfirmSecondaryAction;
+  /** False makes a gate the player cannot dismiss: no Cancel button, and Escape does nothing. */
+  dismissible?: boolean;
   children?: ReactNode;
 }
 
@@ -39,13 +41,14 @@ export function Confirm({
   confirmDisabled = false,
   extra,
   secondaryAction,
+  dismissible = true,
   children,
 }: ConfirmProps) {
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onCancel();
+        if (!next && dismissible) onCancel();
       }}
     >
       <DialogContent
@@ -65,9 +68,11 @@ export function Confirm({
         )}
         {extra ? <div className="flex flex-col gap-3">{extra}</div> : null}
         <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
-          <Button variant="plain" onClick={onCancel}>
-            {cancelLabel}
-          </Button>
+          {dismissible ? (
+            <Button variant="plain" onClick={onCancel}>
+              {cancelLabel}
+            </Button>
+          ) : null}
           {secondaryAction ? (
             <Button
               variant="plain"

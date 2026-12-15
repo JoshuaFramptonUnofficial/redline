@@ -107,6 +107,36 @@ export interface InstalledModsSnapshot {
   profileError: string | null;
   /** Mod IDs present in both user `Mods\` and `<GameFolder>\Mods` (the game refuses duplicates). */
   duplicateIds: string[];
+  /** Standalone tools unpacked under `%LOCALAPPDATA%\Redline\Tools`; they have no on/off switch. */
+  tools: InstalledToolInfo[];
+  /** Game-folder overlays Redline tracks by manifest; each can be switched on and off. */
+  overlays: InstalledOverlayInfo[];
+}
+
+/** One standalone tool installed by Redline. `id` is the catalogue listing id. */
+export interface InstalledToolInfo {
+  id: string;
+  version: string;
+  sizeBytes: number;
+  /** The file Open starts, relative to the tool's folder; null when the creator named none. */
+  startFile: string | null;
+  /** True only when Defender scanned this exact archive clean on this PC. */
+  scanned: boolean;
+  /** True when the player added a Defender exclusion instead of scanning. */
+  excludedDefender: boolean;
+  installedAt: string;
+}
+
+/** One game-folder overlay (MelonLoader, ReShade and the like). `id` is the catalogue listing id. */
+export interface InstalledOverlayInfo {
+  id: string;
+  version: string;
+  sizeBytes: number;
+  enabled: boolean;
+  scanned: boolean;
+  excludedDefender: boolean;
+  installedAt: string;
+  fileCount: number;
 }
 
 export type InstallStage = "downloading" | "verifying" | "scanning" | "installing";
@@ -124,6 +154,11 @@ export type ModActionResult =
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot };
 
+/** Switching an overlay on can also be refused: another enabled overlay owns one of its files. */
+export type OverlayActionResult =
+  | ModActionResult
+  | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot };
+
 export type InstallModResult =
   | {
       outcome: "installed";
@@ -134,7 +169,40 @@ export type InstallModResult =
     }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "cancelled"; snapshot: InstalledModsSnapshot }
+  /** Less than twice the file's size is free on the destination drive (F10); nothing was written. */
+  | {
+      outcome: "lowDiskSpace";
+      freeBytes: number;
+      requiredBytes: number;
+      snapshot: InstalledModsSnapshot;
+    }
+  | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot }
+  /**
+   * The elevated Defender exclusion did not complete, so nothing was downloaded.
+   * `uacCancelled` is true when the player declined Windows's administrator prompt.
+   */
+  | {
+      outcome: "defenderCancelled";
+      reason: string;
+      uacCancelled: boolean;
+      snapshot: InstalledModsSnapshot;
+    }
   | { outcome: "failed"; reason: string; snapshot: InstalledModsSnapshot };
+
+/**
+ * How the player answered the Tool/Overlay Defender heads-up: scan the download, or add a Windows
+ * Defender exclusion first (done by `addDefenderException`, never silently skipped).
+ */
+export type DefenderChoice = "scan" | "exception";
+
+/** What a Defender exclusion is for; Rust derives the folder itself (F13). */
+export type DefenderExceptionTarget = { kind: "tool"; id: string } | { kind: "overlay" };
+
+export type DefenderExceptionResult =
+  | { outcome: "added" }
+  /** The player cancelled Windows's own administrator prompt: no exception was added. */
+  | { outcome: "uacCancelled" }
+  | { outcome: "failed"; reason: string };
 
 export interface DefenderPreference {
   /** True once the player has answered the first-download Defender prompt. */
@@ -177,11 +245,13 @@ export interface ModsBridge {
     modId: string,
     version?: string | null,
     scanWithDefender?: boolean | null,
+    ignoreLowSpace?: boolean,
   ): Promise<InstallModResult>;
   installPack(
     packId: string,
     partIds: string[],
     scanWithDefender?: boolean | null,
+    ignoreLowSpace?: boolean,
   ): Promise<InstallModResult>;
   cancelInstall(modId: string): Promise<void>;
   remove(modId: string): Promise<ModActionResult>;
@@ -195,6 +265,29 @@ export interface ModsBridge {
   scanFile(): Promise<ScanFileResult>;
   updatePreferences(): Promise<UpdatePreferences>;
   setUpdatePreferences(prefs: UpdatePreferences): Promise<UpdatePreferences>;
+  /** Tools unpack to Redline's own folder and are never run by the install (F14). */
+  installTool(
+    toolId: string,
+    version: string | null,
+    defenderChoice: DefenderChoice,
+    ignoreLowSpace?: boolean,
+  ): Promise<InstallModResult>;
+  openTool(toolId: string): Promise<void>;
+  openToolFolder(toolId: string): Promise<void>;
+  removeTool(toolId: string): Promise<ModActionResult>;
+  /** Overlays install switched off unless `enableAfter` (used for required dependencies). */
+  installOverlay(
+    overlayId: string,
+    version: string | null,
+    defenderChoice: DefenderChoice,
+    enableAfter: boolean,
+    ignoreLowSpace?: boolean,
+  ): Promise<InstallModResult>;
+  setOverlayEnabled(overlayId: string, enabled: boolean): Promise<OverlayActionResult>;
+  removeOverlay(overlayId: string): Promise<ModActionResult>;
+  openOverlayFolder(): Promise<void>;
+  /** Asks Windows for administrator rights (UAC) to add the exclusion; may come back cancelled. */
+  addDefenderException(target: DefenderExceptionTarget): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
 }
 
@@ -515,6 +608,76 @@ export interface SupportBridge {
   cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;
 }
 
+export type StartPage = "home" | "browse" | "my-mods";
+
+/** Launcher options kept in `state.json` (F12); every one applies at once. */
+export interface LauncherSettings {
+  startPage: StartPage;
+  /** The frosted-glass look; off draws plain panels. */
+  glassEnabled: boolean;
+  /** Opt-in: Redline clears unused PackageCache folders by itself (keeps current and previous). */
+  cacheAutoClean: boolean;
+  /** Opt-in crash reports. */
+  crashReports: boolean;
+}
+
+export interface SettingsBridge {
+  get(): Promise<LauncherSettings>;
+  set(settings: LauncherSettings): Promise<LauncherSettings>;
+}
+
+/** What the game's PackageCache folder holds (F10). */
+export interface CacheStatus {
+  /** False when the folder does not exist yet. */
+  available: boolean;
+  totalBytes: number;
+  /** Bytes in verified folders that no installed mod uses. */
+  reclaimableBytes: number;
+  entryCount: number;
+  reclaimableCount: number;
+  thresholdBytes: number;
+  /** True above 10 GB: Redline then offers a clean-up. */
+  overThreshold: boolean;
+}
+
+export type CleanCacheResult =
+  | { outcome: "cleaned"; freedBytes: number; removedCount: number; status: CacheStatus }
+  | { outcome: "nothingToClean"; status?: CacheStatus }
+  | { outcome: "gameRunning"; status?: CacheStatus }
+  | { outcome: "error"; reason: string };
+
+export interface CacheBridge {
+  status(): Promise<CacheStatus>;
+  clean(): Promise<CleanCacheResult>;
+}
+
+/** Answer of the launcher's own update check (F11); the check never throws for a missing server. */
+export type LauncherUpdateStatus =
+  | { state: "upToDate" }
+  | { state: "unavailable"; reason: string }
+  | {
+      state: "available";
+      version: string;
+      notes: string;
+      /** A security update the player cannot skip. */
+      required: boolean;
+      /** True once the installer is downloaded and waits for a restart. */
+      downloaded: boolean;
+    };
+
+export type LauncherUpdateDownload =
+  | { outcome: "ready"; version: string }
+  | { outcome: "failed"; reason: string }
+  | { outcome: "unavailable" };
+
+export interface UpdaterBridge {
+  check(): Promise<LauncherUpdateStatus>;
+  download(): Promise<LauncherUpdateDownload>;
+  /** Closes Redline and runs the downloaded installer. */
+  restartToInstall(): Promise<void>;
+  onProgress(listener: (percent: number) => void): () => void;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
@@ -533,6 +696,12 @@ export interface Bridge {
   readonly support: SupportBridge;
   /** First-run terms, folder picker and game build detection. */
   readonly setup: SetupBridge;
+  /** Start page, frosted glass, cache auto-clean and crash reports (F12). */
+  readonly settings: SettingsBridge;
+  /** PackageCache gauge and safe clean-up (F10). */
+  readonly cache: CacheBridge;
+  /** The launcher's own updates (F11). */
+  readonly updater: UpdaterBridge;
   /** The window the interface is shown in. */
   readonly window: WindowBridge;
 }

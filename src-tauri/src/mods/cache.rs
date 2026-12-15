@@ -43,6 +43,8 @@ pub struct CacheStatus {
     pub over_threshold: bool,
     pub threshold_bytes: u64,
     pub auto_clean: bool,
+    /// `false` when `PackageCache\v1` does not exist (the game has not imported a mod yet).
+    pub available: bool,
 }
 
 /// Result of cleaning unused `PackageCache\v1` entries.
@@ -60,6 +62,12 @@ pub enum CleanCacheResult {
     },
     GameRunning {
         status: CacheStatus,
+    },
+    NothingToClean {
+        status: CacheStatus,
+    },
+    Error {
+        reason: String,
     },
 }
 
@@ -208,8 +216,8 @@ pub(crate) fn sha256_file_lower(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err("Target path is not a regular file.".to_string());
     }
-    let mut file =
-        fs::File::open(path).map_err(|error| format!("Could not open file for hashing: {error}"))?;
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("Could not open file for hashing: {error}"))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -242,11 +250,13 @@ pub fn collect_installed_mod_hashes(
     let mods_dir = mods_dir_for(data_dir);
     let disk_mods = scan_mods_dir(&mods_dir)?;
     let mut hashes = BTreeSet::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     for disk_mod in &disk_mods {
         if disk_mod.is_folder {
             continue;
         }
+        seen_paths.insert(disk_mod.path.clone());
         if let Some(record) = saved.scanned_mods.get(&disk_mod.manifest.id)
             && record.size_bytes == disk_mod.size_bytes
             && record.modified_secs == disk_mod.modified_secs
@@ -257,8 +267,25 @@ pub fn collect_installed_mod_hashes(
                 continue;
             }
         }
-        if let Ok(hash) = sha256_file_lower(&disk_mod.path) {
-            hashes.insert(hash);
+        // A mod that cannot be hashed must never make its cache entry look unused.
+        hashes.insert(sha256_file_lower(&disk_mod.path)?);
+    }
+
+    // Be conservative: a `.wotwmod` the scanner skipped (unreadable `mod.json`) still
+    // keeps its cache entry.
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_wotwmod = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wotwmod"));
+            if !is_wotwmod || seen_paths.contains(&path) || is_reparse_point(&path) {
+                continue;
+            }
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                hashes.insert(sha256_file_lower(&path)?);
+            }
         }
     }
 
@@ -295,6 +322,8 @@ pub fn inspect_package_cache(
         over_threshold: is_over_threshold(total_bytes),
         threshold_bytes: CACHE_WARN_THRESHOLD_BYTES,
         auto_clean: saved.cache_auto_clean,
+        available: fs::symlink_metadata(package_cache_v1_dir(data_dir))
+            .is_ok_and(|meta| meta.is_dir()),
     })
 }
 
@@ -354,6 +383,9 @@ pub fn clean_package_cache(
     }
 
     let status = inspect_package_cache(data_dir, saved)?;
+    if removed_count == 0 {
+        return Ok(CleanCacheResult::NothingToClean { status });
+    }
     Ok(CleanCacheResult::Cleaned {
         freed_bytes,
         removed_count,
@@ -467,7 +499,7 @@ mod tests {
         writer.start_file("data.bin", opts).expect("start data.bin");
         writer.write_all(payload).expect("write data");
         let bytes = writer.finish().expect("finish zip").into_inner();
-        fs::write(path, &bytes).expect("write wotwmod");
+        fs::write(path, bytes).expect("write wotwmod");
         sha256_file_lower(path).expect("hash wotwmod")
     }
 
@@ -609,5 +641,107 @@ mod tests {
 
         assert!(check_free_space_with_available(Some(1_000), 500).is_none());
         assert!(check_free_space_with_available(None, 500).is_none());
+    }
+
+    #[test]
+    fn missing_cache_folder_reports_unavailable_and_nothing_to_clean() {
+        let dir = TempDir::new("missing-v1");
+        let saved = LauncherState::default();
+
+        let status = inspect_package_cache(dir.path(), &saved).expect("inspect missing");
+        assert!(!status.available);
+        assert_eq!(status.entry_count, 0);
+        assert_eq!(status.total_bytes, 0);
+
+        let res = clean_package_cache(dir.path(), &saved, false, false).expect("clean missing");
+        assert!(matches!(res, CleanCacheResult::NothingToClean { .. }));
+    }
+
+    #[test]
+    fn unreadable_wotwmod_in_mods_folder_still_keeps_its_cache_entry() {
+        let dir = TempDir::new("skipped-mod");
+        let data_dir = dir.path();
+        let mods_dir = mods_dir_for(data_dir);
+        let v1_dir = package_cache_v1_dir(data_dir);
+        fs::create_dir_all(&mods_dir).expect("create Mods");
+        fs::create_dir_all(&v1_dir).expect("create v1");
+
+        // Not a ZIP, so the scanner skips it, but the game may still have imported it.
+        let broken = mods_dir.join("broken.wotwmod");
+        fs::write(&broken, b"not-a-zip").expect("write broken");
+        let broken_hash = sha256_file_lower(&broken).expect("hash broken");
+        seed_cache_entry(&v1_dir, &broken_hash, true, 100);
+        seed_cache_entry(&v1_dir, &"9".repeat(64), true, 100);
+
+        let saved = LauncherState::default();
+        let res = clean_package_cache(data_dir, &saved, false, false).expect("clean");
+        match res {
+            CleanCacheResult::Cleaned { removed_count, .. } => assert_eq!(removed_count, 1),
+            other => panic!("expected Cleaned, got {other:?}"),
+        }
+        assert!(v1_dir.join(&broken_hash).is_dir());
+    }
+
+    #[test]
+    fn previous_hashes_that_are_not_valid_hex_are_ignored_by_the_keep_set() {
+        let dir = TempDir::new("bad-previous");
+        let data_dir = dir.path();
+        let v1_dir = package_cache_v1_dir(data_dir);
+        fs::create_dir_all(mods_dir_for(data_dir)).expect("create Mods");
+        fs::create_dir_all(&v1_dir).expect("create v1");
+        let unused = "f".repeat(64);
+        seed_cache_entry(&v1_dir, &unused, true, 10);
+
+        let mut saved = LauncherState::default();
+        saved
+            .previous_mod_hashes
+            .insert("a.mod".to_string(), "../../escape".to_string());
+        let res = clean_package_cache(data_dir, &saved, true, false).expect("auto clean");
+        assert!(matches!(res, CleanCacheResult::Cleaned { .. }));
+        assert!(!v1_dir.join(&unused).exists());
+    }
+
+    #[test]
+    fn cache_results_serialize_with_the_interface_tags() {
+        let status = CacheStatus {
+            total_bytes: 3,
+            reclaimable_bytes: 2,
+            entry_count: 2,
+            reclaimable_count: 1,
+            over_threshold: false,
+            threshold_bytes: CACHE_WARN_THRESHOLD_BYTES,
+            auto_clean: false,
+            available: true,
+        };
+        let status_json = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(status_json["totalBytes"], 3);
+        assert_eq!(status_json["reclaimableCount"], 1);
+        assert_eq!(status_json["overThreshold"], false);
+        assert_eq!(status_json["available"], true);
+
+        let cleaned = serde_json::to_value(CleanCacheResult::Cleaned {
+            freed_bytes: 2,
+            removed_count: 1,
+            status: status.clone(),
+        })
+        .expect("serialize cleaned");
+        assert_eq!(cleaned["outcome"], "cleaned");
+        assert_eq!(cleaned["freedBytes"], 2);
+        assert_eq!(cleaned["removedCount"], 1);
+
+        let running = serde_json::to_value(CleanCacheResult::GameRunning {
+            status: status.clone(),
+        })
+        .expect("serialize running");
+        assert_eq!(running["outcome"], "gameRunning");
+        let nothing = serde_json::to_value(CleanCacheResult::NothingToClean { status })
+            .expect("serialize nothing");
+        assert_eq!(nothing["outcome"], "nothingToClean");
+        let error = serde_json::to_value(CleanCacheResult::Error {
+            reason: "no".to_string(),
+        })
+        .expect("serialize error");
+        assert_eq!(error["outcome"], "error");
+        assert_eq!(error["reason"], "no");
     }
 }

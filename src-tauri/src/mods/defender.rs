@@ -110,8 +110,23 @@ pub fn scan_file_with_defender(file_path: &Path) -> DefenderOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DefenderAction {
+    /// "Scan anyway": download, verify, then scan the archive with `MpCmdRun.exe`.
+    #[serde(rename = "scan", alias = "scanAnyway")]
     ScanAnyway,
+    /// "Add exception": elevated Defender exclusion, no `MpCmdRun.exe` scan.
+    #[serde(rename = "exception", alias = "addException")]
     AddException,
+}
+
+/// Which folder an "Add exception" request is about. The interface names only the
+/// kind (and a catalogue id for a Tool); Rust derives the path itself (F13).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DefenderExceptionTarget {
+    /// `%LOCALAPPDATA%\Redline\Tools\<id>`.
+    Tool { id: String },
+    /// The saved `<GameFolder>`.
+    Overlay,
 }
 
 /// Outcome of requesting an elevated Windows Defender exclusion via UAC (F14).
@@ -123,8 +138,12 @@ pub enum DefenderAction {
 )]
 pub enum DefenderExclusionResult {
     Added,
+    /// The player declined Windows's UAC prompt: no exclusion was added.
+    #[serde(rename = "uacCancelled")]
     Cancelled,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 /// Validates `target_dir` and returns the UTF-16LE Base64-encoded PowerShell
@@ -269,8 +288,10 @@ mod tests {
         let bytes = BASE64_STANDARD.decode(encoded).expect("valid base64");
         assert_eq!(bytes.len() % 2, 0);
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16(&units).expect("valid utf16")
     }
@@ -315,5 +336,51 @@ mod tests {
         .expect("serialize exclusion");
         assert_eq!(val["outcome"], "failed");
         assert_eq!(val["reason"], "nope");
+
+        // The interface sends "scan" / "exception"; the older names still parse.
+        assert_eq!(
+            serde_json::from_str::<DefenderAction>("\"scan\"").expect("scan"),
+            DefenderAction::ScanAnyway
+        );
+        assert_eq!(
+            serde_json::from_str::<DefenderAction>("\"exception\"").expect("exception"),
+            DefenderAction::AddException
+        );
+        assert_eq!(
+            serde_json::to_value(DefenderAction::AddException).expect("serialize action"),
+            "exception"
+        );
+    }
+
+    #[test]
+    fn uac_cancelled_is_a_distinct_recognisable_outcome() {
+        let added = serde_json::to_value(DefenderExclusionResult::Added).expect("added");
+        assert_eq!(added["outcome"], "added");
+        let cancelled = serde_json::to_value(DefenderExclusionResult::Cancelled).expect("cancel");
+        assert_eq!(cancelled["outcome"], "uacCancelled");
+        assert_ne!(
+            DefenderExclusionResult::Cancelled,
+            DefenderExclusionResult::Added
+        );
+    }
+
+    #[test]
+    fn exception_target_parses_tool_and_overlay_kinds_only() {
+        let tool: DefenderExceptionTarget =
+            serde_json::from_str(r#"{"kind":"tool","id":"crow.helper"}"#).expect("tool target");
+        assert_eq!(
+            tool,
+            DefenderExceptionTarget::Tool {
+                id: "crow.helper".to_string()
+            }
+        );
+        let overlay: DefenderExceptionTarget =
+            serde_json::from_str(r#"{"kind":"overlay"}"#).expect("overlay target");
+        assert_eq!(overlay, DefenderExceptionTarget::Overlay);
+        // A path is never accepted from the interface.
+        assert!(
+            serde_json::from_str::<DefenderExceptionTarget>(r#"{"kind":"path","path":"C:/x"}"#)
+                .is_err()
+        );
     }
 }

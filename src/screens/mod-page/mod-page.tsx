@@ -279,6 +279,23 @@ export function ModPage({
 
   const categoryLabel = kindLabel(listing.category, listing.kind);
 
+  const requirements = useMemo(
+    () =>
+      (listing.dependencies ?? []).map((dependency) => {
+        const target = allListings.find((item) => item.id === dependency.listingId);
+        const disk = installedById?.get(dependency.listingId);
+        return {
+          listingId: dependency.listingId,
+          title: target?.title ?? dependency.listingId,
+          known: Boolean(target),
+          required: dependency.required,
+          installed: Boolean(disk),
+          on: disk?.enabled ?? false,
+        };
+      }),
+    [listing.dependencies, allListings, installedById],
+  );
+
   const hasPatchNotes = useMemo(
     () => sortedVersions.some((version) => version.notes.trim().length > 0),
     [sortedVersions],
@@ -1035,6 +1052,46 @@ export function ModPage({
               <p className="whitespace-pre-line text-body leading-[21px] text-text">
                 {listing.description}
               </p>
+
+              {requirements.length > 0 && (
+                <div className="flex flex-col gap-3 border-t border-line pt-4">
+                  <h3 className="text-small text-second">Needs</h3>
+                  <ul className="flex flex-col gap-2">
+                    {requirements.map((item) => (
+                      <li
+                        key={item.listingId}
+                        className="flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          {item.known ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenListing(item.listingId)}
+                              className="min-w-0 cursor-pointer truncate text-left text-body text-text underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+                            >
+                              {item.title}
+                            </button>
+                          ) : (
+                            <span className="min-w-0 truncate text-body text-text">{item.title}</span>
+                          )}
+                          <span className="shrink-0 text-small text-second">
+                            {item.required ? "Required" : "Recommended"}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-small text-second">
+                          {item.installed ? (item.on ? "Installed and on" : "Installed, off") : "Not installed"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {requirements.some((item) => item.required && !item.installed) &&
+                    !installed && (
+                      <p className="text-small text-second">
+                        Redline asks before it installs and turns on what this needs.
+                      </p>
+                    )}
+                </div>
+              )}
 
               {(localOnly ||
                 listing.coOwners.length > 0 ||

@@ -3,12 +3,17 @@ import { CloudOff } from "lucide-react";
 import { bridge } from "@/bridge";
 import type { StatusLevel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
-import { HoverText } from "@/parts/controls";
+import { Badge, HoverText } from "@/parts/controls";
+import type { FrameNotice } from "./notice";
 import { NoticePill } from "./notice-pill";
 import { Wordmark } from "./wordmark";
 
 export interface TitleBarProps {
   notice?: { level: StatusLevel; message: string } | null;
+  /** Every active notice, most severe first; the pill shows the first and a count of the rest. */
+  notices?: readonly FrameNotice[];
+  /** Opens the list of every notice when the pill is pressed. */
+  onOpenNotices?: () => void;
   offline?: boolean;
   offlineText?: string;
   showWordmark?: boolean;
@@ -18,7 +23,9 @@ export interface TitleBarProps {
 const DEFAULT_OFFLINE_TEXT = "The mods list is out of date.";
 
 export function TitleBar({
-  notice,
+  notice: singleNotice,
+  notices,
+  onOpenNotices,
   offline = false,
   offlineText,
   showWordmark = true,
@@ -52,6 +59,8 @@ export function TitleBar({
     };
   }, [drawsButtons]);
 
+  const notice = notices ? (notices[0] ?? null) : (singleNotice ?? null);
+  const noticeCount = notices?.length ?? (notice ? 1 : 0);
   const hasNotice = notice != null && notice.message.trim().length > 0;
 
   return (
@@ -66,7 +75,17 @@ export function TitleBar({
         </div>
       ) : null}
 
-      {hasNotice ? (
+      {hasNotice && onOpenNotices ? (
+        <button
+          type="button"
+          aria-label={noticeCount > 1 ? `Show all ${noticeCount} notices` : "Show the notice"}
+          onClick={onOpenNotices}
+          className="ml-4 flex min-w-0 shrink cursor-pointer items-center gap-2 rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+        >
+          <NoticePill level={notice.level} message={notice.message} className="shrink" />
+          {noticeCount > 1 ? <Badge count={noticeCount} /> : null}
+        </button>
+      ) : hasNotice ? (
         <NoticePill level={notice.level} message={notice.message} className="ml-4 shrink" />
       ) : null}
 

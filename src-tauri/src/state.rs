@@ -88,6 +88,9 @@ pub struct InstalledOverlayRecord {
     pub excluded_defender: bool,
     #[serde(default)]
     pub start_file: Option<String>,
+    /// Number of files the overlay's manifest owns (shown in My mods).
+    #[serde(default)]
+    pub file_count: u32,
     pub installed_at: String,
 }
 

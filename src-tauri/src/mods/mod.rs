@@ -18,6 +18,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -62,6 +63,10 @@ pub const MANUAL_LAUNCH_MESSAGE: &str = "Start the game from its folder.";
 #[derive(Default)]
 pub struct ModsRuntime {
     installing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Folders the player already added a Defender exclusion for in this session, so the
+    /// install that follows "Add exception" does not ask Windows for administrator
+    /// permission a second time.
+    granted_exclusions: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// RAII guard that clears an active install entry when the command exits.
@@ -93,6 +98,27 @@ impl ModsRuntime {
             },
             cancel_flag,
         ))
+    }
+
+    /// Builds the elevated Defender-exclusion step used by Tool and Overlay installs and by
+    /// `add_defender_exception`. A folder that was already excluded this session is not
+    /// excluded again; a declined UAC prompt is never treated as success.
+    pub fn defender_excluder(&self) -> installer::DefenderExcluderFn {
+        let granted = Arc::clone(&self.granted_exclusions);
+        Arc::new(move |target: &Path| {
+            if let Ok(set) = granted.lock()
+                && set.contains(target)
+            {
+                return defender::DefenderExclusionResult::Added;
+            }
+            let outcome = defender::add_defender_exclusion(target);
+            if outcome == defender::DefenderExclusionResult::Added
+                && let Ok(mut set) = granted.lock()
+            {
+                set.insert(target.to_path_buf());
+            }
+            outcome
+        })
     }
 
     /// Signals an in-flight install for `mod_id` to stop cleanly.
@@ -159,6 +185,7 @@ pub struct InstalledOverlayInfo {
     pub scanned: bool,
     pub excluded_defender: bool,
     pub start_file: Option<String>,
+    pub file_count: u32,
     pub installed_at: String,
 }
 
@@ -228,16 +255,48 @@ pub enum InstallModResult {
     Cancelled {
         snapshot: InstalledModsSnapshot,
     },
+    /// Less than twice the download size is free. Install again with `ignoreLowSpace`
+    /// to go ahead anyway.
     LowDiskSpace {
+        #[serde(rename = "freeBytes")]
         available_bytes: u64,
         required_bytes: u64,
         snapshot: InstalledModsSnapshot,
     },
+    /// The "Add exception" step did not finish (nothing was downloaded). `uac_cancelled` is
+    /// `true` when the player declined Windows's administrator prompt.
     DefenderCancelled {
+        reason: String,
+        uac_cancelled: bool,
+        snapshot: InstalledModsSnapshot,
+    },
+    /// Overlays only: another enabled overlay already manages one of the same files.
+    /// The overlay is installed but stays off.
+    Conflict {
         reason: String,
         snapshot: InstalledModsSnapshot,
     },
     Failed {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
+}
+
+/// Result of switching an overlay on or off (adds `Conflict` to [`ModActionResult`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum OverlayActionResult {
+    Ok {
+        snapshot: InstalledModsSnapshot,
+    },
+    GameRunning {
+        snapshot: InstalledModsSnapshot,
+    },
+    Conflict {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
+    Error {
         reason: String,
         snapshot: InstalledModsSnapshot,
     },
@@ -377,6 +436,7 @@ pub fn build_installed_snapshot(
             scanned: rec.scanned,
             excluded_defender: rec.excluded_defender,
             start_file: rec.start_file.clone(),
+            file_count: rec.file_count,
             installed_at: rec.installed_at.clone(),
         })
         .collect();
@@ -686,6 +746,9 @@ pub fn remove_mods_in_dir(
         {
             state_changed = true;
         }
+        if updated_state.previous_mod_hashes.remove(*mod_id).is_some() {
+            state_changed = true;
+        }
     }
     if state_changed {
         let _ = state::save_state(state_dir, &updated_state);
@@ -693,6 +756,113 @@ pub fn remove_mods_in_dir(
 
     let snapshot = build_installed_snapshot(data_dir, &updated_state, false)?;
     Ok(ModActionResult::Ok { snapshot })
+}
+
+/// Switches an installed overlay on or off (copy in / take out of `<GameFolder>`).
+///
+/// Needs the game closed. Turning one on is refused with `Conflict` when another enabled
+/// overlay already manages one of the same files.
+pub fn set_overlay_enabled_in_dirs(
+    data_dir: &Path,
+    overlays_root: &Path,
+    state_dir: &Path,
+    overlay_id: &str,
+    enabled: bool,
+    game_running: bool,
+) -> Result<OverlayActionResult, String> {
+    if !is_valid_mod_id(overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let saved = state::load_state(state_dir);
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
+        return Ok(OverlayActionResult::GameRunning { snapshot });
+    }
+    if !saved.installed_overlays.contains_key(overlay_id) {
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+        return Ok(OverlayActionResult::Error {
+            reason: "That overlay is no longer installed.".to_string(),
+            snapshot,
+        });
+    }
+    let Some(folder) = saved.game_folder.as_deref() else {
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+        return Ok(OverlayActionResult::Error {
+            reason: "Set up your game folder first.".to_string(),
+            snapshot,
+        });
+    };
+    let game_dir = Path::new(folder);
+
+    let outcome = if enabled {
+        overlays::enable_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false)
+    } else {
+        overlays::disable_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false)
+    };
+
+    let refreshed = state::load_state(state_dir);
+    let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
+    match outcome {
+        Ok(overlays::OverlayOpOutcome::Done) => Ok(OverlayActionResult::Ok { snapshot }),
+        Ok(overlays::OverlayOpOutcome::GameRunning) => {
+            Ok(OverlayActionResult::GameRunning { snapshot })
+        }
+        Err(reason) if overlays::is_overlay_conflict_error(&reason) => {
+            Ok(OverlayActionResult::Conflict { reason, snapshot })
+        }
+        Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
+    }
+}
+
+/// Removes an overlay: takes its files out of `<GameFolder>` (restoring any backups and
+/// pruning folders it created), then deletes its storage folder and state record.
+pub fn remove_overlay_in_dirs(
+    data_dir: &Path,
+    overlays_root: &Path,
+    state_dir: &Path,
+    overlay_id: &str,
+    game_running: bool,
+) -> Result<ModActionResult, String> {
+    if !is_valid_mod_id(overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let saved = state::load_state(state_dir);
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
+        return Ok(ModActionResult::GameRunning { snapshot });
+    }
+    let game_dir = saved.game_folder.as_deref().map(Path::new);
+    let outcome =
+        overlays::remove_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false);
+
+    let refreshed = state::load_state(state_dir);
+    let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
+    match outcome {
+        Ok(overlays::OverlayOpOutcome::Done) => Ok(ModActionResult::Ok { snapshot }),
+        Ok(overlays::OverlayOpOutcome::GameRunning) => {
+            Ok(ModActionResult::GameRunning { snapshot })
+        }
+        Err(reason) => Ok(ModActionResult::Error { reason, snapshot }),
+    }
+}
+
+/// Removes an installed standalone Tool's folder and state record.
+pub fn remove_tool_in_dirs(
+    data_dir: &Path,
+    tools_root: &Path,
+    state_dir: &Path,
+    tool_id: &str,
+) -> Result<ModActionResult, String> {
+    if !is_valid_mod_id(tool_id) {
+        return Err("Invalid tool id.".to_string());
+    }
+    let outcome = tools::remove_installed_tool(tools_root, state_dir, tool_id);
+    let refreshed = state::load_state(state_dir);
+    let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
+    match outcome {
+        Ok(()) => Ok(ModActionResult::Ok { snapshot }),
+        Err(reason) => Ok(ModActionResult::Error { reason, snapshot }),
+    }
 }
 
 /// Ensures the user's `Mods\` folder exists without following symlinks/junctions

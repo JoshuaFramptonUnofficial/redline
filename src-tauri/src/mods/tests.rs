@@ -227,6 +227,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             description: "Test description".to_string(),
             screenshots: Vec::new(),
             parts: Vec::new(),
+            dependencies: Vec::new(),
             addons: Vec::new(),
             donation_link: None,
             license: None,
@@ -1500,6 +1501,8 @@ fn bridge_types_serialize_matching_typescript_contract() {
             size_bytes: 1234,
             is_folder: false,
         }],
+        tools: vec![],
+        overlays: vec![],
         game_running: false,
         profile_error: None,
         duplicate_ids: vec![],
@@ -1809,6 +1812,15 @@ fn update_of_enabled_mod_keeps_it_enabled_and_restores_once_after_reimport_drop(
     server.join().expect("server thread");
     assert!(matches!(updated, InstallPipelineOutcome::Installed { .. }));
 
+    // The replaced archive's SHA-256 is remembered so auto-clean can keep it for rollback (F10).
+    assert_eq!(
+        state::load_state(&state_dir)
+            .previous_mod_hashes
+            .get(mod_id)
+            .map(String::as_str),
+        Some(sha256_hex(&v1_archive).as_str())
+    );
+
     let after_update = read_profile(&profile_path).expect("profile after update");
     assert!(after_update.enabled_tripod_mod_id.is_empty());
     assert_eq!(after_update.enabled_local_mod_ids, vec![mod_id]);
@@ -2084,6 +2096,7 @@ fn pack_test_catalogue(
         description: "Multi-part pack".to_string(),
         screenshots: Vec::new(),
         parts,
+        dependencies: Vec::new(),
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -2118,6 +2131,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         description: String::new(),
         screenshots: Vec::new(),
         parts: Vec::new(),
+        dependencies: Vec::new(),
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -2496,4 +2510,299 @@ fn update_preferences_serializes_and_deserializes_matching_typescript_contract()
     let round_trip: UpdatePreferences =
         serde_json::from_value(value).expect("deserialize UpdatePreferences");
     assert_eq!(round_trip, prefs);
+}
+
+fn write_plain_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = fs::File::create(path).expect("create zip");
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for &(name, data) in entries {
+        writer.start_file(name, opts).expect("start entry");
+        writer.write_all(data).expect("write entry");
+    }
+    writer.finish().expect("finish zip");
+}
+
+fn empty_snapshot() -> InstalledModsSnapshot {
+    InstalledModsSnapshot {
+        mods: vec![],
+        tools: vec![],
+        overlays: vec![],
+        game_running: false,
+        profile_error: None,
+        duplicate_ids: vec![],
+    }
+}
+
+#[test]
+fn snapshot_lists_installed_tools_and_overlays_from_state() {
+    let dir = TempDir::new("snapshot-tools-overlays");
+    let data_dir = dir.path().join("data");
+
+    let mut saved = LauncherState::default();
+    saved.installed_tools.insert(
+        "crow.helper".to_string(),
+        state::InstalledToolRecord {
+            id: "crow.helper".to_string(),
+            version: "1.0.0".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 10,
+            start_file: Some("helper.exe".to_string()),
+            scanned: true,
+            excluded_defender: false,
+            installed_at: "2026-12-15T00:00:00Z".to_string(),
+        },
+    );
+    saved.installed_overlays.insert(
+        "crow.reshade".to_string(),
+        state::InstalledOverlayRecord {
+            id: "crow.reshade".to_string(),
+            version: "6.9.0".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 20,
+            enabled: true,
+            scanned: false,
+            excluded_defender: true,
+            start_file: None,
+            file_count: 3,
+            installed_at: "2026-12-15T00:00:00Z".to_string(),
+        },
+    );
+
+    let snapshot = build_installed_snapshot(&data_dir, &saved, false).expect("snapshot");
+    assert_eq!(snapshot.tools.len(), 1);
+    assert_eq!(snapshot.overlays.len(), 1);
+
+    let json = serde_json::to_value(&snapshot).expect("serialize snapshot");
+    assert_eq!(json["tools"][0]["id"], "crow.helper");
+    assert_eq!(json["tools"][0]["startFile"], "helper.exe");
+    assert_eq!(json["tools"][0]["scanned"], true);
+    assert_eq!(json["tools"][0]["excludedDefender"], false);
+    assert_eq!(json["tools"][0]["sizeBytes"], 10);
+    assert_eq!(json["overlays"][0]["id"], "crow.reshade");
+    assert_eq!(json["overlays"][0]["enabled"], true);
+    assert_eq!(json["overlays"][0]["excludedDefender"], true);
+    assert_eq!(json["overlays"][0]["fileCount"], 3);
+    assert!(json["overlays"][0]["startFile"].is_null());
+}
+
+#[test]
+fn install_results_for_low_space_defender_cancel_and_conflict_serialize_for_the_bridge() {
+    let low = serde_json::to_value(InstallModResult::LowDiskSpace {
+        available_bytes: 5,
+        required_bytes: 10,
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize low space");
+    assert_eq!(low["outcome"], "lowDiskSpace");
+    assert_eq!(low["freeBytes"], 5);
+    assert_eq!(low["requiredBytes"], 10);
+    assert!(low["snapshot"]["tools"].is_array());
+
+    let cancelled = serde_json::to_value(InstallModResult::DefenderCancelled {
+        reason: "Administrator permission was cancelled".to_string(),
+        uac_cancelled: true,
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize defender cancelled");
+    assert_eq!(cancelled["outcome"], "defenderCancelled");
+    assert_eq!(cancelled["uacCancelled"], true);
+
+    let conflict = serde_json::to_value(InstallModResult::Conflict {
+        reason: "clash".to_string(),
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize conflict");
+    assert_eq!(conflict["outcome"], "conflict");
+    assert_eq!(conflict["reason"], "clash");
+
+    let toggled = serde_json::to_value(super::OverlayActionResult::Conflict {
+        reason: "clash".to_string(),
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize overlay action");
+    assert_eq!(toggled["outcome"], "conflict");
+    let game_running = serde_json::to_value(super::OverlayActionResult::GameRunning {
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize overlay game running");
+    assert_eq!(game_running["outcome"], "gameRunning");
+}
+
+#[test]
+fn removing_a_mod_forgets_its_previous_version_hash() {
+    let dir = TempDir::new("remove-forgets-previous");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+    let archive = build_wotwmod_bytes(
+        r#"{"formatVersion":1,"id":"test.prev","version":"1.0.0"}"#,
+        b"payload",
+    );
+    fs::write(mods_dir.join("test.prev.wotwmod"), archive).expect("write mod");
+
+    let mut saved = LauncherState::default();
+    saved
+        .previous_mod_hashes
+        .insert("test.prev".to_string(), "a".repeat(64));
+    state::save_state(&state_dir, &saved).expect("save state");
+
+    let res = remove_mod_in_dir(&data_dir, &state_dir, "test.prev", false).expect("remove");
+    assert!(matches!(res, ModActionResult::Ok { .. }));
+    assert!(state::load_state(&state_dir).previous_mod_hashes.is_empty());
+}
+
+#[test]
+fn overlay_actions_report_conflict_game_running_and_unknown_overlay() {
+    let dir = TempDir::new("overlay-actions");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let overlays_root = dir.path().join("Overlays");
+    let game_dir = dir.path().join("Game");
+    fs::create_dir_all(&game_dir).expect("create game dir");
+    fs::write(game_dir.join(crate::game::GAME_EXE_NAME), b"stub").expect("write exe");
+
+    let saved = LauncherState {
+        game_folder: Some(game_dir.to_string_lossy().into_owned()),
+        ..LauncherState::default()
+    };
+    state::save_state(&state_dir, &saved).expect("save state");
+
+    let zip_a = dir.path().join("a.zip");
+    write_plain_zip(&zip_a, &[("dxgi.dll", b"a-dxgi")]);
+    let zip_b = dir.path().join("b.zip");
+    write_plain_zip(&zip_b, &[("dxgi.dll", b"b-dxgi")]);
+
+    for (id, zip, enable_after) in [("crow.a", &zip_a, true), ("other.b", &zip_b, false)] {
+        super::overlays::install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            id,
+            "1.0.0",
+            &"c".repeat(64),
+            10,
+            zip,
+            None,
+            false,
+            false,
+            enable_after,
+            false,
+        )
+        .expect("install overlay");
+    }
+
+    let toggle = |id: &str, enabled: bool, running: bool| {
+        super::set_overlay_enabled_in_dirs(
+            &data_dir,
+            &overlays_root,
+            &state_dir,
+            id,
+            enabled,
+            running,
+        )
+        .expect("toggle overlay")
+    };
+
+    // The game is running: nothing changes.
+    assert!(matches!(
+        toggle("other.b", true, true),
+        super::OverlayActionResult::GameRunning { .. }
+    ));
+
+    // A second overlay claiming dxgi.dll is refused with a conflict that names the first.
+    match toggle("other.b", true, false) {
+        super::OverlayActionResult::Conflict { reason, snapshot } => {
+            assert!(
+                reason.contains("crow.a"),
+                "reason should name crow.a: {reason}"
+            );
+            assert!(
+                snapshot
+                    .overlays
+                    .iter()
+                    .any(|o| o.id == "crow.a" && o.enabled)
+            );
+            assert!(
+                snapshot
+                    .overlays
+                    .iter()
+                    .any(|o| o.id == "other.b" && !o.enabled)
+            );
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+
+    // Unknown overlay ids are an Error outcome, not a crash.
+    assert!(matches!(
+        toggle("nope.nope", true, false),
+        super::OverlayActionResult::Error { .. }
+    ));
+
+    // Switch the first off, then the second can go on.
+    assert!(matches!(
+        toggle("crow.a", false, false),
+        super::OverlayActionResult::Ok { .. }
+    ));
+    assert!(matches!(
+        toggle("other.b", true, false),
+        super::OverlayActionResult::Ok { .. }
+    ));
+    assert_eq!(
+        fs::read(game_dir.join("dxgi.dll")).expect("read dxgi"),
+        b"b-dxgi"
+    );
+
+    // Removing needs the game closed too, then clears the files and the record.
+    let blocked =
+        super::remove_overlay_in_dirs(&data_dir, &overlays_root, &state_dir, "other.b", true)
+            .expect("remove while running");
+    assert!(matches!(blocked, ModActionResult::GameRunning { .. }));
+    let removed =
+        super::remove_overlay_in_dirs(&data_dir, &overlays_root, &state_dir, "other.b", false)
+            .expect("remove b");
+    match removed {
+        ModActionResult::Ok { snapshot } => {
+            assert!(!snapshot.overlays.iter().any(|o| o.id == "other.b"));
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert!(!game_dir.join("dxgi.dll").exists());
+}
+
+#[test]
+fn remove_tool_clears_its_folder_and_record() {
+    let dir = TempDir::new("remove-tool");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let tools_root = dir.path().join("Tools");
+
+    let zip_path = dir.path().join("t.zip");
+    write_plain_zip(&zip_path, &[("helper.exe", b"stub")]);
+    super::tools::install_tool_from_verified_zip(
+        &tools_root,
+        &state_dir,
+        "crow.helper",
+        "1.0.0",
+        &"d".repeat(64),
+        10,
+        &zip_path,
+        Some("helper.exe"),
+        true,
+        false,
+    )
+    .expect("install tool");
+    assert!(tools_root.join("crow.helper").join("helper.exe").is_file());
+
+    let res = super::remove_tool_in_dirs(&data_dir, &tools_root, &state_dir, "crow.helper")
+        .expect("remove tool");
+    match res {
+        ModActionResult::Ok { snapshot } => assert!(snapshot.tools.is_empty()),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert!(!tools_root.join("crow.helper").exists());
+
+    // An invalid id never reaches the file system.
+    assert!(super::remove_tool_in_dirs(&data_dir, &tools_root, &state_dir, "../escape").is_err());
 }

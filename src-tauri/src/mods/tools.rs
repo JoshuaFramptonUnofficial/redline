@@ -26,7 +26,6 @@ use crate::state;
 use crate::state::InstalledToolRecord;
 
 use super::scanner::ensure_not_reparse_point;
-use super::scanner::is_reparse_point;
 
 /// Maximum number of entries allowed inside a Tool or Overlay ZIP archive.
 pub const MAX_ZIP_ENTRIES: usize = 4_096;
@@ -134,7 +133,7 @@ fn known_local_app_data_dir() -> Option<PathBuf> {
     };
     if hr != 0 || raw_ptr.is_null() {
         if !raw_ptr.is_null() {
-            unsafe { CoTaskMemFree(raw_ptr.cast()) };
+            unsafe { CoTaskMemFree(raw_ptr as *const std::ffi::c_void) };
         }
         return None;
     }
@@ -147,7 +146,7 @@ fn known_local_app_data_dir() -> Option<PathBuf> {
     }
     let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
     let path = OsString::from_wide(slice);
-    unsafe { CoTaskMemFree(raw_ptr.cast()) };
+    unsafe { CoTaskMemFree(raw_ptr as *const std::ffi::c_void) };
 
     if path.is_empty() {
         None
@@ -180,9 +179,9 @@ fn is_windows_reserved_name(segment: &str) -> bool {
         "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
     ];
     let stem = segment.split('.').next().unwrap_or(segment);
-    RESERVED
-        .iter()
-        .any(|reserved| segment.eq_ignore_ascii_case(reserved) || stem.eq_ignore_ascii_case(reserved))
+    RESERVED.iter().any(|reserved| {
+        segment.eq_ignore_ascii_case(reserved) || stem.eq_ignore_ascii_case(reserved)
+    })
 }
 
 /// Returns `true` if a normalized relative path targets a protected core game
@@ -440,9 +439,7 @@ pub fn extract_safe_zip(
                 return Err("Archive contains a file larger than the 4 GiB limit.".to_string());
             }
             if actual_total > MAX_ZIP_TOTAL_BYTES {
-                return Err(
-                    "Archive total uncompressed size exceeds the 16 GiB limit.".to_string()
-                );
+                return Err("Archive total uncompressed size exceeds the 16 GiB limit.".to_string());
             }
             check_compression_ratio(entry_written, compressed_size)?;
 
@@ -525,8 +522,9 @@ pub fn install_tool_from_verified_zip(
     let had_existing = target_dir.exists();
     if had_existing {
         ensure_not_reparse_point(&target_dir)?;
-        fs::rename(&target_dir, &old_aside)
-            .map_err(|error| format!("Could not replace the previous tool installation: {error}"))?;
+        fs::rename(&target_dir, &old_aside).map_err(|error| {
+            format!("Could not replace the previous tool installation: {error}")
+        })?;
     }
 
     if let Err(error) = fs::rename(staging_guard.path(), &target_dir) {
@@ -561,8 +559,10 @@ pub fn install_tool_from_verified_zip(
     Ok(record)
 }
 
-/// Resolves and canonicalizes a tool's `start_file`, proving it is a regular
-/// non-symlink file strictly inside `<tools_root>\<tool_id>`.
+/// Resolves a tool's `start_file`, proving (after canonicalizing both paths) that it
+/// is a regular non-symlink file strictly inside `<tools_root>\<tool_id>`. Returns the
+/// plain joined path, not the `\?\`-prefixed canonical one, because that is what
+/// Windows `ShellExecuteW` handles reliably.
 pub fn resolve_verified_tool_start_path(
     tools_root: &Path,
     record: &InstalledToolRecord,
@@ -573,7 +573,9 @@ pub fn resolve_verified_tool_start_path(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "This tool does not declare a start file. Use Open folder instead.".to_string())?;
+        .ok_or_else(|| {
+            "This tool does not declare a start file. Use Open folder instead.".to_string()
+        })?;
     let rel_start = normalize_safe_zip_rel_path(raw_start)?;
 
     ensure_not_reparse_point(tools_root)?;
@@ -599,7 +601,7 @@ pub fn resolve_verified_tool_start_path(
         return Err("Refused to open a file outside the tool's install folder.".to_string());
     }
 
-    Ok(canonical_target)
+    Ok(candidate)
 }
 
 /// Launches an executable or file via Windows `ShellExecuteW` (`"open"`).
@@ -752,6 +754,14 @@ mod tests {
         for &(name, data, unix_mode) in entries {
             let mut opts =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            // `unix_permissions` keeps only the permission bits, so a symlink needs its own call.
+            if unix_mode == Some(0o120_777) {
+                let target = String::from_utf8_lossy(data).into_owned();
+                writer
+                    .add_symlink(name, target, opts)
+                    .expect("add symlink entry");
+                continue;
+            }
             if let Some(mode) = unix_mode {
                 opts = opts.unix_permissions(mode);
             }
@@ -787,20 +797,27 @@ mod tests {
     fn safe_zip_rejects_traversal_absolute_reserved_duplicates_symlinks_and_mod_json() {
         let dir = TestDir::new("rejections");
 
-        let cases: &[(&str, Vec<(&str, &[u8], Option<u32>)>)] = &[
-            ("traversal", vec![("../escape.exe", b"x", None)]),
-            ("absolute-unix", vec![("/etc/passwd", b"x", None)]),
-            ("drive-letter", vec![("C:/evil.exe", b"x", None)]),
-            ("reserved-name", vec![("sub/CON.txt", b"x", None)]),
+        type Entry<'a> = (&'a str, &'a [u8], Option<u32>);
+        let cases: Vec<(&str, Vec<Entry<'_>>)> = vec![
+            ("traversal", vec![("../escape.exe", &b"x"[..], None)]),
+            ("absolute-unix", vec![("/etc/passwd", &b"x"[..], None)]),
+            ("drive-letter", vec![("C:/evil.exe", &b"x"[..], None)]),
+            ("reserved-name", vec![("sub/CON.txt", &b"x"[..], None)]),
             (
                 "duplicate-case",
-                vec![("ReadMe.txt", b"a", None), ("readme.txt", b"b", None)],
+                vec![
+                    ("ReadMe.txt", &b"a"[..], None),
+                    ("readme.txt", &b"b"[..], None),
+                ],
             ),
-            ("root-mod-json", vec![("mod.json", b"{}", None)]),
-            ("unix-symlink", vec![("link.exe", b"/bin/sh", Some(0o120_777))]),
+            ("root-mod-json", vec![("mod.json", &b"{}"[..], None)]),
+            (
+                "unix-symlink",
+                vec![("link.exe", &b"/bin/sh"[..], Some(0o120_777))],
+            ),
         ];
 
-        for (label, files) in cases {
+        for (label, files) in &cases {
             let zip_path = dir.path().join(format!("{label}.zip"));
             let dest = dir.path().join(format!("out-{label}"));
             write_zip(&zip_path, files);
@@ -857,7 +874,10 @@ mod tests {
 
         // Persisted in state.json.
         let saved = state::load_state(&state_dir);
-        assert_eq!(saved.installed_tools.get("community.helper-tool"), Some(&record));
+        assert_eq!(
+            saved.installed_tools.get("community.helper-tool"),
+            Some(&record)
+        );
 
         // Remove cleans folder and state entry.
         remove_installed_tool(&tools_root, &state_dir, "community.helper-tool")
@@ -868,5 +888,180 @@ mod tests {
                 .installed_tools
                 .contains_key("community.helper-tool")
         );
+    }
+
+    #[test]
+    fn rel_path_normalizer_accepts_plain_paths_and_rejects_unsafe_ones() {
+        assert_eq!(
+            normalize_safe_zip_rel_path(r"bin\helper.exe").expect("backslash path"),
+            "bin/helper.exe"
+        );
+        assert_eq!(
+            normalize_safe_zip_rel_path("dir/sub/").expect("trailing slash"),
+            "dir/sub"
+        );
+        for bad in [
+            "",
+            "/abs",
+            r"\abs",
+            r"C:\x",
+            "a/../b",
+            "./a",
+            "a//b",
+            "a/b.",
+            "a/b ",
+            "aux",
+            "nul.txt",
+            "a/COM1",
+            "bad\u{0}name",
+            "a\tb",
+        ] {
+            assert!(
+                normalize_safe_zip_rel_path(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_game_core_paths_are_matched_case_insensitively() {
+        for protected in [
+            "War of the Worlds.exe",
+            "UNITYPLAYER.DLL",
+            "GameAssembly.dll",
+            "steam_api64.dll.bak",
+            "War of the Worlds_Data/Managed/Assembly-CSharp.dll",
+            r"war of the worlds_data\level0",
+            "MonoBleedingEdge",
+        ] {
+            assert!(
+                is_protected_game_core_path(protected),
+                "{protected:?} must be protected"
+            );
+        }
+        for allowed in [
+            "version.dll",
+            "dxgi.dll",
+            "Mods/F18Flight.dll",
+            "MelonLoader/a.dll",
+        ] {
+            assert!(
+                !is_protected_game_core_path(allowed),
+                "{allowed:?} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn compression_ratio_limit_applies_only_to_large_entries() {
+        assert!(check_compression_ratio(10, 0).is_ok());
+        assert!(check_compression_ratio(RATIO_CHECK_MIN_BYTES + 1, 0).is_err());
+        assert!(check_compression_ratio(2_000_000_000, 1_000_000).is_err());
+        assert!(check_compression_ratio(2_000_000_000, 2_000_000).is_ok());
+    }
+
+    #[test]
+    fn zip_with_too_many_entries_is_refused_before_anything_is_written() {
+        let dir = TestDir::new("entry-count");
+        let zip_path = dir.path().join("many.zip");
+        let dest = dir.path().join("out");
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|i| format!("f{i}.txt")).collect();
+        let entries: Vec<(&str, &[u8], Option<u32>)> = names
+            .iter()
+            .map(|name| (name.as_str(), &b"x"[..], None))
+            .collect();
+        write_zip(&zip_path, &entries);
+
+        let err = extract_safe_zip(&zip_path, &dest, ZipExtractMode::Tool)
+            .expect_err("too many entries must be refused");
+        assert!(err.contains("too many entries"), "unexpected error: {err}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn overlay_mode_refuses_protected_core_files_that_tool_mode_allows() {
+        let dir = TestDir::new("modes");
+        let zip_path = dir.path().join("core.zip");
+        write_zip(&zip_path, &[("UnityPlayer.dll", &b"dll"[..], None)]);
+
+        let overlay_dest = dir.path().join("overlay-out");
+        assert!(extract_safe_zip(&zip_path, &overlay_dest, ZipExtractMode::Overlay).is_err());
+        assert!(!overlay_dest.exists());
+
+        let tool_dest = dir.path().join("tool-out");
+        assert!(extract_safe_zip(&zip_path, &tool_dest, ZipExtractMode::Tool).is_ok());
+    }
+
+    #[test]
+    fn reinstall_swaps_tool_folder_and_missing_start_file_changes_nothing() {
+        let dir = TestDir::new("reinstall");
+        let tools_root = dir.path().join("Tools");
+        let state_dir = dir.path().join("State");
+        let tool_id = "community.helper-tool";
+
+        let v1 = dir.path().join("v1.zip");
+        write_zip(&v1, &[("old.txt", &b"old"[..], None)]);
+        let v2 = dir.path().join("v2.zip");
+        write_zip(&v2, &[("new.txt", &b"new"[..], None)]);
+
+        install_tool_from_verified_zip(
+            &tools_root,
+            &state_dir,
+            tool_id,
+            "1.0.0",
+            &"a".repeat(64),
+            10,
+            &v1,
+            None,
+            false,
+            true,
+        )
+        .expect("install v1");
+
+        // A start file that is not in the archive fails before the live folder is touched.
+        let missing_start = install_tool_from_verified_zip(
+            &tools_root,
+            &state_dir,
+            tool_id,
+            "2.0.0",
+            &"b".repeat(64),
+            10,
+            &v2,
+            Some("missing.exe"),
+            false,
+            false,
+        );
+        assert!(missing_start.is_err());
+        assert!(tools_root.join(tool_id).join("old.txt").is_file());
+
+        let record = install_tool_from_verified_zip(
+            &tools_root,
+            &state_dir,
+            tool_id,
+            "2.0.0",
+            &"b".repeat(64),
+            10,
+            &v2,
+            None,
+            true,
+            false,
+        )
+        .expect("install v2");
+        assert_eq!(record.version, "2.0.0");
+        assert!(!tools_root.join(tool_id).join("old.txt").exists());
+        assert!(tools_root.join(tool_id).join("new.txt").is_file());
+
+        let leftovers: Vec<String> = fs::read_dir(&tools_root)
+            .expect("read Tools")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec![tool_id.to_string()]);
+
+        let saved = state::load_state(&state_dir);
+        let stored = saved.installed_tools.get(tool_id).expect("record stored");
+        assert_eq!(stored.version, "2.0.0");
+        assert!(stored.scanned);
+        assert!(!stored.excluded_defender);
     }
 }

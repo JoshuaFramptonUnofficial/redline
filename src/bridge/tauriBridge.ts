@@ -5,8 +5,11 @@ import { validateCatalogue } from "@/catalogue/validate";
 import type {
   AttachmentPreviewResult,
   Bridge,
+  CacheStatus,
   CatalogueStatus,
+  CleanCacheResult,
   CloseGameResult,
+  DefenderExceptionResult,
   DefenderPreference,
   DownloadCountsRecord,
   DraftAttachment,
@@ -16,9 +19,13 @@ import type {
   InstalledModsSnapshot,
   InstallModResult,
   InstallProgressEvent,
+  LauncherSettings,
+  LauncherUpdateDownload,
+  LauncherUpdateStatus,
   MeTooResult,
   ModActionResult,
   MyReportsSnapshot,
+  OverlayActionResult,
   PagedBugReports,
   PickAttachmentsResult,
   PreparedLogSummary,
@@ -84,17 +91,19 @@ export const tauriBridge: Bridge = {
       invoke<ModActionResult>("set_mod_enabled", { modId, enabled }),
     setManyEnabled: (modIds, enabled) =>
       invoke<ModActionResult>("set_mods_enabled", { modIds, enabled }),
-    install: (modId, version, scanWithDefender) =>
+    install: (modId, version, scanWithDefender, ignoreLowSpace) =>
       invoke<InstallModResult>("install_mod", {
         modId,
         version: version ?? null,
         scanWithDefender: scanWithDefender ?? null,
+        ignoreLowSpace: ignoreLowSpace ?? null,
       }),
-    installPack: (packId, partIds, scanWithDefender) =>
+    installPack: (packId, partIds, scanWithDefender, ignoreLowSpace) =>
       invoke<InstallModResult>("install_pack", {
         packId,
         partIds,
         scanWithDefender: scanWithDefender ?? null,
+        ignoreLowSpace: ignoreLowSpace ?? null,
       }),
     cancelInstall: (modId) => invoke<void>("cancel_install", { modId }),
     remove: (modId) => invoke<ModActionResult>("remove_mod", { modId }),
@@ -109,6 +118,30 @@ export const tauriBridge: Bridge = {
     updatePreferences: () => invoke<UpdatePreferences>("get_update_preferences"),
     setUpdatePreferences: (prefs) =>
       invoke<UpdatePreferences>("set_update_preferences", { prefs }),
+    installTool: (toolId, version, defenderChoice, ignoreLowSpace) =>
+      invoke<InstallModResult>("install_tool", {
+        toolId,
+        version,
+        defenderChoice,
+        ignoreLowSpace: ignoreLowSpace ?? null,
+      }),
+    openTool: (toolId) => invoke<void>("open_tool", { toolId }),
+    openToolFolder: (toolId) => invoke<void>("open_tool_folder", { toolId }),
+    removeTool: (toolId) => invoke<ModActionResult>("remove_tool", { toolId }),
+    installOverlay: (overlayId, version, defenderChoice, enableAfter, ignoreLowSpace) =>
+      invoke<InstallModResult>("install_overlay", {
+        overlayId,
+        version,
+        defenderChoice,
+        enableAfter,
+        ignoreLowSpace: ignoreLowSpace ?? null,
+      }),
+    setOverlayEnabled: (overlayId, enabled) =>
+      invoke<OverlayActionResult>("set_overlay_enabled", { overlayId, enabled }),
+    removeOverlay: (overlayId) => invoke<ModActionResult>("remove_overlay", { overlayId }),
+    openOverlayFolder: () => invoke<void>("open_overlay_folder"),
+    addDefenderException: (target) =>
+      invoke<DefenderExceptionResult>("add_defender_exception", { target }),
     onInstallProgress(listener) {
       let disposed = false;
       const pending = listen<InstallProgressEvent>("redline://install-progress", (event) => {
@@ -169,6 +202,42 @@ export const tauriBridge: Bridge = {
     ...(import.meta.env.DEV
       ? { resetFirstRun: () => invoke<SetupSnapshot>("reset_first_run") }
       : {}),
+  },
+  settings: {
+    get: () => invoke<LauncherSettings>("get_launcher_settings"),
+    set: (settings) => invoke<LauncherSettings>("set_launcher_settings", { settings }),
+  },
+  cache: {
+    status: () => invoke<CacheStatus>("get_cache_status"),
+    clean: () => invoke<CleanCacheResult>("clean_cache"),
+  },
+  updater: {
+    // A missing server or key is an answer, not a failure: the interface shows "unavailable".
+    check: () =>
+      invoke<LauncherUpdateStatus>("check_launcher_update").catch(
+        (error): LauncherUpdateStatus => ({
+          state: "unavailable",
+          reason: typeof error === "string" ? error : "Updates could not be checked.",
+        }),
+      ),
+    download: () =>
+      invoke<LauncherUpdateDownload>("download_launcher_update").catch(
+        (error): LauncherUpdateDownload => ({
+          outcome: "failed",
+          reason: typeof error === "string" ? error : "The update could not be downloaded.",
+        }),
+      ),
+    restartToInstall: () => invoke<void>("restart_to_install_update"),
+    onProgress(listener) {
+      let disposed = false;
+      const pending = listen<{ percent: number }>("redline://update-progress", (event) => {
+        if (!disposed) listener(event.payload.percent);
+      });
+      return () => {
+        disposed = true;
+        void pending.then((unlisten) => unlisten());
+      };
+    },
   },
   window: {
     // A window with a bar of its own has the system's buttons; one without has none.

@@ -3,8 +3,12 @@ import type {
   AttachmentPreviewResult,
   Bridge,
   BugReport,
+  CacheBridge,
+  CacheStatus,
   CatalogueStatus,
+  CleanCacheResult,
   CloseGameResult,
+  DefenderChoice,
   DefenderPreference,
   DraftAttachment,
   FavouritesBridge,
@@ -13,13 +17,17 @@ import type {
   FolderPickResult,
   InstalledModInfo,
   InstalledModsSnapshot,
+  InstalledOverlayInfo,
+  InstalledToolInfo,
   InstallModResult,
   InstallProgressEvent,
+  LauncherSettings,
   ListReportsFilter,
   MeTooResult,
   ModActionResult,
   ModsBridge,
   MyReportsSnapshot,
+  OverlayActionResult,
   PagedBugReports,
   PickAttachmentsResult,
   PreparedLogSummary,
@@ -31,6 +39,7 @@ import type {
   ReportsBridge,
   SaveAttachmentResult,
   ScanFileResult,
+  SettingsBridge,
   SetupBridge,
   SetupSnapshot,
   SimilarBugReport,
@@ -41,6 +50,7 @@ import type {
   SubmitSupportResult,
   SupportBridge,
   UpdatePreferences,
+  UpdaterBridge,
   WindowBridge,
 } from "./types";
 
@@ -81,6 +91,8 @@ function createMockFavourites(): FavouritesBridge {
 
 function createMockMods(load: () => Promise<unknown>): ModsBridge {
   const installed = new Map<string, InstalledModInfo>();
+  const tools = new Map<string, InstalledToolInfo>();
+  const overlays = new Map<string, InstalledOverlayInfo>();
   const listeners = new Set<(event: InstallProgressEvent) => void>();
   let gameRunning = false;
   let defenderPref: DefenderPreference = { prompted: false, enabled: true };
@@ -96,7 +108,67 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       gameRunning,
       profileError: null,
       duplicateIds: [],
+      tools: Array.from(tools.values()).map((tool) => ({ ...tool })),
+      overlays: Array.from(overlays.values()).map((overlay) => ({ ...overlay })),
     };
+  }
+
+  // Tools and overlays install like a mod in the mock: progress, then a record of their own.
+  async function installExtra(
+    kind: "tool" | "overlay",
+    listingId: string,
+    version: string | null,
+    choice: DefenderChoice,
+    enableAfter: boolean,
+  ): Promise<InstallModResult> {
+    if (gameRunning && kind === "overlay") {
+      return { outcome: "gameRunning", snapshot: snapshot() };
+    }
+    try {
+      const envelope = (await load()) as { payload?: unknown } | null;
+      const catalogue = validateCatalogue(envelope?.payload);
+      const listing = catalogue.listings.find((entry) => entry.id === listingId && entry.kind === kind);
+      const versions = listing?.versions ?? [];
+      const chosen =
+        (version
+          ? versions.find((entry) => entry.version === version)
+          : versions[versions.length - 1]) ?? null;
+      if (!listing || !chosen || chosen.pulled !== null) {
+        return { outcome: "failed", reason: "That version isn't available.", snapshot: snapshot() };
+      }
+      emitProgress({ modId: listingId, stage: "downloading", percent: 30 });
+      emitProgress({ modId: listingId, stage: "verifying", percent: 80 });
+      const scanned = choice === "scan";
+      if (scanned) emitProgress({ modId: listingId, stage: "scanning", percent: 92 });
+      emitProgress({ modId: listingId, stage: "installing", percent: 100 });
+      const installedAt = new Date().toISOString();
+      if (kind === "tool") {
+        tools.set(listingId, {
+          id: listingId,
+          version: chosen.version,
+          sizeBytes: chosen.sizeBytes,
+          startFile: chosen.startFile ?? null,
+          scanned,
+          excludedDefender: !scanned,
+          installedAt,
+        });
+      } else {
+        const previous = overlays.get(listingId);
+        overlays.set(listingId, {
+          id: listingId,
+          version: chosen.version,
+          sizeBytes: chosen.sizeBytes,
+          enabled: previous ? previous.enabled : enableAfter,
+          scanned,
+          excludedDefender: !scanned,
+          installedAt,
+          fileCount: 12,
+        });
+      }
+      return { outcome: "installed", snapshot: snapshot(), scanned, defenderNotice: null };
+    } catch {
+      return { outcome: "failed", reason: "Can't reach the mods list.", snapshot: snapshot() };
+    }
   }
 
   function emitProgress(event: InstallProgressEvent) {
@@ -364,6 +436,43 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       };
     },
 
+    installTool: (toolId, version, defenderChoice) =>
+      installExtra("tool", toolId, version, defenderChoice, false),
+
+    async openTool(): Promise<void> {},
+
+    async openToolFolder(): Promise<void> {},
+
+    async removeTool(toolId: string): Promise<ModActionResult> {
+      tools.delete(toolId);
+      return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    installOverlay: (overlayId, version, defenderChoice, enableAfter) =>
+      installExtra("overlay", overlayId, version, defenderChoice, enableAfter),
+
+    async setOverlayEnabled(overlayId: string, enabled: boolean): Promise<OverlayActionResult> {
+      if (gameRunning) return { outcome: "gameRunning", snapshot: snapshot() };
+      const existing = overlays.get(overlayId);
+      if (!existing) {
+        return { outcome: "error", reason: "That overlay is not installed.", snapshot: snapshot() };
+      }
+      overlays.set(overlayId, { ...existing, enabled });
+      return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    async removeOverlay(overlayId: string): Promise<ModActionResult> {
+      if (gameRunning) return { outcome: "gameRunning", snapshot: snapshot() };
+      overlays.delete(overlayId);
+      return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    async openOverlayFolder(): Promise<void> {},
+
+    async addDefenderException() {
+      return { outcome: "added" as const };
+    },
+
     onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void {
       listeners.add(listener);
       return () => {
@@ -456,6 +565,66 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
     },
   };
 }
+
+function createMockSettings(): SettingsBridge {
+  let current: LauncherSettings = {
+    startPage: "home",
+    glassEnabled: true,
+    cacheAutoClean: false,
+    crashReports: false,
+  };
+  return {
+    async get() {
+      return { ...current };
+    },
+    async set(next) {
+      current = { ...next };
+      return { ...current };
+    },
+  };
+}
+
+const GIB = 1024 * 1024 * 1024;
+
+// A cache over the 10 GB line, so a browser preview shows the clean-up notice.
+function createMockCache(): CacheBridge {
+  const thresholdBytes = 10 * GIB;
+  let status: CacheStatus = {
+    available: true,
+    totalBytes: 11.4 * GIB,
+    reclaimableBytes: 8.6 * GIB,
+    entryCount: 14,
+    reclaimableCount: 11,
+    thresholdBytes,
+    overThreshold: true,
+  };
+  return {
+    async status() {
+      return { ...status };
+    },
+    async clean(): Promise<CleanCacheResult> {
+      if (status.reclaimableCount === 0) return { outcome: "nothingToClean" };
+      const freedBytes = status.reclaimableBytes;
+      const removedCount = status.reclaimableCount;
+      status = {
+        ...status,
+        totalBytes: status.totalBytes - freedBytes,
+        reclaimableBytes: 0,
+        entryCount: status.entryCount - removedCount,
+        reclaimableCount: 0,
+        overThreshold: false,
+      };
+      return { outcome: "cleaned", freedBytes, removedCount, status: { ...status } };
+    },
+  };
+}
+
+const mockUpdater: UpdaterBridge = {
+  check: async () => ({ state: "upToDate" }),
+  download: async () => ({ outcome: "unavailable" }),
+  restartToInstall: async () => {},
+  onProgress: () => () => {},
+};
 
 const MOCK_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S0AAAAASUVORK5CYII=";
@@ -1016,6 +1185,9 @@ export function createMockBridge(
   return {
     kind: "mock",
     setup: createMockSetup(load),
+    settings: createMockSettings(),
+    cache: createMockCache(),
+    updater: mockUpdater,
     favourites: createMockFavourites(),
     mods: createMockMods(load),
     reports,

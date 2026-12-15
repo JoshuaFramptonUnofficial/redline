@@ -392,3 +392,101 @@ describe("createMockBridge", () => {
     expect(await bridge.support.listQueued()).toEqual([]);
   });
 });
+
+describe("createMockBridge tools, overlays, settings and cache", () => {
+  function version(extra: Record<string, unknown> = {}) {
+    return {
+      version: "1.0.0",
+      gameBuild: 27174492,
+      date: "2026-12-01",
+      notes: "",
+      bundleSha256: "a".repeat(64),
+      sizeBytes: 2048,
+      fileUrl: "https://files.wotwmods.download/x.zip",
+      fallbackUrl: null,
+      pulled: null,
+      notWorkingOn: [],
+      ...extra,
+    };
+  }
+
+  function listing(id: string, kind: string, extra: Record<string, unknown> = {}) {
+    return {
+      id,
+      kind,
+      category: "script",
+      title: id,
+      creator: "A. Creator",
+      description: "",
+      coOwners: [],
+      screenshots: [],
+      parts: [],
+      addons: [],
+      donationLink: null,
+      brokenForBuilds: [],
+      versions: [version(extra)],
+    };
+  }
+
+  function bridgeWithExtras() {
+    const payload = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-13T12:00:00Z",
+      number: 1,
+      status: [],
+      news: [],
+      builds: [],
+      listings: [listing("a-tool", "tool", { startFile: "run.exe" }), listing("an-overlay", "overlay")],
+    };
+    return createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+  }
+
+  it("installs a tool and an overlay into their own lists and switches the overlay", async () => {
+    const bridge = bridgeWithExtras();
+    const tool = await bridge.mods.installTool("a-tool", null, "scan");
+    expect(tool.outcome).toBe("installed");
+    const overlay = await bridge.mods.installOverlay("an-overlay", null, "exception", false);
+    expect(overlay.outcome).toBe("installed");
+
+    const snapshot = await bridge.mods.list();
+    expect(snapshot.tools.map((item) => [item.id, item.startFile, item.scanned])).toEqual([
+      ["a-tool", "run.exe", true],
+    ]);
+    expect(snapshot.overlays.map((item) => [item.id, item.enabled, item.excludedDefender])).toEqual([
+      ["an-overlay", false, true],
+    ]);
+
+    const switched = await bridge.mods.setOverlayEnabled("an-overlay", true);
+    expect(switched.outcome).toBe("ok");
+    expect((await bridge.mods.list()).overlays[0].enabled).toBe(true);
+
+    await bridge.mods.removeOverlay("an-overlay");
+    await bridge.mods.removeTool("a-tool");
+    const empty = await bridge.mods.list();
+    expect([empty.tools, empty.overlays]).toEqual([[], []]);
+  });
+
+  it("refuses a listing of the wrong kind", async () => {
+    const bridge = bridgeWithExtras();
+    const result = await bridge.mods.installTool("an-overlay", null, "scan");
+    expect(result.outcome).toBe("failed");
+  });
+
+  it("keeps settings and cleans the cache once", async () => {
+    const bridge = bridgeWithExtras();
+    const saved = await bridge.settings.set({
+      startPage: "browse",
+      glassEnabled: false,
+      cacheAutoClean: true,
+      crashReports: true,
+    });
+    expect(await bridge.settings.get()).toEqual(saved);
+
+    const before = await bridge.cache.status();
+    expect(before.overThreshold).toBe(true);
+    const cleaned = await bridge.cache.clean();
+    expect(cleaned.outcome).toBe("cleaned");
+    expect((await bridge.cache.status()).overThreshold).toBe(false);
+    expect((await bridge.cache.clean()).outcome).toBe("nothingToClean");
+  });
+});

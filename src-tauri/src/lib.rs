@@ -826,13 +826,20 @@ async fn install_mod(
                 snapshot,
             })
         }
-        mods::installer::InstallPipelineOutcome::DefenderCancelled(reason) => {
+        mods::installer::InstallPipelineOutcome::DefenderCancelled {
+            reason,
+            uac_cancelled,
+        } => {
             logging::log_event(
                 &dir,
                 action_name,
                 &[("mod", &mod_id), ("outcome", "defender_cancelled")],
             );
-            Ok(mods::InstallModResult::DefenderCancelled { reason, snapshot })
+            Ok(mods::InstallModResult::DefenderCancelled {
+                reason,
+                uac_cancelled,
+                snapshot,
+            })
         }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
             logging::log_error(&dir, action_name, &[("mod", &mod_id)], &reason);
@@ -974,13 +981,20 @@ async fn install_pack(
                 snapshot,
             })
         }
-        mods::installer::InstallPipelineOutcome::DefenderCancelled(reason) => {
+        mods::installer::InstallPipelineOutcome::DefenderCancelled {
+            reason,
+            uac_cancelled,
+        } => {
             logging::log_event(
                 &dir,
                 "install_pack",
                 &[("pack", &pack_id), ("outcome", "defender_cancelled")],
             );
-            Ok(mods::InstallModResult::DefenderCancelled { reason, snapshot })
+            Ok(mods::InstallModResult::DefenderCancelled {
+                reason,
+                uac_cancelled,
+                snapshot,
+            })
         }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
             logging::log_error(&dir, "install_pack", &[("pack", &pack_id)], &reason);
@@ -1506,17 +1520,727 @@ fn list_queued_support_requests(
     Ok(reports::outbox::snapshot_outbox(&dir).support)
 }
 
+/// Reads the F12 launcher settings out of saved state.
+fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherSettings {
+    mods::LauncherSettings {
+        start_page: saved.start_page.clone(),
+        glass_enabled: saved.glass_enabled,
+        crash_reports: saved.crash_reports,
+        cache_auto_clean: saved.cache_auto_clean,
+    }
+}
+
+/// Returns the persisted F12 settings: start page, frosted glass, crash reports and
+/// PackageCache auto-clean.
+#[tauri::command]
+fn get_launcher_settings(app: tauri::AppHandle) -> Result<mods::LauncherSettings, String> {
+    let dir = state_dir(&app)?;
+    Ok(launcher_settings_from_state(&state::load_state(&dir)))
+}
+
+/// Saves the F12 settings atomically in `state.json` and returns them. Refuses a start
+/// page other than `home`, `browse` or `my-mods`.
+#[tauri::command]
+fn set_launcher_settings(
+    settings: mods::LauncherSettings,
+    app: tauri::AppHandle,
+) -> Result<mods::LauncherSettings, String> {
+    mods::validate_start_page(&settings.start_page)?;
+    let dir = state_dir(&app)?;
+    let mut saved = state::load_state(&dir);
+    saved.start_page = settings.start_page.clone();
+    saved.glass_enabled = settings.glass_enabled;
+    saved.crash_reports = settings.crash_reports;
+    saved.cache_auto_clean = settings.cache_auto_clean;
+    state::save_state(&dir, &saved)?;
+    Ok(settings)
+}
+
+/// Measures the game's `PackageCache\v1` folder (F10): total and reclaimable bytes.
+#[tauri::command]
+async fn get_cache_status(app: tauri::AppHandle) -> Result<mods::cache::CacheStatus, String> {
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    tokio::task::spawn_blocking(move || {
+        let saved = state::load_state(&dir);
+        mods::cache::inspect_package_cache(&data_dir, &saved)
+    })
+    .await
+    .map_err(|error| format!("Could not measure the cache: {error}"))?
+}
+
+/// Deletes the unused `PackageCache\v1\<sha>` folders (F10). Keeps every version now in
+/// `Mods\`; refuses while the game runs. Never takes a path.
+#[tauri::command]
+async fn clean_cache(app: tauri::AppHandle) -> mods::cache::CleanCacheResult {
+    let (dir, data_dir) = match (state_dir(&app), mods::resolve_default_data_dir()) {
+        (Ok(dir), Ok(data_dir)) => (dir, data_dir),
+        (Err(reason), _) | (_, Err(reason)) => {
+            return mods::cache::CleanCacheResult::Error { reason };
+        }
+    };
+    let log_dir = dir.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let saved = state::load_state(&dir);
+        mods::cache::clean_package_cache(&data_dir, &saved, false, mods::process::is_game_running())
+    })
+    .await;
+    match result {
+        Ok(Ok(cleaned)) => {
+            if let mods::cache::CleanCacheResult::Cleaned {
+                freed_bytes,
+                removed_count,
+                ..
+            } = &cleaned
+            {
+                let freed = freed_bytes.to_string();
+                let removed = removed_count.to_string();
+                logging::log_event(
+                    &log_dir,
+                    "cache_clean",
+                    &[("freed_bytes", &freed), ("removed", &removed)],
+                );
+            }
+            cleaned
+        }
+        Ok(Err(reason)) => {
+            logging::log_error(&log_dir, "cache_clean", &[], &reason);
+            mods::cache::CleanCacheResult::Error { reason }
+        }
+        Err(error) => mods::cache::CleanCacheResult::Error {
+            reason: format!("Could not clean the cache: {error}"),
+        },
+    }
+}
+
+/// Checks the signed update endpoint (F11). Never fails: offline, or a build with no
+/// updater key yet, is reported as `unavailable`.
+#[tauri::command]
+async fn check_launcher_update(
+    updater_runtime: tauri::State<'_, updater::UpdaterRuntime>,
+) -> Result<updater::LauncherUpdateStatus, String> {
+    Ok(updater::check_launcher_update_status(&updater_runtime).await)
+}
+
+/// Downloads and verifies the update found by the last check, emitting
+/// `redline://update-progress` (`{ percent }`). Takes no URL: Rust uses the signed one.
+#[tauri::command]
+async fn download_launcher_update(
+    app: tauri::AppHandle,
+    updater_runtime: tauri::State<'_, updater::UpdaterRuntime>,
+) -> Result<updater::DownloadUpdateResult, String> {
+    let emit_app = app.clone();
+    let result = updater::download_launcher_update(&updater_runtime, move |percent| {
+        let _ = emit_app.emit(
+            updater::UPDATE_PROGRESS_EVENT,
+            updater::UpdateProgressEvent { percent },
+        );
+    })
+    .await;
+    if let Ok(dir) = state_dir(&app) {
+        match &result {
+            updater::DownloadUpdateResult::Ready { version, .. } => {
+                logging::log_event(
+                    &dir,
+                    "update_download",
+                    &[("version", version), ("outcome", "ok")],
+                );
+            }
+            updater::DownloadUpdateResult::Failed { reason } => {
+                logging::log_error(&dir, "update_download", &[], reason);
+            }
+            updater::DownloadUpdateResult::NoUpdateAvailable => {}
+        }
+    }
+    Ok(result)
+}
+
+/// Starts the verified, already downloaded installer and closes Redline so it can replace
+/// the app (F11). Takes nothing from the interface.
+#[tauri::command]
+async fn restart_to_install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let worker_app = app.clone();
+    let launched = tokio::task::spawn_blocking(move || {
+        let runtime = worker_app.state::<updater::UpdaterRuntime>();
+        updater::launch_verified_update_installer(&runtime)
+    })
+    .await
+    .map_err(|error| format!("Could not start the update: {error}"))?;
+    match launched {
+        Ok(version) => {
+            if let Ok(dir) = state_dir(&app) {
+                logging::log_event(&dir, "update_install", &[("version", &version)]);
+            }
+            app.exit(0);
+            Ok(())
+        }
+        Err(reason) => {
+            if let Ok(dir) = state_dir(&app) {
+                logging::log_error(&dir, "update_install", &[], &reason);
+            }
+            Err(reason)
+        }
+    }
+}
+
+/// Logs and maps the pipeline outcome of a Tool or Overlay install to the interface's
+/// result. `kind` is `"tool"` or `"overlay"`.
+fn map_extra_install_outcome(
+    dir: &Path,
+    action: &str,
+    kind: &str,
+    id: &str,
+    outcome: mods::installer::InstallPipelineOutcome,
+    snapshot: mods::InstalledModsSnapshot,
+) -> mods::InstallModResult {
+    use mods::installer::InstallPipelineOutcome as Outcome;
+
+    match outcome {
+        Outcome::Installed {
+            scanned,
+            defender_notice,
+        } => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "ok")]);
+            mods::InstallModResult::Installed {
+                snapshot,
+                scanned,
+                defender_notice,
+            }
+        }
+        Outcome::GameRunning => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "game_running")]);
+            mods::InstallModResult::GameRunning { snapshot }
+        }
+        Outcome::Cancelled => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "cancelled")]);
+            mods::InstallModResult::Cancelled { snapshot }
+        }
+        Outcome::LowDiskSpace {
+            available_bytes,
+            required_bytes,
+        } => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "low_disk_space")]);
+            mods::InstallModResult::LowDiskSpace {
+                available_bytes,
+                required_bytes,
+                snapshot,
+            }
+        }
+        Outcome::DefenderCancelled {
+            reason,
+            uac_cancelled,
+        } => {
+            let outcome_name = if uac_cancelled {
+                "uac_cancelled"
+            } else {
+                "defender_exception_failed"
+            };
+            logging::log_event(dir, action, &[(kind, id), ("outcome", outcome_name)]);
+            mods::InstallModResult::DefenderCancelled {
+                reason,
+                uac_cancelled,
+                snapshot,
+            }
+        }
+        Outcome::Failed(reason) if mods::overlays::is_overlay_conflict_error(&reason) => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "conflict")]);
+            mods::InstallModResult::Conflict { reason, snapshot }
+        }
+        Outcome::Failed(reason) => {
+            logging::log_error(dir, action, &[(kind, id)], &reason);
+            mods::InstallModResult::Failed { reason, snapshot }
+        }
+    }
+}
+
+/// Answers an install command that stopped before the pipeline started.
+fn early_install_failure(
+    dir: &Path,
+    data_dir: &Path,
+    action: &str,
+    kind: &str,
+    id: &str,
+    reason: String,
+) -> Result<mods::InstallModResult, String> {
+    logging::log_error(dir, action, &[(kind, id)], &reason);
+    let saved = state::load_state(dir);
+    let snapshot =
+        mods::build_installed_snapshot(data_dir, &saved, mods::process::is_game_running())?;
+    Ok(mods::InstallModResult::Failed { reason, snapshot })
+}
+
+/// Downloads, verifies and unpacks a standalone Tool into `%LOCALAPPDATA%\Redline\Tools\<id>`
+/// after the player's explicit Defender choice (`"scan"` or `"exception"`, F14). Nothing is
+/// ever run during the install.
+#[tauri::command]
+async fn install_tool(
+    tool_id: String,
+    version: Option<String>,
+    defender_choice: mods::defender::DefenderAction,
+    ignore_low_space: Option<bool>,
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::InstallModResult, String> {
+    if !catalogue::is_valid_mod_id(&tool_id) {
+        return Err("Invalid tool id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    let saved = state::load_state(&dir);
+    let action = if saved.installed_tools.contains_key(&tool_id) {
+        "update_tool"
+    } else {
+        "install_tool"
+    };
+
+    let (_slot_guard, cancel_flag) = match mods_runtime.acquire_install(&tool_id) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return early_install_failure(&dir, &data_dir, action, "tool", &tool_id, reason);
+        }
+    };
+    let catalogue = match load_verified_catalogue(&dir) {
+        Ok(catalogue) => catalogue,
+        Err(reason) => {
+            return early_install_failure(&dir, &data_dir, action, "tool", &tool_id, reason);
+        }
+    };
+
+    let current_build = mods::resolve_current_game_build(&saved);
+    let scanner: mods::installer::DefenderScannerFn =
+        std::sync::Arc::new(mods::defender::scan_file_with_defender);
+    let excluder = mods_runtime.defender_excluder();
+    let emit_app = app.clone();
+
+    let outcome = mods::installer::install_tool_into_dirs(
+        &tools_root,
+        &dir,
+        &catalogue,
+        mods::installer::current_unix_secs(),
+        current_build,
+        &tool_id,
+        version.as_deref(),
+        defender_choice,
+        ignore_low_space.unwrap_or(false),
+        mods::installer::HostPolicy::Strict,
+        Some(cancel_flag.as_ref()),
+        scanner,
+        excluder,
+        move |event| {
+            let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
+        },
+    )
+    .await;
+
+    let refreshed_state = state::load_state(&dir);
+    let snapshot = mods::build_installed_snapshot(
+        &data_dir,
+        &refreshed_state,
+        mods::process::is_game_running(),
+    )?;
+    Ok(map_extra_install_outcome(
+        &dir, action, "tool", &tool_id, outcome, snapshot,
+    ))
+}
+
+/// Starts an installed Tool's own start file. Takes only the tool id; Rust re-checks that
+/// the file is a plain, non-link file inside the tool's folder first (F13).
+#[tauri::command]
+fn open_tool(tool_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    if !catalogue::is_valid_mod_id(&tool_id) {
+        return Err("Invalid tool id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    let record = saved
+        .installed_tools
+        .get(&tool_id)
+        .ok_or_else(|| "That tool isn't installed.".to_string())?;
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    let res = mods::tools::open_installed_tool(&tools_root, record);
+    match &res {
+        Ok(()) => logging::log_event(&dir, "open_tool", &[("tool", &tool_id), ("outcome", "ok")]),
+        Err(reason) => logging::log_error(&dir, "open_tool", &[("tool", &tool_id)], reason),
+    }
+    res
+}
+
+/// Opens an installed Tool's folder in Explorer. Takes only the tool id.
+#[tauri::command]
+fn open_tool_folder(tool_id: String) -> Result<(), String> {
+    if !catalogue::is_valid_mod_id(&tool_id) {
+        return Err("Invalid tool id.".to_string());
+    }
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    mods::tools::open_tool_folder(&tools_root, &tool_id)
+}
+
+/// Removes an installed Tool's folder and its record.
+#[tauri::command]
+async fn remove_tool(
+    tool_id: String,
+    app: tauri::AppHandle,
+) -> Result<mods::ModActionResult, String> {
+    if !catalogue::is_valid_mod_id(&tool_id) {
+        return Err("Invalid tool id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    let worker_dir = dir.clone();
+    let worker_id = tool_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        mods::remove_tool_in_dirs(&data_dir, &tools_root, &worker_dir, &worker_id)
+    })
+    .await
+    .map_err(|error| format!("Could not remove the tool: {error}"))??;
+    match &res {
+        mods::ModActionResult::Error { reason, .. } => {
+            logging::log_error(&dir, "remove_tool", &[("tool", &tool_id)], reason);
+        }
+        _ => logging::log_event(
+            &dir,
+            "remove_tool",
+            &[("tool", &tool_id), ("outcome", "ok")],
+        ),
+    }
+    Ok(res)
+}
+
+/// Downloads, verifies and stores a game-folder overlay, optionally switching it on
+/// (`enable_after`, used for required dependencies), after the player's explicit
+/// Defender choice (`"scan"` or `"exception"`, F14). A clash with another enabled overlay
+/// answers `conflict`; the overlay stays installed but off.
+#[tauri::command]
+async fn install_overlay(
+    overlay_id: String,
+    version: Option<String>,
+    defender_choice: mods::defender::DefenderAction,
+    enable_after: bool,
+    ignore_low_space: Option<bool>,
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::InstallModResult, String> {
+    if !catalogue::is_valid_mod_id(&overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let saved = state::load_state(&dir);
+    let action = if saved.installed_overlays.contains_key(&overlay_id) {
+        "update_overlay"
+    } else {
+        "install_overlay"
+    };
+
+    let (_slot_guard, cancel_flag) = match mods_runtime.acquire_install(&overlay_id) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return early_install_failure(&dir, &data_dir, action, "overlay", &overlay_id, reason);
+        }
+    };
+    let catalogue = match load_verified_catalogue(&dir) {
+        Ok(catalogue) => catalogue,
+        Err(reason) => {
+            return early_install_failure(&dir, &data_dir, action, "overlay", &overlay_id, reason);
+        }
+    };
+
+    let current_build = mods::resolve_current_game_build(&saved);
+    let game_folder = saved.game_folder.as_ref().map(PathBuf::from);
+    let scanner: mods::installer::DefenderScannerFn =
+        std::sync::Arc::new(mods::defender::scan_file_with_defender);
+    let excluder = mods_runtime.defender_excluder();
+    let emit_app = app.clone();
+
+    let outcome = mods::installer::install_overlay_into_dirs(
+        &overlays_root,
+        game_folder.as_deref(),
+        &dir,
+        &catalogue,
+        mods::installer::current_unix_secs(),
+        current_build,
+        &overlay_id,
+        version.as_deref(),
+        defender_choice,
+        enable_after,
+        ignore_low_space.unwrap_or(false),
+        mods::installer::HostPolicy::Strict,
+        Some(cancel_flag.as_ref()),
+        mods::process::is_game_running,
+        scanner,
+        excluder,
+        move |event| {
+            let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
+        },
+    )
+    .await;
+
+    let refreshed_state = state::load_state(&dir);
+    let snapshot = mods::build_installed_snapshot(
+        &data_dir,
+        &refreshed_state,
+        mods::process::is_game_running(),
+    )?;
+    Ok(map_extra_install_outcome(
+        &dir,
+        action,
+        "overlay",
+        &overlay_id,
+        outcome,
+        snapshot,
+    ))
+}
+
+/// Switches an installed overlay on (copies its files into `<GameFolder>`, backing up any
+/// file it replaces) or off (removes them and restores the backups). Needs the game closed.
+#[tauri::command]
+async fn set_overlay_enabled(
+    overlay_id: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<mods::OverlayActionResult, String> {
+    if !catalogue::is_valid_mod_id(&overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let game_running = mods::process::is_game_running();
+    let worker_dir = dir.clone();
+    let worker_id = overlay_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        mods::set_overlay_enabled_in_dirs(
+            &data_dir,
+            &overlays_root,
+            &worker_dir,
+            &worker_id,
+            enabled,
+            game_running,
+        )
+    })
+    .await
+    .map_err(|error| format!("Could not switch the overlay: {error}"))??;
+
+    let enabled_str = if enabled { "true" } else { "false" };
+    let fields = [("overlay", overlay_id.as_str()), ("enabled", enabled_str)];
+    match &res {
+        mods::OverlayActionResult::Ok { .. } => {
+            logging::log_event(
+                &dir,
+                "switch_overlay",
+                &[fields[0], fields[1], ("outcome", "ok")],
+            );
+        }
+        mods::OverlayActionResult::GameRunning { .. } => {
+            logging::log_event(
+                &dir,
+                "switch_overlay",
+                &[fields[0], fields[1], ("outcome", "game_running")],
+            );
+        }
+        mods::OverlayActionResult::Conflict { .. } => {
+            logging::log_event(
+                &dir,
+                "switch_overlay",
+                &[fields[0], fields[1], ("outcome", "conflict")],
+            );
+        }
+        mods::OverlayActionResult::Error { reason, .. } => {
+            logging::log_error(&dir, "switch_overlay", &fields, reason);
+        }
+    }
+    Ok(res)
+}
+
+/// Removes an overlay: takes its files out of `<GameFolder>`, restores any backed-up
+/// originals, prunes folders it created, and deletes its stored copy. Needs the game closed.
+#[tauri::command]
+async fn remove_overlay(
+    overlay_id: String,
+    app: tauri::AppHandle,
+) -> Result<mods::ModActionResult, String> {
+    if !catalogue::is_valid_mod_id(&overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let game_running = mods::process::is_game_running();
+    let worker_dir = dir.clone();
+    let worker_id = overlay_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        mods::remove_overlay_in_dirs(
+            &data_dir,
+            &overlays_root,
+            &worker_dir,
+            &worker_id,
+            game_running,
+        )
+    })
+    .await
+    .map_err(|error| format!("Could not remove the overlay: {error}"))??;
+    match &res {
+        mods::ModActionResult::Ok { .. } => logging::log_event(
+            &dir,
+            "remove_overlay",
+            &[("overlay", &overlay_id), ("outcome", "ok")],
+        ),
+        mods::ModActionResult::GameRunning { .. } => logging::log_event(
+            &dir,
+            "remove_overlay",
+            &[("overlay", &overlay_id), ("outcome", "game_running")],
+        ),
+        mods::ModActionResult::Error { reason, .. } => {
+            logging::log_error(&dir, "remove_overlay", &[("overlay", &overlay_id)], reason);
+        }
+    }
+    Ok(res)
+}
+
+/// Opens the saved `<GameFolder>` in Explorer (where overlays put their files). Takes no
+/// argument (F13).
+#[tauri::command]
+fn open_overlay_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    mods::open_game_folder_in_explorer(&saved)
+}
+
+/// Asks Windows (UAC) to add a Defender exclusion for a Tool's folder or the game folder
+/// (F14). The interface names only the kind and a tool id; Rust derives the path. A declined
+/// prompt is `uacCancelled`, never success.
+#[tauri::command]
+async fn add_defender_exception(
+    target: mods::defender::DefenderExceptionTarget,
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::defender::DefenderExclusionResult, String> {
+    let dir = state_dir(&app)?;
+    let (folder, kind) = match target {
+        mods::defender::DefenderExceptionTarget::Tool { id } => {
+            if !catalogue::is_valid_mod_id(&id) {
+                return Err("Invalid tool id.".to_string());
+            }
+            let tools_root = mods::tools::resolve_tools_root_dir()?;
+            (mods::tools::tool_dir_for(&tools_root, &id)?, "tool")
+        }
+        mods::defender::DefenderExceptionTarget::Overlay => {
+            let saved = state::load_state(&dir);
+            let folder = saved
+                .game_folder
+                .as_deref()
+                .ok_or_else(|| "Set up your game folder first.".to_string())?;
+            let folder = PathBuf::from(folder);
+            let _ = game::inspect_game_folder(&folder)?;
+            (folder, "overlay")
+        }
+    };
+
+    let excluder = mods_runtime.defender_excluder();
+    let outcome = tokio::task::spawn_blocking(move || excluder(&folder))
+        .await
+        .map_err(|error| format!("Could not ask Windows for permission: {error}"))?;
+    let outcome_name = match &outcome {
+        mods::defender::DefenderExclusionResult::Added => "added",
+        mods::defender::DefenderExclusionResult::Cancelled => "uac_cancelled",
+        mods::defender::DefenderExclusionResult::Failed { .. } => "failed",
+    };
+    logging::log_event(
+        &dir,
+        "defender_exception",
+        &[("target", kind), ("outcome", outcome_name)],
+    );
+    Ok(outcome)
+}
+
+/// Quiet work at startup that never blocks the window: the optional PackageCache
+/// auto-clean (off by default, keeps current and previous versions, never while the game
+/// runs) and the launcher update check with a background download.
+fn spawn_startup_background_tasks(app: tauri::AppHandle) {
+    let clean_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(dir) = state_dir(&clean_app) else {
+            return;
+        };
+        let saved = state::load_state(&dir);
+        if !saved.cache_auto_clean {
+            return;
+        }
+        let Ok(data_dir) = mods::resolve_default_data_dir() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if mods::process::is_game_running() {
+                return;
+            }
+            if let Ok(mods::cache::CleanCacheResult::Cleaned {
+                freed_bytes,
+                removed_count,
+                ..
+            }) = mods::cache::clean_package_cache(&data_dir, &saved, true, false)
+            {
+                let freed = freed_bytes.to_string();
+                let removed = removed_count.to_string();
+                logging::log_event(
+                    &dir,
+                    "cache_auto_clean",
+                    &[("freed_bytes", &freed), ("removed", &removed)],
+                );
+            }
+        })
+        .await;
+    });
+
+    tauri::async_runtime::spawn(async move {
+        let runtime = app.state::<updater::UpdaterRuntime>();
+        let status = updater::check_launcher_update_status(&runtime).await;
+        let updater::LauncherUpdateStatus::Available {
+            version,
+            notes,
+            required,
+            ..
+        } = status
+        else {
+            return;
+        };
+        let emit_app = app.clone();
+        let result = updater::download_launcher_update(&runtime, move |percent| {
+            let _ = emit_app.emit(
+                updater::UPDATE_PROGRESS_EVENT,
+                updater::UpdateProgressEvent { percent },
+            );
+        })
+        .await;
+        if matches!(result, updater::DownloadUpdateResult::Ready { .. }) {
+            let _ = app.emit(
+                updater::UPDATE_READY_EVENT,
+                updater::LauncherUpdateStatus::Available {
+                    version,
+                    notes,
+                    required,
+                    downloaded: true,
+                },
+            );
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(SetupRuntime::default())
         .manage(mods::ModsRuntime::default())
         .manage(reports::ReportsRuntime::default())
+        .manage(updater::UpdaterRuntime::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
             }
             window::create(app)?;
+            spawn_startup_background_tasks(app.handle().clone());
             Ok(())
         });
 
@@ -1567,7 +2291,23 @@ pub fn run() {
         flush_queued_submissions,
         cancel_queued_submission,
         submit_support_request,
-        list_queued_support_requests
+        list_queued_support_requests,
+        get_launcher_settings,
+        set_launcher_settings,
+        get_cache_status,
+        clean_cache,
+        check_launcher_update,
+        download_launcher_update,
+        restart_to_install_update,
+        install_tool,
+        open_tool,
+        open_tool_folder,
+        remove_tool,
+        install_overlay,
+        set_overlay_enabled,
+        remove_overlay,
+        open_overlay_folder,
+        add_defender_exception
     ]);
 
     #[cfg(not(dev))]
@@ -1616,7 +2356,23 @@ pub fn run() {
         flush_queued_submissions,
         cancel_queued_submission,
         submit_support_request,
-        list_queued_support_requests
+        list_queued_support_requests,
+        get_launcher_settings,
+        set_launcher_settings,
+        get_cache_status,
+        clean_cache,
+        check_launcher_update,
+        download_launcher_update,
+        restart_to_install_update,
+        install_tool,
+        open_tool,
+        open_tool_folder,
+        remove_tool,
+        install_overlay,
+        set_overlay_enabled,
+        remove_overlay,
+        open_overlay_folder,
+        add_defender_exception
     ]);
 
     builder

@@ -1,0 +1,72 @@
+import { describe, expect, it } from "vitest";
+import type { CacheStatus } from "@/bridge/types";
+import type { CatalogueListing } from "@/catalogue/types";
+import {
+  cacheGaugePercent,
+  describeLauncherUpdate,
+  isStartPage,
+  listModOverrides,
+} from "./settings-logic";
+
+const GIB = 1024 ** 3;
+
+function cache(totalBytes: number): CacheStatus {
+  return {
+    available: true,
+    totalBytes,
+    reclaimableBytes: 0,
+    entryCount: 1,
+    reclaimableCount: 0,
+    thresholdBytes: 10 * GIB,
+    overThreshold: totalBytes > 10 * GIB,
+  };
+}
+
+describe("cacheGaugePercent", () => {
+  it("scales against the 10 GB line and stops at 100", () => {
+    expect(cacheGaugePercent(cache(0))).toBe(0);
+    expect(cacheGaugePercent(cache(2.5 * GIB))).toBe(25);
+    expect(cacheGaugePercent(cache(30 * GIB))).toBe(100);
+  });
+});
+
+describe("describeLauncherUpdate", () => {
+  it("says what the check found", () => {
+    expect(describeLauncherUpdate(null, "0.2.0")).toBe("Redline 0.2.0.");
+    expect(describeLauncherUpdate({ state: "upToDate" }, "0.2.0")).toContain("up to date");
+    expect(describeLauncherUpdate({ state: "unavailable", reason: "x" }, "0.2.0")).toContain(
+      "can't be checked",
+    );
+    expect(
+      describeLauncherUpdate(
+        { state: "available", version: "0.3.0", notes: "", required: false, downloaded: true },
+        "0.2.0",
+      ),
+    ).toContain("Restart to install");
+  });
+});
+
+describe("listModOverrides", () => {
+  it("lists Always and Never mods by title and falls back to the id", () => {
+    const listings = [{ id: "b.mod", title: "Beta" }] as CatalogueListing[];
+    const entries = listModOverrides(
+      {
+        autoUpdateEnabled: false,
+        saveVersionWarning: false,
+        perModOverrides: { "b.mod": true, "a.local": false },
+      },
+      listings,
+    );
+    expect(entries).toEqual([
+      { id: "a.local", title: "a.local", mode: "never" },
+      { id: "b.mod", title: "Beta", mode: "always" },
+    ]);
+  });
+});
+
+describe("isStartPage", () => {
+  it("accepts the three start pages only", () => {
+    expect(isStartPage("my-mods")).toBe(true);
+    expect(isStartPage("reports")).toBe(false);
+  });
+});

@@ -20,6 +20,7 @@ export const MOD_KINDS: ChipOption[] = [
   { id: "ui_theme", label: "UI theme" },
   { id: "rules_preset", label: "Rules preset" },
   { id: "tool", label: "Tool" },
+  { id: "overlay", label: "Overlay" },
 ];
 
 const KIND_LABELS = new Map<string, string>(
@@ -29,6 +30,7 @@ const KIND_LABELS = new Map<string, string>(
 /** Human label for a listing's category/kind, with a title-cased fallback for future categories. */
 export function kindLabel(category: string, kind: ListingKind): string {
   if (kind === "tool") return "Tool";
+  if (kind === "overlay") return "Overlay";
 
   const known = KIND_LABELS.get(category);
   if (known) return known;

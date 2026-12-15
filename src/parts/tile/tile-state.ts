@@ -1,4 +1,5 @@
-export type TileKind = "mod" | "pack" | "tool";
+// An overlay (files in the game folder) switches on and off like a mod.
+export type TileKind = "mod" | "pack" | "tool" | "overlay";
 
 /** What is true of one mod on this PC. A tile is told this, never how to look (docs/PLAN-02-THE-PARTS.md D11). */
 export interface TileState {

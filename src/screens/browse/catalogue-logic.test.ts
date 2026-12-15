@@ -79,8 +79,8 @@ function filtersWith(patch: Partial<BrowseFilters>): BrowseFilters {
 }
 
 describe("kinds", () => {
-  it("lists all 17 kinds from DESIGN-LANGUAGE §5.3", () => {
-    expect(MOD_KINDS).toHaveLength(17);
+  it("lists all 17 kinds from DESIGN-LANGUAGE §5.3 plus Overlay", () => {
+    expect(MOD_KINDS).toHaveLength(18);
     expect(MOD_KINDS.map((option) => option.id)).toEqual([
       "creature",
       "tripod_skin",
@@ -99,6 +99,7 @@ describe("kinds", () => {
       "ui_theme",
       "rules_preset",
       "tool",
+      "overlay",
     ]);
   });
 
@@ -106,6 +107,7 @@ describe("kinds", () => {
     expect(kindLabel("tripod_skin", "mod")).toBe("Tripod skin");
     expect(kindLabel("ui_theme", "mod")).toBe("UI theme");
     expect(kindLabel("utilities", "tool")).toBe("Tool");
+    expect(kindLabel("script", "overlay")).toBe("Overlay");
     expect(kindLabel("game_mode", "mod")).toBe("Game Mode");
     expect(kindLabel("", "pack")).toBe("Pack");
   });
