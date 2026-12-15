@@ -31,9 +31,9 @@ export function describeLauncherUpdate(
   if (status === null) return `Redline ${launcherVersion}.`;
   switch (status.state) {
     case "upToDate":
-      return `Redline ${launcherVersion} is up to date.`;
+      return `Redline ${launcherVersion}. No updates at this time.`;
     case "unavailable":
-      return `Redline ${launcherVersion}. Updates can't be checked right now.`;
+      return `Redline ${launcherVersion}. No updates at this time.`;
     case "available":
       return status.downloaded
         ? `Redline ${status.version} is ready. Restart to install it.`

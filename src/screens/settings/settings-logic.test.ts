@@ -33,9 +33,9 @@ describe("cacheGaugePercent", () => {
 describe("describeLauncherUpdate", () => {
   it("says what the check found", () => {
     expect(describeLauncherUpdate(null, "0.2.0")).toBe("Redline 0.2.0.");
-    expect(describeLauncherUpdate({ state: "upToDate" }, "0.2.0")).toContain("up to date");
+    expect(describeLauncherUpdate({ state: "upToDate" }, "0.2.0")).toContain("No updates at this time");
     expect(describeLauncherUpdate({ state: "unavailable", reason: "x" }, "0.2.0")).toContain(
-      "can't be checked",
+      "No updates at this time",
     );
     expect(
       describeLauncherUpdate(
