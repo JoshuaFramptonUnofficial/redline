@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { InstallProgressEvent, InstalledModInfo } from "@/bridge/types";
+import type {
+  GameFolderDetection,
+  InstallProgressEvent,
+  InstalledModInfo,
+} from "@/bridge/types";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import {
+  buildGameFolderFindings,
   buildInstalledModEntries,
   countWaitingUpdates,
   createLocalListingFallback,
@@ -12,6 +17,7 @@ import {
   LOCAL_MOD_PICTURE,
   resolveInstalledUpdate,
   resolvePackInstalledState,
+  usesModFileDescription,
 } from "./my-mods-logic";
 
 function makeVersion(overrides: Partial<CatalogueVersion> = {}): CatalogueVersion {
@@ -781,5 +787,89 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(hasEnabledMarkedMod(disabledMarked, allListings, 27181)).toBe(false);
     expect(hasEnabledMarkedMod(enabledWorking, allListings, 27181)).toBe(false);
     expect(hasEnabledMarkedMod(enabledMarked, allListings, null)).toBe(false);
+  });
+});
+
+describe("an unlisted mod's own description", () => {
+  const withText = makeInstalled({
+    id: "local.santa",
+    displayName: "Santa Tripod",
+    description: "  Santa hat and sleigh bells.  ",
+  });
+
+  it("is shown as the page text, and the page says it is from the mod file", () => {
+    const listing = createLocalListingFallback(withText);
+    expect(listing.description).toBe("Santa hat and sleigh bells.");
+    expect(usesModFileDescription(withText)).toBe(true);
+    expect(usesModFileDescription(withText, null)).toBe(true);
+  });
+
+  it("keeps the plain sentence when the file has no description", () => {
+    for (const description of [undefined, "", "   "]) {
+      const bare = makeInstalled({ id: "local.bare", description });
+      expect(createLocalListingFallback(bare).description).toBe(
+        "Installed locally on this PC. Not listed in the catalogue.",
+      );
+      expect(usesModFileDescription(bare)).toBe(false);
+    }
+  });
+
+  it("never replaces store text when a catalogue listing matched", () => {
+    const matched = makeListing({ description: "Store text." });
+    expect(createLocalListingFallback(withText, matched).description).toBe("Store text.");
+    expect(usesModFileDescription(withText, matched)).toBe(false);
+  });
+});
+
+describe("buildGameFolderFindings", () => {
+  const overlayA = makeListing({ id: "a.overlay", kind: "overlay", title: "Zeta Loader", creator: "Z" });
+  const overlayB = makeListing({ id: "b.overlay", kind: "overlay", title: "alpha shaders", creator: "A" });
+  const plainMod = makeListing({ id: "c.mod", kind: "mod", title: "Not an overlay" });
+  const listings = [overlayA, overlayB, plainMod];
+
+  it("names each match from the catalogue, A to Z, and keeps the leftovers", () => {
+    const detection: GameFolderDetection = {
+      matches: [
+        { listingId: "a.overlay", fileCount: 12 },
+        { listingId: "b.overlay", fileCount: 3 },
+      ],
+      others: [
+        { id: "mods", label: "Other files in the Mods folder" },
+        { id: "dxgi-dll", label: "dxgi.dll" },
+      ],
+    };
+    const found = buildGameFolderFindings(detection, listings, new Set());
+    expect(found.matches).toEqual([
+      { listingId: "b.overlay", title: "alpha shaders", creator: "A", fileCount: 3 },
+      { listingId: "a.overlay", title: "Zeta Loader", creator: "Z", fileCount: 12 },
+    ]);
+    expect(found.others.map((item) => item.id)).toEqual(["mods", "dxgi-dll"]);
+  });
+
+  it("drops unknown listings, non-overlays, installed overlays and repeats", () => {
+    const detection: GameFolderDetection = {
+      matches: [
+        { listingId: "ghost.overlay", fileCount: 1 },
+        { listingId: "c.mod", fileCount: 1 },
+        { listingId: "a.overlay", fileCount: 2 },
+        { listingId: "a.overlay", fileCount: 2 },
+        { listingId: "b.overlay", fileCount: 2 },
+      ],
+      others: [
+        { id: "mods", label: "x" },
+        { id: "mods", label: "x" },
+      ],
+    };
+    const found = buildGameFolderFindings(detection, listings, new Set(["b.overlay"]));
+    expect(found.matches.map((item) => item.listingId)).toEqual(["a.overlay"]);
+    expect(found.others).toHaveLength(1);
+  });
+
+  it("is empty when nothing was run", () => {
+    expect(buildGameFolderFindings(null, listings, new Set())).toEqual({ matches: [], others: [] });
+    expect(buildGameFolderFindings(undefined, listings, new Set())).toEqual({
+      matches: [],
+      others: [],
+    });
   });
 });

@@ -69,6 +69,10 @@ pub struct ModManifest {
     pub version: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: String,
+    /// The creator's own blurb, written by the SDK as `description`. Already cleaned by
+    /// [`sanitize_mod_description`] when read through the functions in this module.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub slot: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -79,6 +83,56 @@ pub struct ModManifest {
     pub bundle_sha256: String,
     #[serde(default, deserialize_with = "deserialize_optional_game_build")]
     pub game_build: Option<u64>,
+}
+
+/// Longest description kept from a mod file, in characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 2000;
+
+/// Turns the free text a mod file carries as its description into plain, safe text: control
+/// characters are dropped (a line break stays a line break, a tab becomes a space), text
+/// direction overrides and zero-width characters are dropped, runs of blank lines shrink to
+/// one, the ends are trimmed, and it is cut to [`MAX_DESCRIPTION_CHARS`] characters. The
+/// interface shows it as text only, never as HTML.
+pub fn sanitize_mod_description(raw: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut newlines_in_a_row = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let kept = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    continue;
+                }
+                Some('\n')
+            }
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            // Text-direction overrides and isolates, zero-width characters, byte-order mark.
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => None,
+            c => Some(c),
+        };
+        let Some(kept) = kept else { continue };
+        if kept == '\n' {
+            newlines_in_a_row += 1;
+            if newlines_in_a_row > 2 {
+                continue;
+            }
+        } else {
+            newlines_in_a_row = 0;
+        }
+        if count >= MAX_DESCRIPTION_CHARS {
+            break;
+        }
+        out.push(kept);
+        count += 1;
+    }
+    out.trim().to_string()
 }
 
 /// One valid mod entry discovered on disk inside a `Mods` folder.
@@ -128,8 +182,9 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModManifest, String> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| "mod.json is not valid UTF-8.".to_string())?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let manifest: ModManifest = serde_json::from_str(trimmed)
+    let mut manifest: ModManifest = serde_json::from_str(trimmed)
         .map_err(|error| format!("mod.json could not be parsed: {error}"))?;
+    manifest.description = sanitize_mod_description(&manifest.description);
     if !is_valid_mod_id(&manifest.id) {
         return Err("mod.json contains an invalid mod id.".to_string());
     }
@@ -386,4 +441,65 @@ pub fn mods_dir_for(data_dir: &Path) -> PathBuf {
 /// Returns `<data_dir>/WotWMods/profile.json`.
 pub fn profile_path_for(data_dir: &Path) -> PathBuf {
     data_dir.join("WotWMods").join("profile.json")
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+
+    #[test]
+    fn description_is_plain_capped_and_free_of_control_characters() {
+        assert_eq!(
+            sanitize_mod_description("  Santa hat.\r\nLights on his legs.\u{7}\u{0}\ttab  "),
+            "Santa hat.\nLights on his legs. tab"
+        );
+        assert_eq!(sanitize_mod_description("a\n\n\n\n\nb"), "a\n\nb");
+        assert_eq!(
+            sanitize_mod_description("safe\u{202E}evil\u{200B}\u{FEFF}"),
+            "safeevil"
+        );
+        // Markup is not touched: it is only ever shown as text.
+        assert_eq!(
+            sanitize_mod_description("<b>bold</b> & <script>x</script>"),
+            "<b>bold</b> & <script>x</script>"
+        );
+        let long = "x".repeat(MAX_DESCRIPTION_CHARS + 500);
+        assert_eq!(
+            sanitize_mod_description(&long).chars().count(),
+            MAX_DESCRIPTION_CHARS
+        );
+        let wide = "\u{1F600}".repeat(MAX_DESCRIPTION_CHARS + 1);
+        assert_eq!(
+            sanitize_mod_description(&wide).chars().count(),
+            MAX_DESCRIPTION_CHARS
+        );
+        assert_eq!(sanitize_mod_description(""), "");
+    }
+
+    #[test]
+    fn manifest_reads_the_description_the_sdk_writes() {
+        let json = br#"{"formatVersion":1,"id":"ztmy-s.jeffy-christmas","displayName":"Jeffy Christmas","version":"1.0.0","description":"Christmas special.","author":"Ztmy","slot":"tripod","gameBuild":""}"#;
+        let manifest = parse_manifest_bytes(json).expect("parse");
+        assert_eq!(manifest.description, "Christmas special.");
+
+        let without = br#"{"id":"ztmy-s.jeffy-christmas"}"#;
+        assert_eq!(
+            parse_manifest_bytes(without).expect("parse").description,
+            ""
+        );
+
+        let null_description = br#"{"id":"ztmy-s.jeffy-christmas","description":null}"#;
+        assert_eq!(
+            parse_manifest_bytes(null_description)
+                .expect("parse")
+                .description,
+            ""
+        );
+
+        let hostile = br#"{"id":"ztmy-s.jeffy-christmas","description":"ok\u0007\u0000 text"}"#;
+        assert_eq!(
+            parse_manifest_bytes(hostile).expect("parse").description,
+            "ok text"
+        );
+    }
 }

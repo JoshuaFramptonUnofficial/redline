@@ -544,3 +544,83 @@ fn master_chain_rejects_expired_overlong_mismatched_and_tampered_certs() {
         Err(CatalogueError::BadSignature)
     ));
 }
+
+fn overlay_payload_with_signature(signature_json: &str) -> String {
+    format!(
+        r#"{{"schemaVersion":1,"generatedAt":"2026-12-13T12:00:00Z","number":7,"status":[],"news":[],"builds":[],"listings":[{{"id":"slythixx.melonloader","kind":"overlay","category":"Frameworks","title":"MelonLoader","creator":"A creator","description":"Mod loader.","coOwners":[],"screenshots":[],"parts":[],"addons":[],"donationLink":null,"brokenForBuilds":[],"versions":[{{"version":"0.6.6","gameBuild":28593306,"date":"2025-12-01","notes":"","bundleSha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","sizeBytes":100,"fileUrl":"https://redline.example/ml.zip","fallbackUrl":null,"pulled":null,"notWorkingOn":[]{signature_json}}}]}}]}}"#
+    )
+}
+
+#[test]
+fn an_overlay_version_with_signature_paths_is_accepted_and_round_trips() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let payload_text = overlay_payload_with_signature(
+        r#","signaturePaths":["version.dll","melonloader/dependencies/core.dll"]"#,
+    );
+    let envelope = signed_envelope(&signing, &payload_text, "dev");
+
+    let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(
+        catalogue.listings[0].versions[0].signature_paths,
+        Some(vec![
+            "version.dll".to_string(),
+            "melonloader/dependencies/core.dll".to_string()
+        ])
+    );
+    let payload_value: serde_json::Value = serde_json::from_str(&payload_text).unwrap();
+    assert_eq!(serde_json::to_value(&catalogue).unwrap(), payload_value);
+}
+
+#[test]
+fn a_catalogue_without_signature_paths_still_validates() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    for payload_text in [full_payload_text(), overlay_payload_with_signature("")] {
+        let envelope = signed_envelope(&signing, &payload_text, "dev");
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        for listing in &catalogue.listings {
+            for version in &listing.versions {
+                assert_eq!(version.signature_paths, None);
+            }
+        }
+        // Nothing is written back for a missing field.
+        let payload_value: serde_json::Value = serde_json::from_str(&payload_text).unwrap();
+        assert_eq!(serde_json::to_value(&catalogue).unwrap(), payload_value);
+    }
+}
+
+#[test]
+fn signature_paths_over_the_limits_are_malformed() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let too_many: Vec<String> = (0..65).map(|n| format!("\"f{n}.dll\"")).collect();
+    let too_long = format!("\"{}\"", "x".repeat(261));
+    let cases = [
+        format!(r#","signaturePaths":[{}]"#, too_many.join(",")),
+        format!(r#","signaturePaths":[{too_long}]"#),
+        r#","signaturePaths":["Upper.dll"]"#.to_string(),
+        r#","signaturePaths":["a\\b.dll"]"#.to_string(),
+        r#","signaturePaths":["../escape.dll"]"#.to_string(),
+        r#","signaturePaths":["/abs.dll"]"#.to_string(),
+        r#","signaturePaths":["a//b.dll"]"#.to_string(),
+        r#","signaturePaths":["c:/x.dll"]"#.to_string(),
+        r#","signaturePaths":["dir/"]"#.to_string(),
+        r#","signaturePaths":[""]"#.to_string(),
+    ];
+    for signature_json in cases {
+        let payload_text = overlay_payload_with_signature(&signature_json);
+        let envelope = signed_envelope(&signing, &payload_text, "dev");
+        let error = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap_err();
+        assert!(
+            matches!(error, CatalogueError::Malformed(_)),
+            "{signature_json:.60} should be malformed, got {error:?}"
+        );
+    }
+
+    let sixty_four: Vec<String> = (0..64).map(|n| format!("\"f{n}.dll\"")).collect();
+    let payload_text =
+        overlay_payload_with_signature(&format!(r#","signaturePaths":[{}]"#, sixty_four.join(",")));
+    let envelope = signed_envelope(&signing, &payload_text, "dev");
+    assert!(parse_and_verify(envelope.as_bytes(), &trusted, None).is_ok());
+}

@@ -1,4 +1,9 @@
-import type { InstallProgressEvent, InstalledModInfo } from "@/bridge/types";
+import type {
+  GameFolderDetection,
+  InstallProgressEvent,
+  InstalledModInfo,
+  OtherGameFolderItem,
+} from "@/bridge/types";
 import type { CatalogueListing, CatalogueVersion, ListingKind } from "@/catalogue/types";
 import {
   resolveListingAvailability,
@@ -586,6 +591,23 @@ export function countWaitingUpdates(
   return count;
 }
 
+/** The description the mod file itself carries (plain text, already cleaned in Rust), or "". */
+function modFileDescription(mod: InstalledModInfo): string {
+  return mod.description?.trim() ?? "";
+}
+
+/**
+ * True when the text shown for a local mod comes from its own file rather than from the
+ * store: no catalogue listing matched it, and the file has a description. The page then
+ * labels it "From the mod file".
+ */
+export function usesModFileDescription(
+  mod: InstalledModInfo,
+  matchedListing?: CatalogueListing | null,
+): boolean {
+  return !matchedListing && modFileDescription(mod).length > 0;
+}
+
 /**
  * Synthesizes a read-only `CatalogueListing` for a local mod not found in the catalogue,
  * so opening it from My Mods still opens a full Mod Page (Rule 6, F5).
@@ -606,7 +628,8 @@ export function createLocalListingFallback(
     creator,
     description:
       matchedListing?.description ??
-      "Installed locally on this PC. Not listed in the catalogue.",
+      (modFileDescription(mod) ||
+        "Installed locally on this PC. Not listed in the catalogue."),
     coOwners: matchedListing?.coOwners ?? [],
     screenshots: matchedListing?.screenshots ?? [],
     parts: [],
@@ -630,4 +653,58 @@ export function createLocalListingFallback(
         ]
       : [],
   };
+}
+
+export interface DetectedOverlayEntry {
+  listingId: string;
+  title: string;
+  creator: string;
+  fileCount: number;
+}
+
+export interface GameFolderFindings {
+  /** Overlays found in the game folder that a catalogue listing explains, A to Z. */
+  matches: DetectedOverlayEntry[];
+  /** Well-known overlay leftovers nothing explains, in the order Rust listed them. */
+  others: OtherGameFolderItem[];
+}
+
+/**
+ * Turns what Rust found in the game folder (ids only) into rows: the title and creator come
+ * from the signed catalogue. A match whose listing is unknown, is not an overlay, or is already
+ * installed through Redline is left out, and so is a repeated id.
+ */
+export function buildGameFolderFindings(
+  detection: GameFolderDetection | null | undefined,
+  listings: readonly CatalogueListing[],
+  installedIds: ReadonlySet<string>,
+): GameFolderFindings {
+  if (!detection) return { matches: [], others: [] };
+  const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
+  const seen = new Set<string>();
+  const matches: DetectedOverlayEntry[] = [];
+  for (const found of detection.matches) {
+    if (seen.has(found.listingId) || installedIds.has(found.listingId)) continue;
+    const listing = byId.get(found.listingId);
+    if (!listing || listing.kind !== "overlay") continue;
+    seen.add(found.listingId);
+    matches.push({
+      listingId: listing.id,
+      title: listing.title,
+      creator: listing.creator,
+      fileCount: found.fileCount,
+    });
+  }
+  matches.sort((a, b) => {
+    const titleDiff = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    return titleDiff !== 0 ? titleDiff : a.listingId.localeCompare(b.listingId);
+  });
+
+  const otherIds = new Set<string>();
+  const others = detection.others.filter((item) => {
+    if (otherIds.has(item.id)) return false;
+    otherIds.add(item.id);
+    return true;
+  });
+  return { matches, others };
 }

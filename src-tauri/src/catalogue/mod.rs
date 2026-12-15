@@ -39,6 +39,12 @@ pub const CACHE_FILE_NAME: &str = "catalogue.json";
 /// Upper limit on a cached `catalogue.json` file (16 MiB).
 pub const MAX_CATALOGUE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Most `signaturePaths` one overlay version may carry.
+pub const MAX_SIGNATURE_PATHS: usize = 64;
+
+/// Longest single signature path, in characters.
+pub const MAX_SIGNATURE_PATH_LENGTH: usize = 260;
+
 /// Standard base64 with mandatory padding, the way the server writes signatures.
 pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -244,6 +250,11 @@ pub struct Version {
     /// Only a tool has this; it is left out entirely for mods and packs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_file: Option<String>,
+    /// Only an overlay version can have this, and only when the server knew its file list:
+    /// up to [`MAX_SIGNATURE_PATHS`] lower-case relative paths that characterise the overlay.
+    /// Absent means "no signature", so an older catalogue still reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_paths: Option<Vec<String>>,
 }
 
 /// Why a released file was pulled from the list.
@@ -339,7 +350,49 @@ fn verify_payload_signature_and_parse(
         });
     }
 
+    validate_signature_paths(&catalogue)?;
+
     Ok(catalogue)
+}
+
+/// `true` when `path` is a normalised signature path: relative, forward slashes only, lower
+/// case, no empty, `.` or `..` segment, no colon, no control character, at most
+/// [`MAX_SIGNATURE_PATH_LENGTH`] characters (the same rule the server and the interface use).
+pub fn is_valid_signature_path(path: &str) -> bool {
+    if path.is_empty() || path.chars().count() > MAX_SIGNATURE_PATH_LENGTH {
+        return false;
+    }
+    if path.chars().any(|ch| {
+        ch.is_control() || ch == '\\' || ch == ':' || ch.to_lowercase().ne(std::iter::once(ch))
+    }) {
+        return false;
+    }
+    path.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Refuses a catalogue whose overlay signatures break the limits, naming the first one.
+fn validate_signature_paths(catalogue: &Catalogue) -> Result<(), CatalogueError> {
+    for listing in &catalogue.listings {
+        for version in &listing.versions {
+            let Some(paths) = version.signature_paths.as_ref() else {
+                continue;
+            };
+            if paths.len() > MAX_SIGNATURE_PATHS {
+                return Err(CatalogueError::Malformed(format!(
+                    "{}@{}: signaturePaths has more than {MAX_SIGNATURE_PATHS} entries",
+                    listing.id, version.version
+                )));
+            }
+            if let Some(bad) = paths.iter().find(|path| !is_valid_signature_path(path)) {
+                return Err(CatalogueError::Malformed(format!(
+                    "{}@{}: signaturePaths holds a path that is not a lower-case relative path: {bad:?}",
+                    listing.id, version.version
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check a `catalogue.json` file and read it, in that order.

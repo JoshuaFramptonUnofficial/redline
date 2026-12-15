@@ -466,6 +466,49 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     expect([empty.tools, empty.overlays]).toEqual([[], []]);
   });
 
+  it("finds a signed overlay in the game folder, links it, then no longer reports it", async () => {
+    const payload = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-13T12:00:00Z",
+      number: 1,
+      status: [],
+      news: [],
+      builds: [],
+      listings: [
+        listing("with-signature", "overlay", { signaturePaths: ["version.dll", "melonloader/a.dll"] }),
+        listing("without-signature", "overlay"),
+        listing("a-tool", "tool"),
+      ],
+    };
+    const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+
+    expect(await bridge.mods.detectGameFolderOverlays()).toEqual({
+      matches: [{ listingId: "with-signature", fileCount: 2 }],
+      others: [],
+    });
+
+    const unknown = await bridge.mods.adoptDetectedOverlay("without-signature");
+    expect(unknown.outcome).toBe("error");
+
+    const linked = await bridge.mods.adoptDetectedOverlay("with-signature");
+    expect(linked.outcome).toBe("ok");
+    const snapshot = await bridge.mods.list();
+    expect(snapshot.overlays.map((item) => [item.id, item.enabled, item.version])).toEqual([
+      ["with-signature", true, "unknown"],
+    ]);
+    expect((await bridge.mods.detectGameFolderOverlays()).matches).toEqual([]);
+
+    // Like any overlay it can then be switched off and removed.
+    expect((await bridge.mods.setOverlayEnabled("with-signature", false)).outcome).toBe("ok");
+    await bridge.mods.removeOverlay("with-signature");
+    expect((await bridge.mods.list()).overlays).toEqual([]);
+  });
+
+  it("finds nothing in a catalogue that has no signatures", async () => {
+    const bridge = bridgeWithExtras();
+    expect(await bridge.mods.detectGameFolderOverlays()).toEqual({ matches: [], others: [] });
+  });
+
   it("refuses a listing of the wrong kind", async () => {
     const bridge = bridgeWithExtras();
     const result = await bridge.mods.installTool("an-overlay", null, "scan");

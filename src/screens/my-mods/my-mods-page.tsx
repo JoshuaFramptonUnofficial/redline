@@ -1,20 +1,24 @@
 import { useMemo, useState } from "react";
 import {
   Folder,
+  FolderCheck,
   LayoutGrid,
   LayoutList,
   MessageSquarePlus,
   RefreshCw,
+  Link2,
   Search,
   TriangleAlert,
 } from "lucide-react";
 import type {
+  GameFolderDetection,
   InstallProgressEvent,
   InstalledModsSnapshot,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
+  Button,
   IconButton,
   Segmented,
   TextField,
@@ -23,6 +27,7 @@ import {
 import { Tile, TileGrid, TileList, TileRow } from "@/parts/tile";
 import type { BrowseViewMode } from "@/screens/browse/catalogue-logic";
 import {
+  buildGameFolderFindings,
   buildInstalledModEntries,
   filterInstalledMods,
   LOCAL_MOD_PICTURE,
@@ -51,6 +56,13 @@ export interface MyModsPageProps {
   onRefresh?: () => void;
   refreshing?: boolean;
   onBrowse: () => void;
+  /** What a read-only look at the game folder found (overlays put there by hand), if run yet. */
+  findings?: GameFolderDetection | null;
+  /** The listing id being linked right now, if any. */
+  linkingId?: string | null;
+  /** One short line after a link did not go through. */
+  linkMessage?: string | null;
+  onLinkDetected?: (listingId: string) => void;
 }
 
 export function MyModsPage({
@@ -71,6 +83,10 @@ export function MyModsPage({
   onRefresh,
   refreshing = false,
   onBrowse,
+  findings = null,
+  linkingId = null,
+  linkMessage = null,
+  onLinkDetected,
 }: MyModsPageProps) {
   const [search, setSearch] = useState("");
 
@@ -89,6 +105,19 @@ export function MyModsPage({
   const filteredEntries = useMemo(
     () => filterInstalledMods(entries, search),
     [entries, search],
+  );
+
+  const folderFindings = useMemo(
+    () =>
+      buildGameFolderFindings(
+        findings,
+        listings,
+        new Set([
+          ...(snapshot?.overlays ?? []).map((overlay) => overlay.id),
+          ...(snapshot?.mods ?? []).map((mod) => mod.id),
+        ]),
+      ),
+    [findings, listings, snapshot],
   );
 
   if (snapshot === null) {
@@ -172,6 +201,63 @@ export function MyModsPage({
             {snapshot.duplicateIds.join(", ")}
           </span>
         </div>
+      )}
+
+      {folderFindings.matches.length > 0 && (
+        <section
+          aria-label="Found in your game folder"
+          className="flex flex-col gap-3 rounded-lg border border-line bg-raised px-4 py-3"
+        >
+          <h3 className="text-body text-text">Found in your game folder</h3>
+          <ul className="flex flex-col gap-2">
+            {folderFindings.matches.map((found) => (
+              <li
+                key={found.listingId}
+                className="flex flex-wrap items-center justify-between gap-3"
+              >
+                <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="min-w-0 truncate text-body text-text">{found.title}</span>
+                  <span className="shrink-0 text-small text-second">{found.creator}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line px-2 py-0.5 text-small text-second">
+                    <FolderCheck className="size-3.5" aria-hidden="true" />
+                    In your game folder
+                  </span>
+                </span>
+                <Button
+                  variant="plain"
+                  icon={Link2}
+                  disabled={snapshot.gameRunning || linkingId !== null || !onLinkDetected}
+                  onClick={() => onLinkDetected?.(found.listingId)}
+                >
+                  {linkingId === found.listingId ? "Linking" : "Link to Redline"}
+                </Button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-small text-second">
+            {snapshot.gameRunning
+              ? "Close the game to link these."
+              : "Linking lets you turn these off, update or remove them here. Redline keeps a copy and leaves your files as they are."}
+          </p>
+          {linkMessage && (
+            <p role="alert" className="text-small text-text">
+              {linkMessage}
+            </p>
+          )}
+        </section>
+      )}
+
+      {folderFindings.others.length > 0 && (
+        <section aria-label="Other files" className="flex flex-col gap-1.5">
+          <h3 className="text-small text-second">Other files in your game folder</h3>
+          <ul className="flex flex-wrap gap-x-4 gap-y-1">
+            {folderFindings.others.map((item) => (
+              <li key={item.id} className="text-small text-second">
+                {item.label}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {entries.length === 0 ? (

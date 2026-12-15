@@ -2109,6 +2109,86 @@ fn open_overlay_folder(app: tauri::AppHandle) -> Result<(), String> {
     mods::open_game_folder_in_explorer(&saved)
 }
 
+/// Looks (read only) for catalogue overlays someone dropped into the game folder by hand,
+/// and for well-known overlay leftovers nothing explains. Answers with listing ids and fixed
+/// labels only, never a path (F13). Not being able to read the mods list or the game folder
+/// is an empty answer.
+#[tauri::command]
+async fn detect_game_folder_overlays(
+    app: tauri::AppHandle,
+) -> Result<mods::detect::GameFolderDetection, String> {
+    let dir = state_dir(&app)?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let Ok(catalogue) = load_verified_catalogue(&dir) else {
+        return Ok(mods::detect::GameFolderDetection::default());
+    };
+    let worker_dir = dir.clone();
+    let detection = tokio::task::spawn_blocking(move || {
+        mods::detect::detect_overlays_in_dirs(&overlays_root, &worker_dir, &catalogue)
+    })
+    .await
+    .map_err(|error| format!("Could not look in the game folder: {error}"))?;
+    logging::log_event(
+        &dir,
+        "detect_overlays",
+        &[
+            ("matches", &detection.matches.len().to_string()),
+            ("others", &detection.others.len().to_string()),
+        ],
+    );
+    Ok(detection)
+}
+
+/// Takes over an overlay found in the game folder so it behaves like any Redline overlay
+/// (switch off, remove, update). Copies its files, never moves them. Needs the game closed.
+#[tauri::command]
+async fn adopt_detected_overlay(
+    listing_id: String,
+    app: tauri::AppHandle,
+) -> Result<mods::OverlayActionResult, String> {
+    if !catalogue::is_valid_mod_id(&listing_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let catalogue = load_verified_catalogue(&dir)?;
+    let game_running = mods::process::is_game_running();
+    let worker_dir = dir.clone();
+    let worker_id = listing_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        mods::adopt_detected_overlay_in_dirs(
+            &data_dir,
+            &overlays_root,
+            &worker_dir,
+            &catalogue,
+            &worker_id,
+            game_running,
+        )
+    })
+    .await
+    .map_err(|error| format!("Could not link the overlay: {error}"))??;
+
+    let fields = [("overlay", listing_id.as_str())];
+    match &res {
+        mods::OverlayActionResult::Ok { .. } => {
+            logging::log_event(&dir, "adopt_overlay", &[fields[0], ("outcome", "ok")])
+        }
+        mods::OverlayActionResult::GameRunning { .. } => logging::log_event(
+            &dir,
+            "adopt_overlay",
+            &[fields[0], ("outcome", "game_running")],
+        ),
+        mods::OverlayActionResult::Conflict { .. } => {
+            logging::log_event(&dir, "adopt_overlay", &[fields[0], ("outcome", "conflict")])
+        }
+        mods::OverlayActionResult::Error { reason, .. } => {
+            logging::log_error(&dir, "adopt_overlay", &fields, reason);
+        }
+    }
+    Ok(res)
+}
+
 /// Asks Windows (UAC) to add a Defender exclusion for a Tool's folder or the game folder
 /// (F14). The interface names only the kind and a tool id; Rust derives the path. A declined
 /// prompt is `uacCancelled`, never success.
@@ -2307,6 +2387,8 @@ pub fn run() {
         set_overlay_enabled,
         remove_overlay,
         open_overlay_folder,
+        detect_game_folder_overlays,
+        adopt_detected_overlay,
         add_defender_exception
     ]);
 
@@ -2372,6 +2454,8 @@ pub fn run() {
         set_overlay_enabled,
         remove_overlay,
         open_overlay_folder,
+        detect_game_folder_overlays,
+        adopt_detected_overlay,
         add_defender_exception
     ]);
 

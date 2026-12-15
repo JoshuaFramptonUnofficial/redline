@@ -111,6 +111,7 @@ fn manifest(id: &str, format_version: u32, slot: &str, content_profile_id: &str)
         display_name: format!("Display {id}"),
         version: "1.0.0".to_string(),
         author: "Tester".to_string(),
+        description: String::new(),
         slot: slot.to_string(),
         content_profile_id: content_profile_id.to_string(),
         unity_version: "2022.3.0f1".to_string(),
@@ -761,6 +762,7 @@ fn installer_happy_path_replaces_custom_name_stays_off_and_saves_scan_record() {
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
 
@@ -873,6 +875,7 @@ fn installer_falls_back_when_primary_returns_500() {
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
 
@@ -945,6 +948,7 @@ fn installer_rejects_wrong_size_wrong_sha_and_manifest_id_mismatch_and_deletes_t
                 pulled: None,
                 not_working_on: Vec::new(),
                 start_file: None,
+                signature_paths: None,
             },
         );
         let outcome = run_async(install_mod_into_dirs(
@@ -1003,6 +1007,7 @@ fn installer_rejects_wrong_size_wrong_sha_and_manifest_id_mismatch_and_deletes_t
                 pulled: None,
                 not_working_on: Vec::new(),
                 start_file: None,
+                signature_paths: None,
             },
         );
         let outcome = run_async(install_mod_into_dirs(
@@ -1064,6 +1069,7 @@ fn installer_rejects_wrong_size_wrong_sha_and_manifest_id_mismatch_and_deletes_t
                 pulled: None,
                 not_working_on: Vec::new(),
                 start_file: None,
+                signature_paths: None,
             },
         );
         let outcome = run_async(install_mod_into_dirs(
@@ -1123,6 +1129,7 @@ fn installer_prechecks_refuse_never_install_newer_build_stale_catalogue_and_runn
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let blocked_out = run_async(install_mod_into_dirs(
@@ -1162,6 +1169,7 @@ fn installer_prechecks_refuse_never_install_newer_build_stale_catalogue_and_runn
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let newer_out = run_async(install_mod_into_dirs(
@@ -1201,6 +1209,7 @@ fn installer_prechecks_refuse_never_install_newer_build_stale_catalogue_and_runn
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let stale_out = run_async(install_mod_into_dirs(
@@ -1240,6 +1249,7 @@ fn installer_prechecks_refuse_never_install_newer_build_stale_catalogue_and_runn
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let running_out = run_async(install_mod_into_dirs(
@@ -1298,6 +1308,7 @@ fn installer_defender_threat_deletes_temp_and_unavailable_installs_without_shiel
                 pulled: None,
                 not_working_on: Vec::new(),
                 start_file: None,
+                signature_paths: None,
             },
         );
         let outcome = run_async(install_mod_into_dirs(
@@ -1355,6 +1366,7 @@ fn installer_defender_threat_deletes_temp_and_unavailable_installs_without_shiel
                 pulled: None,
                 not_working_on: Vec::new(),
                 start_file: None,
+                signature_paths: None,
             },
         );
         let outcome = run_async(install_mod_into_dirs(
@@ -1495,6 +1507,7 @@ fn bridge_types_serialize_matching_typescript_contract() {
             display_name: "Test Mod".to_string(),
             version: "1.0.0".to_string(),
             author: "Tester".to_string(),
+            description: String::new(),
             slot: "tripod".to_string(),
             enabled: true,
             scanned: true,
@@ -1642,6 +1655,7 @@ fn installer_cancels_in_progress_download_and_cleans_temp_file() {
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
 
@@ -1740,6 +1754,7 @@ fn update_of_enabled_mod_keeps_it_enabled_and_restores_once_after_reimport_drop(
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let clean_scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
@@ -1793,6 +1808,7 @@ fn update_of_enabled_mod_keeps_it_enabled_and_restores_once_after_reimport_drop(
             pulled: None,
             not_working_on: Vec::new(),
             start_file: None,
+            signature_paths: None,
         },
     );
     let updated = run_async(install_mod_into_dirs(
@@ -2248,6 +2264,7 @@ fn install_pack_installs_required_and_optional_skips_up_to_date_and_preserves_en
                     pulled: None,
                     not_working_on: Vec::new(),
                     start_file: None,
+                    signature_paths: None,
                 },
             ),
             mod_listing(
@@ -2264,6 +2281,7 @@ fn install_pack_installs_required_and_optional_skips_up_to_date_and_preserves_en
                     pulled: None,
                     not_working_on: Vec::new(),
                     start_file: None,
+                    signature_paths: None,
                 },
             ),
             mod_listing(
@@ -2280,6 +2298,7 @@ fn install_pack_installs_required_and_optional_skips_up_to_date_and_preserves_en
                     pulled: None,
                     not_working_on: Vec::new(),
                     start_file: None,
+                    signature_paths: None,
                 },
             ),
         ],
@@ -2400,6 +2419,7 @@ fn install_pack_rejects_unknown_or_missing_required_parts_and_cancels_cleanly() 
                     pulled: None,
                     not_working_on: Vec::new(),
                     start_file: None,
+                    signature_paths: None,
                 },
             ),
             mod_listing(
@@ -2416,6 +2436,7 @@ fn install_pack_rejects_unknown_or_missing_required_parts_and_cancels_cleanly() 
                     pulled: None,
                     not_working_on: Vec::new(),
                     start_file: None,
+                    signature_paths: None,
                 },
             ),
         ],

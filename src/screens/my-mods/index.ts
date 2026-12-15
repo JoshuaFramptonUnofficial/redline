@@ -1,4 +1,5 @@
 export {
+  buildGameFolderFindings,
   buildInstalledModEntries,
   countWaitingUpdates,
   createLocalListingFallback,
@@ -10,7 +11,10 @@ export {
   resolveInstalledUpdate,
   resolveInstalledVersionMarks,
   resolvePackInstalledState,
+  usesModFileDescription,
   type BuildInstalledModEntriesOptions,
+  type DetectedOverlayEntry,
+  type GameFolderFindings,
   type InstalledModEntry,
   type InstalledUpdateStatus,
   type InstalledVersionMarks,

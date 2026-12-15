@@ -192,13 +192,39 @@ pub fn validate_download_url(raw: &str, allow_github_fallback: bool) -> Result<u
     Err("Download host is not approved.".to_string())
 }
 
+/// Developer builds only: archives that the catalogue places on `files.wotwmods.download` are
+/// fetched from the local backend's `/dev-downloads/` instead, because the real file host does
+/// not exist yet. Release builds return the address unchanged.
+#[cfg(dev)]
+fn dev_download_address(parsed: url::Url) -> url::Url {
+    if parsed.host_str() == Some(PRIMARY_HOST) && parsed.path().starts_with("/mods/") {
+        let (base, _) = crate::catalogue::fetch::resolve_runtime_api();
+        let local = format!(
+            "{}/dev-downloads{}",
+            base.trim_end_matches('/'),
+            parsed.path()
+        );
+        if let Ok(rewritten) = url::Url::parse(&local) {
+            return rewritten;
+        }
+    }
+    parsed
+}
+
+#[cfg(not(dev))]
+fn dev_download_address(parsed: url::Url) -> url::Url {
+    parsed
+}
+
 fn validate_url_with_policy(
     raw: &str,
     allow_github_fallback: bool,
     policy: HostPolicy,
 ) -> Result<url::Url, String> {
     match policy {
-        HostPolicy::Strict => validate_download_url(raw, allow_github_fallback),
+        HostPolicy::Strict => {
+            validate_download_url(raw, allow_github_fallback).map(dev_download_address)
+        }
         #[cfg(test)]
         HostPolicy::LoopbackOnly => {
             let parsed =

@@ -9,6 +9,9 @@ const LISTING_KINDS = ["mod", "pack", "tool", "overlay"] as const;
 const STATUS_LEVELS = ["info", "warning", "critical"] as const;
 const PULLED_REASONS = ["unsafe", "removed"] as const;
 const MAX_SCREENSHOTS = 8;
+// Overlay signature paths (same limits as the Rust validator and the server).
+const MAX_SIGNATURE_PATHS = 64;
+const MAX_SIGNATURE_PATH_LENGTH = 260;
 
 export function validateCatalogue(value: unknown): Catalogue {
   const catalogue = asObject(value, "catalogue");
@@ -109,6 +112,38 @@ function asVersion(value: unknown, path: string): void {
   if (version.startFile !== undefined) {
     asStringOrNull(version.startFile, `${path}.startFile`);
   }
+  // Optional: only an overlay version can have it; absence means "no signature".
+  if (version.signaturePaths !== undefined) {
+    asSignaturePaths(version.signaturePaths, `${path}.signaturePaths`);
+  }
+}
+
+function asSignaturePaths(value: unknown, path: string): void {
+  const items = asStringArray(value, path);
+  if (items.length > MAX_SIGNATURE_PATHS) {
+    fail(path, `at most ${MAX_SIGNATURE_PATHS} paths`);
+  }
+  items.forEach((item, index) => {
+    if (!isNormalisedSignaturePath(item as string)) {
+      fail(`${path}[${index}]`, "a lower-case relative path with forward slashes");
+    }
+  });
+}
+
+/**
+ * A signature path is relative, lower case, uses only forward slashes, has no empty, `.` or
+ * `..` segment, no colon and no control character, and is at most 260 characters.
+ */
+function isNormalisedSignaturePath(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_SIGNATURE_PATH_LENGTH) return false;
+  if (value !== value.toLowerCase()) return false;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f || ch === "\\" || ch === ":") return false;
+  }
+  return value
+    .split("/")
+    .every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
 function asObject(value: unknown, path: string): Record<string, unknown> {

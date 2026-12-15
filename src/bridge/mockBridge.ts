@@ -15,6 +15,7 @@ import type {
   FlagReportResult,
   FlushOutboxResult,
   FolderPickResult,
+  GameFolderDetection,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstalledOverlayInfo,
@@ -111,6 +112,22 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       tools: Array.from(tools.values()).map((tool) => ({ ...tool })),
       overlays: Array.from(overlays.values()).map((overlay) => ({ ...overlay })),
     };
+  }
+
+  async function detectableOverlays(): Promise<{ listingId: string; fileCount: number }[]> {
+    try {
+      const envelope = (await load()) as { payload?: unknown } | null;
+      const catalogue = validateCatalogue(envelope?.payload);
+      const found: { listingId: string; fileCount: number }[] = [];
+      for (const listing of catalogue.listings) {
+        if (listing.kind !== "overlay" || overlays.has(listing.id)) continue;
+        const paths = listing.versions.find((v) => (v.signaturePaths?.length ?? 0) > 0)?.signaturePaths;
+        if (paths) found.push({ listingId: listing.id, fileCount: paths.length });
+      }
+      return found;
+    } catch {
+      return [];
+    }
   }
 
   // Tools and overlays install like a mod in the mock: progress, then a record of their own.
@@ -468,6 +485,35 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     },
 
     async openOverlayFolder(): Promise<void> {},
+
+    // The stand-in "finds" every overlay listing that carries a signature and is not installed,
+    // so the section can be seen in a browser; nothing is found in the test catalogue.
+    async detectGameFolderOverlays(): Promise<GameFolderDetection> {
+      return { matches: await detectableOverlays(), others: [] };
+    },
+
+    async adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult> {
+      if (gameRunning) return { outcome: "gameRunning", snapshot: snapshot() };
+      const found = (await detectableOverlays()).find((entry) => entry.listingId === listingId);
+      if (!found) {
+        return {
+          outcome: "error",
+          reason: "These files are no longer in your game folder.",
+          snapshot: snapshot(),
+        };
+      }
+      overlays.set(listingId, {
+        id: listingId,
+        version: "unknown",
+        sizeBytes: 0,
+        enabled: true,
+        scanned: false,
+        excludedDefender: false,
+        installedAt: new Date().toISOString(),
+        fileCount: found.fileCount,
+      });
+      return { outcome: "ok", snapshot: snapshot() };
+    },
 
     async addDefenderException() {
       return { outcome: "added" as const };

@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod defender;
+pub mod detect;
 pub mod installer;
 pub mod overlays;
 pub mod process;
@@ -152,6 +153,8 @@ pub struct InstalledModInfo {
     pub display_name: String,
     pub version: String,
     pub author: String,
+    /// The mod file's own description (plain text, at most 2000 characters, may be empty).
+    pub description: String,
     pub slot: String,
     pub enabled: bool,
     pub scanned: bool,
@@ -401,6 +404,7 @@ pub fn build_installed_snapshot(
             display_name,
             version: disk_mod.manifest.version.clone(),
             author: disk_mod.manifest.author.clone(),
+            description: disk_mod.manifest.description.clone(),
             slot: disk_mod.manifest.slot.clone(),
             enabled,
             scanned,
@@ -799,6 +803,55 @@ pub fn set_overlay_enabled_in_dirs(
     } else {
         overlays::disable_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false)
     };
+
+    let refreshed = state::load_state(state_dir);
+    let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
+    match outcome {
+        Ok(overlays::OverlayOpOutcome::Done) => Ok(OverlayActionResult::Ok { snapshot }),
+        Ok(overlays::OverlayOpOutcome::GameRunning) => {
+            Ok(OverlayActionResult::GameRunning { snapshot })
+        }
+        Err(reason) if overlays::is_overlay_conflict_error(&reason) => {
+            Ok(OverlayActionResult::Conflict { reason, snapshot })
+        }
+        Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
+    }
+}
+
+/// Takes over an overlay found in the game folder (`detect::adopt_detected_overlay`) and
+/// answers like switching an overlay on: a clash with another enabled overlay is `Conflict`.
+pub fn adopt_detected_overlay_in_dirs(
+    data_dir: &Path,
+    overlays_root: &Path,
+    state_dir: &Path,
+    catalogue: &crate::catalogue::Catalogue,
+    overlay_id: &str,
+    game_running: bool,
+) -> Result<OverlayActionResult, String> {
+    if !is_valid_mod_id(overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let saved = state::load_state(state_dir);
+    if game_running {
+        let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
+        return Ok(OverlayActionResult::GameRunning { snapshot });
+    }
+    let Some(folder) = saved.game_folder.as_deref() else {
+        let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+        return Ok(OverlayActionResult::Error {
+            reason: "Set up your game folder first.".to_string(),
+            snapshot,
+        });
+    };
+
+    let outcome = detect::adopt_detected_overlay(
+        overlays_root,
+        Path::new(folder),
+        state_dir,
+        catalogue,
+        overlay_id,
+        false,
+    );
 
     let refreshed = state::load_state(state_dir);
     let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;

@@ -10,6 +10,7 @@ import type {
   DefenderExceptionTarget,
   DefenderPreference,
   DownloadCountsRecord,
+  GameFolderDetection,
   InstalledModInfo,
   InstalledModsSnapshot,
   InstallProgressEvent,
@@ -67,6 +68,7 @@ import {
   MyModsPage,
   resolveInstalledUpdate,
   resolvePackInstalledState,
+  usesModFileDescription,
 } from "@/screens/my-mods";
 import {
   ReportDetailPage,
@@ -242,6 +244,9 @@ export default function App() {
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
   const [refreshingMods, setRefreshingMods] = useState(false);
+  const [gameFolderFindings, setGameFolderFindings] = useState<GameFolderDetection | null>(null);
+  const [linkingOverlayId, setLinkingOverlayId] = useState<string | null>(null);
+  const [linkMessage, setLinkMessage] = useState<string | null>(null);
   const [defenderPref, setDefenderPref] = useState<DefenderPreference>({
     prompted: false,
     enabled: true,
@@ -1019,6 +1024,52 @@ export default function App() {
     ...(modsSnapshot?.tools ?? []).map((tool) => [tool.id, "tool"] as const),
     ...(modsSnapshot?.overlays ?? []).map((overlay) => [overlay.id, "overlay"] as const),
   ]);
+
+  // Look in the game folder for overlays put there by hand when My Mods opens and after an
+  // overlay is installed, linked or removed (the ids change); never on a timer.
+  const overlayIdsKey = (modsSnapshot?.overlays ?? [])
+    .map((overlay) => overlay.id)
+    .sort()
+    .join("|");
+  const detectReady = Boolean(loadedCatalogue) && modsSnapshot !== null;
+  const catalogueNumber = loadedCatalogue?.number ?? 0;
+
+  const refreshGameFolderFindings = useCallback(async () => {
+    try {
+      setGameFolderFindings(await bridge.mods.detectGameFolderOverlays());
+    } catch {
+      // The section simply stays as it was.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== "my-mods" || !detectReady) return;
+    void refreshGameFolderFindings();
+  }, [activePage, detectReady, catalogueNumber, overlayIdsKey, refreshGameFolderFindings]);
+
+  const handleLinkDetectedOverlay = useCallback(
+    (listingId: string) => {
+      setLinkMessage(null);
+      setLinkingOverlayId(listingId);
+      void bridge.mods
+        .adoptDetectedOverlay(listingId)
+        .then((result) => {
+          setModsSnapshot(result.snapshot);
+          // Fixed words only: the reason from Rust can name a file in the game folder.
+          if (result.outcome === "gameRunning") {
+            setLinkMessage("Close the game first.");
+          } else if (result.outcome === "conflict") {
+            setLinkMessage("Another overlay already uses some of these files. Turn it off first.");
+          } else if (result.outcome === "error") {
+            setLinkMessage("Couldn't link these files.");
+          }
+          void refreshGameFolderFindings();
+        })
+        .catch(() => setLinkMessage("Couldn't link these files."))
+        .finally(() => setLinkingOverlayId(null));
+    },
+    [refreshGameFolderFindings],
+  );
 
   const myModsSnapshot = useMemo(
     () => (modsSnapshot ? { ...modsSnapshot, mods: installedItems } : null),
@@ -1992,10 +2043,11 @@ export default function App() {
     setRefreshingMods(true);
     try {
       await refreshMods();
+      await refreshGameFolderFindings();
     } finally {
       setRefreshingMods(false);
     }
-  }, [refreshMods]);
+  }, [refreshMods, refreshGameFolderFindings]);
 
   const handleCancelInstall = useCallback((modId: string) => {
     void bridge.mods.cancelInstall(modId).catch(() => {});
@@ -2461,6 +2513,11 @@ export default function App() {
           openListingIsLocalOnly ? undefined : () => handleOpenNewReport(openListing.id)
         }
         localOnly={openListingIsLocalOnly}
+        descriptionFromModFile={
+          openListingIsLocalOnly &&
+          matchedLocalMod !== null &&
+          usesModFileDescription(matchedLocalMod, matchedMetadataListing)
+        }
         installed={openInstalledState}
         installedById={installedById}
         installing={installingMap[openListing.id] ?? null}
@@ -2624,6 +2681,10 @@ export default function App() {
             onRefresh={() => void handleManualRefreshMods()}
             refreshing={refreshingMods}
             onBrowse={() => handleNavigate("browse")}
+            findings={gameFolderFindings}
+            linkingId={linkingOverlayId}
+            linkMessage={linkMessage}
+            onLinkDetected={handleLinkDetectedOverlay}
           />
         ) : activePage === "reports" ? (
           <ReportsBoardPage
@@ -2766,8 +2827,10 @@ export default function App() {
           <>
             <p className="text-small text-second">
               Scan anyway checks the download with Windows Defender and stops if it finds
-              something known. Add exception asks Windows for administrator permission to leave
-              the install folder out of Defender&apos;s scans.
+              something known. Add exception asks Windows for administrator permission to leave{" "}
+              {extrasItems.some((item) => item.kind === "overlay")
+                ? "your whole game folder out of Defender’s scans, including any overlay or mod you add there later."
+                : "the install folder out of Defender’s scans."}
             </p>
             {extrasPrompt?.error ? (
               <p role="alert" className="text-small text-amber">

@@ -55,6 +55,12 @@ export interface CatalogueVersion {
    * across the bridge the key is then absent, so a tool without it has no `startFile`.
    */
   startFile?: string | null;
+  /**
+   * Overlay versions only, optional: up to 64 lower-case, forward-slash relative paths that
+   * characterise the overlay so a copy dropped into the game folder can be recognised.
+   * Absent means no signature.
+   */
+  signaturePaths?: string[];
 }
 
 export interface CatalogueListing {

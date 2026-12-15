@@ -86,6 +86,12 @@ export interface InstalledModInfo {
   version: string;
   /** Author from `mod.json` (may be empty). */
   author: string;
+  /**
+   * The mod file's own description from `mod.json`: plain text, at most 2000 characters, already
+   * cleaned in Rust. Empty or absent when the file has none. Not store text: show it as text
+   * only, with a "From the mod file" label.
+   */
+  description?: string;
   /** Slot from `mod.json` (e.g. "tripod", "creature", "sound"). */
   slot: string;
   /** Whether enabled in `WotWMods\profile.json`. */
@@ -137,6 +143,26 @@ export interface InstalledOverlayInfo {
   excludedDefender: boolean;
   installedAt: string;
   fileCount: number;
+}
+
+/** One catalogue overlay found in the game folder that Redline does not manage yet. */
+export interface DetectedOverlay {
+  /** The catalogue listing id; title and creator come from the catalogue. */
+  listingId: string;
+  /** How many of its files were recognised. */
+  fileCount: number;
+}
+
+/** A well-known overlay folder or file nothing explains. A fixed id and label, never a path. */
+export interface OtherGameFolderItem {
+  id: string;
+  label: string;
+}
+
+/** What a read-only look at the game folder found (overlays put there by hand). */
+export interface GameFolderDetection {
+  matches: DetectedOverlay[];
+  others: OtherGameFolderItem[];
 }
 
 export type InstallStage = "downloading" | "verifying" | "scanning" | "installing";
@@ -286,6 +312,13 @@ export interface ModsBridge {
   setOverlayEnabled(overlayId: string, enabled: boolean): Promise<OverlayActionResult>;
   removeOverlay(overlayId: string): Promise<ModActionResult>;
   openOverlayFolder(): Promise<void>;
+  /** Looks (read only) for catalogue overlays dropped into the game folder by hand. */
+  detectGameFolderOverlays(): Promise<GameFolderDetection>;
+  /**
+   * Takes over a detected overlay so Redline manages it like any other: its files are copied,
+   * never moved, and it is recorded as on with the version "unknown". Needs the game closed.
+   */
+  adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult>;
   /** Asks Windows for administrator rights (UAC) to add the exclusion; may come back cancelled. */
   addDefenderException(target: DefenderExceptionTarget): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;

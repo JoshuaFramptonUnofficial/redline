@@ -111,6 +111,8 @@ export interface ModPageProps {
   autoUpdateMode?: ModAutoUpdateMode;
   onChangeAutoUpdateMode?: (mode: ModAutoUpdateMode) => void;
   localOnly?: boolean;
+  /** The About text is the description the mod file carries, not store text: say so. */
+  descriptionFromModFile?: boolean;
 }
 
 type ModTabId =
@@ -177,6 +179,7 @@ export function ModPage({
   autoUpdateMode = "global",
   onChangeAutoUpdateMode,
   localOnly = false,
+  descriptionFromModFile = false,
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
   const [activeTab, setActiveTab] = useState<ModTabId>("about");
@@ -1049,9 +1052,14 @@ export function ModPage({
         <div key={resolvedActiveTab} role="tabpanel" className="motion-panel-in">
           {resolvedActiveTab === "about" && (
             <div className="flex max-w-[720px] flex-col gap-6">
-              <p className="whitespace-pre-line text-body leading-[21px] text-text">
-                {listing.description}
-              </p>
+              <div className="flex flex-col gap-2">
+                <p className="whitespace-pre-line text-body leading-[21px] text-text">
+                  {listing.description}
+                </p>
+                {localOnly && descriptionFromModFile && (
+                  <p className="text-small text-second">From the mod file</p>
+                )}
+              </div>
 
               {requirements.length > 0 && (
                 <div className="flex flex-col gap-3 border-t border-line pt-4">

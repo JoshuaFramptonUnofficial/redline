@@ -97,7 +97,7 @@ fn manifest_path_for(overlay_dir: &Path) -> PathBuf {
     overlay_dir.join(OVERLAY_MANIFEST_FILE)
 }
 
-fn payload_dir_for(overlay_dir: &Path) -> PathBuf {
+pub(super) fn payload_dir_for(overlay_dir: &Path) -> PathBuf {
     overlay_dir.join("payload")
 }
 
@@ -105,7 +105,7 @@ fn backup_dir_for(overlay_dir: &Path) -> PathBuf {
     overlay_dir.join("backup")
 }
 
-fn verify_overlay_rel_path(rel_path: &str) -> Result<String, String> {
+pub(super) fn verify_overlay_rel_path(rel_path: &str) -> Result<String, String> {
     let norm = normalize_safe_zip_rel_path(rel_path)?;
     if norm.eq_ignore_ascii_case("mod.json") {
         return Err("Overlay manifest contains forbidden mod.json path.".to_string());
@@ -118,7 +118,7 @@ fn verify_overlay_rel_path(rel_path: &str) -> Result<String, String> {
     Ok(norm)
 }
 
-fn validate_game_dir(game_dir: &Path) -> Result<PathBuf, String> {
+pub(super) fn validate_game_dir(game_dir: &Path) -> Result<PathBuf, String> {
     ensure_not_reparse_point(game_dir)?;
     let meta = fs::symlink_metadata(game_dir)
         .map_err(|_| "Set up your game folder before using overlays.".to_string())?;
@@ -179,7 +179,7 @@ pub fn save_overlay_manifest(overlay_dir: &Path, manifest: &OverlayManifest) -> 
     Ok(())
 }
 
-fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
+pub(super) fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for segment in rel.split('/') {
         out.push(segment);
@@ -377,6 +377,42 @@ pub fn install_overlay_from_verified_zip(
     Ok(record)
 }
 
+/// Refuses `target_paths` (relative, compared case-insensitively) when another currently
+/// enabled overlay's manifest already manages any of them. The error starts with
+/// [`OVERLAY_CONFLICT_PREFIX`] so the commands can tell it apart from other failures.
+pub(super) fn check_enabled_overlay_conflicts(
+    overlays_root: &Path,
+    saved: &state::LauncherState,
+    listing_id: &str,
+    target_paths: &[&str],
+) -> Result<(), String> {
+    let targets_lower: Vec<(&str, String)> = target_paths
+        .iter()
+        .map(|path| (*path, path.to_ascii_lowercase()))
+        .collect();
+
+    for (other_id, other_rec) in &saved.installed_overlays {
+        if other_id == listing_id || !other_rec.enabled {
+            continue;
+        }
+        let other_dir = overlay_dir_for(overlays_root, other_id)?;
+        let other_manifest = load_overlay_manifest(&other_dir)?;
+        let other_files: HashSet<String> = other_manifest
+            .files
+            .iter()
+            .map(|entry| entry.rel_path.to_ascii_lowercase())
+            .collect();
+        for (orig_path, lower_path) in &targets_lower {
+            if other_files.contains(lower_path) {
+                return Err(format!(
+                    "{OVERLAY_CONFLICT_PREFIX}\"{other_id}\" already manages \"{orig_path}\". Disable \"{other_id}\" first."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Enables an installed overlay by copying its manifest-tracked payload files
 /// into `<game_dir>`, backing up any pre-existing unmanaged files first.
 pub fn enable_overlay_in_dirs(
@@ -407,31 +443,12 @@ pub fn enable_overlay_in_dirs(
     ensure_not_reparse_point(&backup_dir)?;
 
     // Check file-path conflicts against every OTHER currently enabled overlay.
-    let target_paths_lower: Vec<(&str, String)> = manifest
+    let target_paths: Vec<&str> = manifest
         .files
         .iter()
-        .map(|entry| (entry.rel_path.as_str(), entry.rel_path.to_ascii_lowercase()))
+        .map(|entry| entry.rel_path.as_str())
         .collect();
-
-    for (other_id, other_rec) in &saved.installed_overlays {
-        if other_id == listing_id || !other_rec.enabled {
-            continue;
-        }
-        let other_dir = overlay_dir_for(overlays_root, other_id)?;
-        let other_manifest = load_overlay_manifest(&other_dir)?;
-        let other_files: HashSet<String> = other_manifest
-            .files
-            .iter()
-            .map(|entry| entry.rel_path.to_ascii_lowercase())
-            .collect();
-        for (orig_path, lower_path) in &target_paths_lower {
-            if other_files.contains(lower_path) {
-                return Err(format!(
-                    "{OVERLAY_CONFLICT_PREFIX}\"{other_id}\" already manages \"{orig_path}\". Disable \"{other_id}\" first."
-                ));
-            }
-        }
-    }
+    check_enabled_overlay_conflicts(overlays_root, &saved, listing_id, &target_paths)?;
 
     let mut copied_files: Vec<String> = Vec::new();
     let mut backed_up_paths: Vec<String> = Vec::new();

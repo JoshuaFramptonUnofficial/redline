@@ -16,6 +16,7 @@ import type {
   FlagReportResult,
   FlushOutboxResult,
   FolderPickResult,
+  GameFolderDetection,
   InstalledModsSnapshot,
   InstallModResult,
   InstallProgressEvent,
@@ -140,6 +141,13 @@ export const tauriBridge: Bridge = {
       invoke<OverlayActionResult>("set_overlay_enabled", { overlayId, enabled }),
     removeOverlay: (overlayId) => invoke<ModActionResult>("remove_overlay", { overlayId }),
     openOverlayFolder: () => invoke<void>("open_overlay_folder"),
+    // Nothing found, or no way to look, is the same quiet answer: the section just stays hidden.
+    detectGameFolderOverlays: () =>
+      invoke<GameFolderDetection>("detect_game_folder_overlays").catch(
+        (): GameFolderDetection => ({ matches: [], others: [] }),
+      ),
+    adoptDetectedOverlay: (listingId) =>
+      invoke<OverlayActionResult>("adopt_detected_overlay", { listingId }),
     addDefenderException: (target) =>
       invoke<DefenderExceptionResult>("add_defender_exception", { target }),
     onInstallProgress(listener) {

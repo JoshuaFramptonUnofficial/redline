@@ -200,4 +200,51 @@ describe("validateCatalogue", () => {
     listing.screenshots = Array.from({ length: 9 }, (_, i) => `https://example.com/${i}.png`);
     expect(() => validateCatalogue(sample)).toThrowError(/listings\[0\]\.screenshots/);
   });
+
+  it("accepts an overlay version with signaturePaths and the same catalogue without them", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    listing.kind = "overlay";
+    const version = (listing.versions as Record<string, unknown>[])[0];
+    // An old catalogue has no signaturePaths at all.
+    expect(() => validateCatalogue(sample)).not.toThrow();
+    expect("signaturePaths" in validateCatalogue(sample).listings[0].versions[0]).toBe(false);
+
+    version.signaturePaths = ["version.dll", "melonloader/dependencies/core.dll"];
+    const parsed = validateCatalogue(sample);
+    expect(parsed.listings[0].versions[0].signaturePaths).toEqual([
+      "version.dll",
+      "melonloader/dependencies/core.dll",
+    ]);
+    version.signaturePaths = [];
+    expect(() => validateCatalogue(sample)).not.toThrow();
+  });
+
+  it("refuses signaturePaths that break the limits", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    const version = (listing.versions as Record<string, unknown>[])[0];
+    const bad: unknown[] = [
+      "not-an-array",
+      Array.from({ length: 65 }, (_, i) => `f${i}.dll`),
+      ["Upper.dll"],
+      ["a\\b.dll"],
+      ["../escape.dll"],
+      ["/abs.dll"],
+      ["a//b.dll"],
+      ["c:/x.dll"],
+      ["trailing/"],
+      [""],
+      ["x".repeat(261)],
+      [5],
+    ];
+    for (const value of bad) {
+      version.signaturePaths = value;
+      expect(() => validateCatalogue(sample), JSON.stringify(value).slice(0, 40)).toThrowError(
+        /listings\[0\]\.versions\[0\]\.signaturePaths/,
+      );
+    }
+    version.signaturePaths = Array.from({ length: 64 }, (_, i) => `f${i}.dll`);
+    expect(() => validateCatalogue(sample)).not.toThrow();
+  });
 });
