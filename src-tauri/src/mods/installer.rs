@@ -28,10 +28,16 @@ use crate::state::ScannedModRecord;
 
 use super::InstallProgressEvent;
 use super::InstallStage;
+use super::cache::check_free_space_for_download;
+use super::cache::clean_package_cache;
+use super::cache::sha256_file_lower;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
+use super::defender::DefenderAction;
+use super::defender::DefenderExclusionResult;
 use super::defender::DefenderOutcome;
 use super::is_scanned_clean;
+use super::overlays::install_overlay_from_verified_zip;
 use super::profile::apply_set_enabled;
 use super::profile::read_profile;
 use super::profile::write_profile;
@@ -40,6 +46,7 @@ use super::scanner::mods_dir_for;
 use super::scanner::profile_path_for;
 use super::scanner::read_manifest_from_archive;
 use super::scanner::scan_mods_dir;
+use super::tools::install_tool_from_verified_zip;
 
 /// Hard upper limit on any single `.wotwmod` download (2 GiB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -97,11 +104,19 @@ pub enum InstallPipelineOutcome {
     },
     GameRunning,
     Cancelled,
+    LowDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    DefenderCancelled(String),
     Failed(String),
 }
 
 /// Type alias for an injectable Defender scanner function.
 pub type DefenderScannerFn = Arc<dyn Fn(&Path) -> DefenderOutcome + Send + Sync>;
+
+/// Type alias for an injectable elevated Defender exclusion helper.
+pub type DefenderExcluderFn = Arc<dyn Fn(&Path) -> DefenderExclusionResult + Send + Sync>;
 
 /// RAII guard that removes a temporary download file on drop unless disarmed.
 struct TempFileGuard {
@@ -514,6 +529,47 @@ pub async fn install_mod_into_dirs_cancellable<F, G>(
     cancel_flag: Option<&AtomicBool>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_mod_into_dirs_with_options(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        mod_id,
+        requested_version,
+        scan_enabled,
+        false,
+        host_policy,
+        cancel_flag,
+        is_game_running,
+        defender_scanner,
+        on_progress,
+    )
+    .await
+}
+
+/// Runs the complete mod install pipeline with cancellation and low-disk-space control (F10).
+#[allow(clippy::too_many_arguments)]
+pub async fn install_mod_into_dirs_with_options<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    mod_id: &str,
+    requested_version: Option<&str>,
+    scan_enabled: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
     mut on_progress: F,
 ) -> InstallPipelineOutcome
 where
@@ -584,6 +640,15 @@ where
     }
     if let Err(reason) = ensure_not_reparse_point(&mods_dir) {
         return InstallPipelineOutcome::Failed(reason);
+    }
+
+    if !ignore_low_space
+        && let Some(low) = check_free_space_for_download(&mods_dir, version.size_bytes)
+    {
+        return InstallPipelineOutcome::LowDiskSpace {
+            available_bytes: low.available_bytes,
+            required_bytes: low.required_bytes,
+        };
     }
 
     let nonce = next_nonce();
@@ -760,6 +825,27 @@ where
             .map(|profile| profile.is_enabled(&listing.id))
             .unwrap_or(false);
 
+    // Record previous archive SHA-256 on update so PackageCache auto-clean can keep it for rollback (F10).
+    let mut previous_archive_sha: Option<String> = None;
+    if is_update {
+        for old_entry in &same_id_entries {
+            if old_entry.is_folder {
+                continue;
+            }
+            if let Some(rec) = saved.scanned_mods.get(&listing.id)
+                && rec.size_bytes == old_entry.size_bytes
+                && rec.modified_secs == old_entry.modified_secs
+            {
+                previous_archive_sha = Some(rec.sha256.to_ascii_lowercase());
+                break;
+            }
+            if let Ok(hash) = sha256_file_lower(&old_entry.path) {
+                previous_archive_sha = Some(hash);
+                break;
+            }
+        }
+    }
+
     // Move existing copies of the same mod aside first so we can roll back if the final rename fails.
     let mut moved_aside: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for (idx, old_entry) in same_id_entries.iter().enumerate() {
@@ -822,6 +908,14 @@ where
         .unwrap_or((downloaded_bytes, 0));
 
     let mut updated_state = state::load_state(state_dir);
+    if is_update
+        && let Some(prev_sha) = previous_archive_sha
+        && !prev_sha.eq_ignore_ascii_case(&actual_sha256)
+    {
+        updated_state
+            .previous_mod_hashes
+            .insert(listing.id.clone(), prev_sha);
+    }
     if scanned {
         updated_state.scanned_mods.insert(
             listing.id.clone(),
@@ -843,6 +937,10 @@ where
     }
     let _ = state::save_state(state_dir, &updated_state);
 
+    if is_update && updated_state.cache_auto_clean {
+        let _ = clean_package_cache(data_dir, &updated_state, true, is_game_running());
+    }
+
     InstallPipelineOutcome::Installed {
         scanned,
         defender_notice,
@@ -861,6 +959,47 @@ pub async fn install_pack_into_dirs_cancellable<F, G>(
     pack_id: &str,
     requested_part_ids: &[String],
     scan_enabled: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_pack_into_dirs_with_options(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        pack_id,
+        requested_part_ids,
+        scan_enabled,
+        false,
+        host_policy,
+        cancel_flag,
+        is_game_running,
+        defender_scanner,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`install_pack_into_dirs_cancellable`] with low-disk-space override (F10).
+#[allow(clippy::too_many_arguments)]
+pub async fn install_pack_into_dirs_with_options<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    pack_id: &str,
+    requested_part_ids: &[String],
+    scan_enabled: bool,
+    ignore_low_space: bool,
     host_policy: HostPolicy,
     cancel_flag: Option<&AtomicBool>,
     is_game_running: G,
@@ -994,7 +1133,7 @@ where
             return InstallPipelineOutcome::Cancelled;
         }
 
-        let outcome = install_mod_into_dirs_cancellable(
+        let outcome = install_mod_into_dirs_with_options(
             data_dir,
             state_dir,
             catalogue,
@@ -1003,6 +1142,7 @@ where
             part_id,
             Some(target_version.as_str()),
             scan_enabled,
+            ignore_low_space,
             host_policy,
             cancel_flag,
             &is_game_running,
@@ -1038,6 +1178,18 @@ where
             }
             InstallPipelineOutcome::GameRunning => return InstallPipelineOutcome::GameRunning,
             InstallPipelineOutcome::Cancelled => return InstallPipelineOutcome::Cancelled,
+            InstallPipelineOutcome::LowDiskSpace {
+                available_bytes,
+                required_bytes,
+            } => {
+                return InstallPipelineOutcome::LowDiskSpace {
+                    available_bytes,
+                    required_bytes,
+                };
+            }
+            InstallPipelineOutcome::DefenderCancelled(reason) => {
+                return InstallPipelineOutcome::DefenderCancelled(reason);
+            }
             InstallPipelineOutcome::Failed(reason) => {
                 return InstallPipelineOutcome::Failed(reason);
             }
@@ -1053,5 +1205,631 @@ where
 fn restore_moved_aside(moved: &[(PathBuf, PathBuf, bool)]) {
     for (original, aside, _) in moved.iter().rev() {
         let _ = fs::rename(aside, original);
+    }
+}
+
+fn select_version_for_tool_or_overlay<'a>(
+    listing: &'a Listing,
+    requested_version: Option<&str>,
+    current_build: Option<u64>,
+    never_install_hashes: &[String],
+) -> Result<&'a Version, String> {
+    if let Some(requested) = requested_version {
+        let Some(version) = listing
+            .versions
+            .iter()
+            .find(|entry| entry.version == requested)
+        else {
+            return Err("That version isn't in the mods list.".to_string());
+        };
+        if version.pulled.is_some() {
+            return Err(PULLED_VERSION_MESSAGE.to_string());
+        }
+        if is_hash_blocked(&version.bundle_sha256, never_install_hashes) {
+            return Err(BLOCKED_HASH_MESSAGE.to_string());
+        }
+        if version.game_build > 0
+            && let Some(build) = current_build
+            && version.game_build > build
+        {
+            return Err(NEWER_BUILD_MESSAGE.to_string());
+        }
+        if version.size_bytes == 0 || version.size_bytes > MAX_DOWNLOAD_BYTES {
+            return Err(RECORD_MISMATCH_MESSAGE.to_string());
+        }
+        return Ok(version);
+    }
+
+    let best = listing
+        .versions
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let build_ok = entry.game_build == 0
+                || current_build.is_none_or(|b| {
+                    entry.game_build <= b && !entry.not_working_on.contains(&b)
+                });
+            entry.pulled.is_none()
+                && !is_hash_blocked(&entry.bundle_sha256, never_install_hashes)
+                && build_ok
+                && entry.size_bytes > 0
+                && entry.size_bytes <= MAX_DOWNLOAD_BYTES
+        })
+        .max_by(|(idx_a, a), (idx_b, b)| a.date.cmp(&b.date).then_with(|| idx_a.cmp(idx_b)))
+        .map(|(_, entry)| entry);
+
+    if let Some(version) = best {
+        return Ok(version);
+    }
+
+    if let Some(build) = current_build
+        && listing.versions.iter().any(|entry| {
+            entry.pulled.is_none()
+                && !is_hash_blocked(&entry.bundle_sha256, never_install_hashes)
+                && entry.game_build > build
+        })
+    {
+        return Err(NEWER_BUILD_MESSAGE.to_string());
+    }
+    if listing
+        .versions
+        .iter()
+        .any(|entry| is_hash_blocked(&entry.bundle_sha256, never_install_hashes))
+    {
+        return Err(BLOCKED_HASH_MESSAGE.to_string());
+    }
+    if !listing.versions.is_empty() && listing.versions.iter().all(|entry| entry.pulled.is_some()) {
+        return Err(PULLED_VERSION_MESSAGE.to_string());
+    }
+    Err("No compatible version is available right now.".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_and_verify_zip<F>(
+    primary_url: &url::Url,
+    fallback_url: Option<&url::Url>,
+    host_policy: HostPolicy,
+    temp_path: &Path,
+    version: &Version,
+    listing_id: &str,
+    never_install_hashes: &[String],
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: &mut F,
+) -> Result<(u64, String), InstallPipelineOutcome>
+where
+    F: FnMut(InstallProgressEvent),
+{
+    let download_result = match stream_url_to_temp(
+        primary_url,
+        false,
+        host_policy,
+        temp_path,
+        version.size_bytes,
+        listing_id,
+        cancel_flag,
+        on_progress,
+    )
+    .await
+    {
+        Ok(pair) => Ok(pair),
+        Err(DownloadAttemptError::Cancelled) => return Err(InstallPipelineOutcome::Cancelled),
+        Err(DownloadAttemptError::SizeMismatch) => Err(RECORD_MISMATCH_MESSAGE.to_string()),
+        Err(DownloadAttemptError::Transport(_)) => {
+            let _ = fs::remove_file(temp_path);
+            if is_cancelled(cancel_flag) {
+                return Err(InstallPipelineOutcome::Cancelled);
+            }
+            if let Some(fb_url) = fallback_url {
+                match stream_url_to_temp(
+                    fb_url,
+                    true,
+                    host_policy,
+                    temp_path,
+                    version.size_bytes,
+                    listing_id,
+                    cancel_flag,
+                    on_progress,
+                )
+                .await
+                {
+                    Ok(pair) => Ok(pair),
+                    Err(DownloadAttemptError::Cancelled) => {
+                        return Err(InstallPipelineOutcome::Cancelled);
+                    }
+                    Err(DownloadAttemptError::SizeMismatch) => {
+                        Err(RECORD_MISMATCH_MESSAGE.to_string())
+                    }
+                    Err(DownloadAttemptError::Transport(_)) => Err(
+                        "Could not download this file right now. Check your connection and try again."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                Err(
+                    "Could not download this file right now. Check your connection and try again."
+                        .to_string(),
+                )
+            }
+        }
+    };
+
+    let (downloaded_bytes, actual_sha256) = match download_result {
+        Ok(pair) => pair,
+        Err(reason) => return Err(InstallPipelineOutcome::Failed(reason)),
+    };
+
+    if is_cancelled(cancel_flag) {
+        return Err(InstallPipelineOutcome::Cancelled);
+    }
+
+    on_progress(InstallProgressEvent {
+        mod_id: listing_id.to_string(),
+        stage: InstallStage::Verifying,
+        percent: 100,
+    });
+
+    if downloaded_bytes != version.size_bytes {
+        return Err(InstallPipelineOutcome::Failed(
+            RECORD_MISMATCH_MESSAGE.to_string(),
+        ));
+    }
+    if !actual_sha256.eq_ignore_ascii_case(&version.bundle_sha256) {
+        return Err(InstallPipelineOutcome::Failed(
+            RECORD_MISMATCH_MESSAGE.to_string(),
+        ));
+    }
+    if is_hash_blocked(&actual_sha256, never_install_hashes) {
+        return Err(InstallPipelineOutcome::Failed(
+            BLOCKED_HASH_MESSAGE.to_string(),
+        ));
+    }
+
+    Ok((downloaded_bytes, actual_sha256))
+}
+
+/// Downloads, verifies, applies the player's Defender choice (Scan anyway or
+/// elevated Add exception), and safely unpacks a standalone Tool into
+/// `%LOCALAPPDATA%\Redline\Tools\<tool_id>\` (F14).
+#[allow(clippy::too_many_arguments)]
+pub async fn install_tool_into_dirs<F>(
+    tools_root: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    tool_id: &str,
+    requested_version: Option<&str>,
+    defender_action: DefenderAction,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    defender_scanner: DefenderScannerFn,
+    defender_excluder: DefenderExcluderFn,
+    mut on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+{
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
+    if !is_valid_mod_id(tool_id) {
+        return InstallPipelineOutcome::Failed("Invalid tool id.".to_string());
+    }
+    if !is_catalogue_within_30_days(&catalogue.generated_at, now_unix_secs) {
+        return InstallPipelineOutcome::Failed(STALE_CATALOGUE_MESSAGE.to_string());
+    }
+
+    let Some(listing) = catalogue.listings.iter().find(|entry| entry.id == tool_id) else {
+        return InstallPipelineOutcome::Failed("That tool isn't in the mods list.".to_string());
+    };
+    if listing.kind != ListingKind::Tool {
+        return InstallPipelineOutcome::Failed(
+            "Only standalone tools can be installed here.".to_string(),
+        );
+    }
+
+    let saved = state::load_state(state_dir);
+    let version = match select_version_for_tool_or_overlay(
+        listing,
+        requested_version,
+        current_build,
+        &saved.never_install_hashes,
+    ) {
+        Ok(version) => version,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+
+    let primary_url = match validate_url_with_policy(&version.file_url, false, host_policy) {
+        Ok(url) => url,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    let fallback_url = match version.fallback_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            match validate_url_with_policy(raw, true, host_policy) {
+                Ok(url) => Some(url),
+                Err(reason) => return InstallPipelineOutcome::Failed(reason),
+            }
+        }
+        _ => None,
+    };
+
+    if let Err(reason) = ensure_not_reparse_point(tools_root) {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+    if let Err(error) = fs::create_dir_all(tools_root) {
+        return InstallPipelineOutcome::Failed(format!("Could not create Tools folder: {error}"));
+    }
+    if let Err(reason) = ensure_not_reparse_point(tools_root) {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+
+    if !ignore_low_space
+        && let Some(low) = check_free_space_for_download(tools_root, version.size_bytes)
+    {
+        return InstallPipelineOutcome::LowDiskSpace {
+            available_bytes: low.available_bytes,
+            required_bytes: low.required_bytes,
+        };
+    }
+
+    let excluded_defender = match defender_action {
+        DefenderAction::AddException => {
+            let target_dir = tools_root.join(tool_id);
+            let excluder = Arc::clone(&defender_excluder);
+            let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
+                Ok(outcome) => outcome,
+                Err(_) => DefenderExclusionResult::Failed {
+                    reason: "Could not start the Windows Defender exclusion step.".to_string(),
+                },
+            };
+            match res {
+                DefenderExclusionResult::Added => true,
+                DefenderExclusionResult::Cancelled => {
+                    return InstallPipelineOutcome::DefenderCancelled(
+                        "Administrator permission was cancelled — no exception was added."
+                            .to_string(),
+                    );
+                }
+                DefenderExclusionResult::Failed { reason } => {
+                    return InstallPipelineOutcome::DefenderCancelled(reason);
+                }
+            }
+        }
+        DefenderAction::ScanAnyway => false,
+    };
+
+    let nonce = next_nonce();
+    let temp_path = tools_root.join(format!(".{tool_id}.download-{nonce}.tmp"));
+    let temp_guard = TempFileGuard::new(temp_path);
+
+    let (downloaded_bytes, actual_sha256) = match download_and_verify_zip(
+        &primary_url,
+        fallback_url.as_ref(),
+        host_policy,
+        temp_guard.path(),
+        version,
+        tool_id,
+        &saved.never_install_hashes,
+        cancel_flag,
+        &mut on_progress,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    let (scanned, defender_notice) = match defender_action {
+        DefenderAction::ScanAnyway => {
+            on_progress(InstallProgressEvent {
+                mod_id: tool_id.to_string(),
+                stage: InstallStage::Scanning,
+                percent: 100,
+            });
+            let scan_path = temp_guard.path().to_path_buf();
+            let scanner = Arc::clone(&defender_scanner);
+            let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
+                Ok(outcome) => outcome,
+                Err(_) => DefenderOutcome::Unavailable(
+                    "Windows Defender scan task did not complete.".to_string(),
+                ),
+            };
+            match outcome {
+                DefenderOutcome::Clean => (true, None),
+                DefenderOutcome::ThreatDetected => {
+                    return InstallPipelineOutcome::Failed(DEFENDER_THREAT_MESSAGE.to_string());
+                }
+                DefenderOutcome::Unavailable(_) => {
+                    (false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()))
+                }
+            }
+        }
+        DefenderAction::AddException => (false, None),
+    };
+
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
+
+    on_progress(InstallProgressEvent {
+        mod_id: tool_id.to_string(),
+        stage: InstallStage::Installing,
+        percent: 100,
+    });
+
+    let tools_root_owned = tools_root.to_path_buf();
+    let state_dir_owned = state_dir.to_path_buf();
+    let tool_id_owned = tool_id.to_string();
+    let version_str = version.version.clone();
+    let start_file_owned = version.start_file.clone();
+    let zip_path_owned = temp_guard.path().to_path_buf();
+
+    let extract_result = tokio::task::spawn_blocking(move || {
+        install_tool_from_verified_zip(
+            &tools_root_owned,
+            &state_dir_owned,
+            &tool_id_owned,
+            &version_str,
+            &actual_sha256,
+            downloaded_bytes,
+            &zip_path_owned,
+            start_file_owned.as_deref(),
+            scanned,
+            excluded_defender,
+        )
+    })
+    .await;
+
+    match extract_result {
+        Ok(Ok(_record)) => InstallPipelineOutcome::Installed {
+            scanned,
+            defender_notice,
+        },
+        Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
+        Err(_) => InstallPipelineOutcome::Failed("Could not unpack tool archive.".to_string()),
+    }
+}
+
+/// Downloads, verifies, applies the player's Defender choice (Scan anyway or
+/// elevated Add exception on `<GameFolder>`), and unpacks a manifest-tracked
+/// game-folder overlay into `%LOCALAPPDATA%\Redline\Overlays\<id>\` (PLAN-11 D6).
+#[allow(clippy::too_many_arguments)]
+pub async fn install_overlay_into_dirs<F, G>(
+    overlays_root: &Path,
+    game_dir: Option<&Path>,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    overlay_id: &str,
+    requested_version: Option<&str>,
+    defender_action: DefenderAction,
+    enable_after: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
+    defender_excluder: DefenderExcluderFn,
+    mut on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
+    if !is_valid_mod_id(overlay_id) {
+        return InstallPipelineOutcome::Failed("Invalid overlay id.".to_string());
+    }
+    if !is_catalogue_within_30_days(&catalogue.generated_at, now_unix_secs) {
+        return InstallPipelineOutcome::Failed(STALE_CATALOGUE_MESSAGE.to_string());
+    }
+
+    let Some(game_folder) = game_dir else {
+        return InstallPipelineOutcome::Failed(NO_GAME_BUILD_MESSAGE.to_string());
+    };
+    if let Err(reason) = crate::game::inspect_game_folder(game_folder) {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+
+    let Some(listing) = catalogue
+        .listings
+        .iter()
+        .find(|entry| entry.id == overlay_id)
+    else {
+        return InstallPipelineOutcome::Failed("That overlay isn't in the mods list.".to_string());
+    };
+    if listing.kind != ListingKind::Overlay {
+        return InstallPipelineOutcome::Failed(
+            "Only game-folder overlays can be installed here.".to_string(),
+        );
+    }
+
+    let saved = state::load_state(state_dir);
+    let was_enabled = saved
+        .installed_overlays
+        .get(overlay_id)
+        .is_some_and(|rec| rec.enabled);
+    if (was_enabled || enable_after) && is_game_running() {
+        return InstallPipelineOutcome::GameRunning;
+    }
+
+    let version = match select_version_for_tool_or_overlay(
+        listing,
+        requested_version,
+        current_build,
+        &saved.never_install_hashes,
+    ) {
+        Ok(version) => version,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+
+    let primary_url = match validate_url_with_policy(&version.file_url, false, host_policy) {
+        Ok(url) => url,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    let fallback_url = match version.fallback_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            match validate_url_with_policy(raw, true, host_policy) {
+                Ok(url) => Some(url),
+                Err(reason) => return InstallPipelineOutcome::Failed(reason),
+            }
+        }
+        _ => None,
+    };
+
+    if let Err(reason) = ensure_not_reparse_point(overlays_root) {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+    if let Err(error) = fs::create_dir_all(overlays_root) {
+        return InstallPipelineOutcome::Failed(format!(
+            "Could not create Overlays folder: {error}"
+        ));
+    }
+    if let Err(reason) = ensure_not_reparse_point(overlays_root) {
+        return InstallPipelineOutcome::Failed(reason);
+    }
+
+    if !ignore_low_space {
+        if let Some(low) = check_free_space_for_download(overlays_root, version.size_bytes) {
+            return InstallPipelineOutcome::LowDiskSpace {
+                available_bytes: low.available_bytes,
+                required_bytes: low.required_bytes,
+            };
+        }
+        if let Some(low) = check_free_space_for_download(game_folder, version.size_bytes) {
+            return InstallPipelineOutcome::LowDiskSpace {
+                available_bytes: low.available_bytes,
+                required_bytes: low.required_bytes,
+            };
+        }
+    }
+
+    let excluded_defender = match defender_action {
+        DefenderAction::AddException => {
+            let target_dir = game_folder.to_path_buf();
+            let excluder = Arc::clone(&defender_excluder);
+            let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
+                Ok(outcome) => outcome,
+                Err(_) => DefenderExclusionResult::Failed {
+                    reason: "Could not start the Windows Defender exclusion step.".to_string(),
+                },
+            };
+            match res {
+                DefenderExclusionResult::Added => true,
+                DefenderExclusionResult::Cancelled => {
+                    return InstallPipelineOutcome::DefenderCancelled(
+                        "Administrator permission was cancelled — no exception was added."
+                            .to_string(),
+                    );
+                }
+                DefenderExclusionResult::Failed { reason } => {
+                    return InstallPipelineOutcome::DefenderCancelled(reason);
+                }
+            }
+        }
+        DefenderAction::ScanAnyway => false,
+    };
+
+    let nonce = next_nonce();
+    let temp_path = overlays_root.join(format!(".{overlay_id}.download-{nonce}.tmp"));
+    let temp_guard = TempFileGuard::new(temp_path);
+
+    let (downloaded_bytes, actual_sha256) = match download_and_verify_zip(
+        &primary_url,
+        fallback_url.as_ref(),
+        host_policy,
+        temp_guard.path(),
+        version,
+        overlay_id,
+        &saved.never_install_hashes,
+        cancel_flag,
+        &mut on_progress,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    let (scanned, defender_notice) = match defender_action {
+        DefenderAction::ScanAnyway => {
+            on_progress(InstallProgressEvent {
+                mod_id: overlay_id.to_string(),
+                stage: InstallStage::Scanning,
+                percent: 100,
+            });
+            let scan_path = temp_guard.path().to_path_buf();
+            let scanner = Arc::clone(&defender_scanner);
+            let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
+                Ok(outcome) => outcome,
+                Err(_) => DefenderOutcome::Unavailable(
+                    "Windows Defender scan task did not complete.".to_string(),
+                ),
+            };
+            match outcome {
+                DefenderOutcome::Clean => (true, None),
+                DefenderOutcome::ThreatDetected => {
+                    return InstallPipelineOutcome::Failed(DEFENDER_THREAT_MESSAGE.to_string());
+                }
+                DefenderOutcome::Unavailable(_) => {
+                    (false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()))
+                }
+            }
+        }
+        DefenderAction::AddException => (false, None),
+    };
+
+    if is_cancelled(cancel_flag) {
+        return InstallPipelineOutcome::Cancelled;
+    }
+    if (was_enabled || enable_after) && is_game_running() {
+        return InstallPipelineOutcome::GameRunning;
+    }
+
+    on_progress(InstallProgressEvent {
+        mod_id: overlay_id.to_string(),
+        stage: InstallStage::Installing,
+        percent: 100,
+    });
+
+    let overlays_root_owned = overlays_root.to_path_buf();
+    let game_folder_owned = game_folder.to_path_buf();
+    let state_dir_owned = state_dir.to_path_buf();
+    let overlay_id_owned = overlay_id.to_string();
+    let version_str = version.version.clone();
+    let start_file_owned = version.start_file.clone();
+    let zip_path_owned = temp_guard.path().to_path_buf();
+    let running_now = is_game_running();
+
+    let extract_result = tokio::task::spawn_blocking(move || {
+        install_overlay_from_verified_zip(
+            &overlays_root_owned,
+            Some(&game_folder_owned),
+            &state_dir_owned,
+            &overlay_id_owned,
+            &version_str,
+            &actual_sha256,
+            downloaded_bytes,
+            &zip_path_owned,
+            start_file_owned.as_deref(),
+            scanned,
+            excluded_defender,
+            enable_after,
+            running_now,
+        )
+    })
+    .await;
+
+    match extract_result {
+        Ok(Ok(_record)) => InstallPipelineOutcome::Installed {
+            scanned,
+            defender_notice,
+        },
+        Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
+        Err(_) => InstallPipelineOutcome::Failed("Could not unpack overlay archive.".to_string()),
     }
 }

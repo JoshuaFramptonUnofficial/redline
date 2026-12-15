@@ -10,6 +10,7 @@ pub mod logging;
 pub mod mods;
 pub mod reports;
 pub mod state;
+pub mod updater;
 mod window;
 
 use std::collections::BTreeMap;
@@ -694,6 +695,7 @@ async fn install_mod(
     mod_id: String,
     version: Option<String>,
     scan_with_defender: Option<bool>,
+    ignore_low_space: Option<bool>,
     app: tauri::AppHandle,
     mods_runtime: tauri::State<'_, mods::ModsRuntime>,
 ) -> Result<mods::InstallModResult, String> {
@@ -741,7 +743,7 @@ async fn install_mod(
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
     let emit_app = app.clone();
 
-    let outcome = mods::installer::install_mod_into_dirs_cancellable(
+    let outcome = mods::installer::install_mod_into_dirs_with_options(
         &data_dir,
         &dir,
         &catalogue,
@@ -750,6 +752,7 @@ async fn install_mod(
         &mod_id,
         version.as_deref(),
         scan_enabled,
+        ignore_low_space.unwrap_or(false),
         mods::installer::HostPolicy::Strict,
         Some(cancel_flag.as_ref()),
         mods::process::is_game_running,
@@ -808,6 +811,29 @@ async fn install_mod(
             );
             Ok(mods::InstallModResult::Cancelled { snapshot })
         }
+        mods::installer::InstallPipelineOutcome::LowDiskSpace {
+            available_bytes,
+            required_bytes,
+        } => {
+            logging::log_event(
+                &dir,
+                action_name,
+                &[("mod", &mod_id), ("outcome", "low_disk_space")],
+            );
+            Ok(mods::InstallModResult::LowDiskSpace {
+                available_bytes,
+                required_bytes,
+                snapshot,
+            })
+        }
+        mods::installer::InstallPipelineOutcome::DefenderCancelled(reason) => {
+            logging::log_event(
+                &dir,
+                action_name,
+                &[("mod", &mod_id), ("outcome", "defender_cancelled")],
+            );
+            Ok(mods::InstallModResult::DefenderCancelled { reason, snapshot })
+        }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
             logging::log_error(&dir, action_name, &[("mod", &mod_id)], &reason);
             Ok(mods::InstallModResult::Failed { reason, snapshot })
@@ -821,6 +847,7 @@ async fn install_pack(
     pack_id: String,
     part_ids: Vec<String>,
     scan_with_defender: Option<bool>,
+    ignore_low_space: Option<bool>,
     app: tauri::AppHandle,
     mods_runtime: tauri::State<'_, mods::ModsRuntime>,
 ) -> Result<mods::InstallModResult, String> {
@@ -867,7 +894,7 @@ async fn install_pack(
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
     let emit_app = app.clone();
 
-    let outcome = mods::installer::install_pack_into_dirs_cancellable(
+    let outcome = mods::installer::install_pack_into_dirs_with_options(
         &data_dir,
         &dir,
         &catalogue,
@@ -876,6 +903,7 @@ async fn install_pack(
         &pack_id,
         &part_ids,
         scan_enabled,
+        ignore_low_space.unwrap_or(false),
         mods::installer::HostPolicy::Strict,
         Some(cancel_flag.as_ref()),
         mods::process::is_game_running,
@@ -930,6 +958,29 @@ async fn install_pack(
                 &[("pack", &pack_id), ("outcome", "cancelled")],
             );
             Ok(mods::InstallModResult::Cancelled { snapshot })
+        }
+        mods::installer::InstallPipelineOutcome::LowDiskSpace {
+            available_bytes,
+            required_bytes,
+        } => {
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("outcome", "low_disk_space")],
+            );
+            Ok(mods::InstallModResult::LowDiskSpace {
+                available_bytes,
+                required_bytes,
+                snapshot,
+            })
+        }
+        mods::installer::InstallPipelineOutcome::DefenderCancelled(reason) => {
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("outcome", "defender_cancelled")],
+            );
+            Ok(mods::InstallModResult::DefenderCancelled { reason, snapshot })
         }
         mods::installer::InstallPipelineOutcome::Failed(reason) => {
             logging::log_error(&dir, "install_pack", &[("pack", &pack_id)], &reason);

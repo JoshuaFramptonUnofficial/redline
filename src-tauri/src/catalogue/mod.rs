@@ -191,6 +191,8 @@ pub struct Listing {
     pub description: String,
     pub screenshots: Vec<String>,
     pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Dependency>,
     pub addons: Vec<serde_json::Value>,
     pub donation_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +208,7 @@ pub enum ListingKind {
     Mod,
     Pack,
     Tool,
+    Overlay,
 }
 
 /// One entry of a pack: another listing the pack pulls in.
@@ -213,6 +216,14 @@ pub enum ListingKind {
 #[serde(rename_all = "camelCase")]
 pub struct Part {
     pub mod_id: String,
+    pub required: bool,
+}
+
+/// One dependency required (or recommended) by a listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dependency {
+    pub listing_id: String,
     pub required: bool,
 }
 

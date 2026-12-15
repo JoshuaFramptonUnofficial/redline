@@ -42,6 +42,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_start_page() -> String {
+    "home".to_string()
+}
+
 /// Fingerprint of an installed `.wotwmod` file that Windows Defender checked clean on this PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +53,42 @@ pub struct ScannedModRecord {
     pub sha256: String,
     pub size_bytes: u64,
     pub modified_secs: u64,
+}
+
+/// Record of an installed standalone Tool unpacked under `%LOCALAPPDATA%\Redline\Tools\<id>\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledToolRecord {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub start_file: Option<String>,
+    #[serde(default)]
+    pub scanned: bool,
+    #[serde(default)]
+    pub excluded_defender: bool,
+    pub installed_at: String,
+}
+
+/// Record of an installed manifest-tracked game-folder overlay under `%LOCALAPPDATA%\Redline\Overlays\<id>\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledOverlayRecord {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scanned: bool,
+    #[serde(default)]
+    pub excluded_defender: bool,
+    #[serde(default)]
+    pub start_file: Option<String>,
+    pub installed_at: String,
 }
 
 /// Persistent settings and first-run answers saved on this PC.
@@ -91,6 +131,18 @@ pub struct LauncherState {
     pub me_too_report_ids: Vec<String>,
     #[serde(default)]
     pub flagged_report_ids: Vec<String>,
+    #[serde(default = "default_start_page")]
+    pub start_page: String,
+    #[serde(default = "default_true")]
+    pub glass_enabled: bool,
+    #[serde(default)]
+    pub cache_auto_clean: bool,
+    #[serde(default)]
+    pub previous_mod_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub installed_tools: BTreeMap<String, InstalledToolRecord>,
+    #[serde(default)]
+    pub installed_overlays: BTreeMap<String, InstalledOverlayRecord>,
 }
 
 impl Default for LauncherState {
@@ -114,6 +166,12 @@ impl Default for LauncherState {
             my_report_ids: Vec::new(),
             me_too_report_ids: Vec::new(),
             flagged_report_ids: Vec::new(),
+            start_page: default_start_page(),
+            glass_enabled: true,
+            cache_auto_clean: false,
+            previous_mod_hashes: BTreeMap::new(),
+            installed_tools: BTreeMap::new(),
+            installed_overlays: BTreeMap::new(),
         }
     }
 }
@@ -322,6 +380,12 @@ mod tests {
             my_report_ids: vec!["rep-1".to_string(), "rep-2".to_string()],
             me_too_report_ids: vec!["rep-3".to_string()],
             flagged_report_ids: vec!["rep-4".to_string()],
+            start_page: "browse".to_string(),
+            glass_enabled: false,
+            cache_auto_clean: true,
+            previous_mod_hashes: BTreeMap::new(),
+            installed_tools: BTreeMap::new(),
+            installed_overlays: BTreeMap::new(),
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");

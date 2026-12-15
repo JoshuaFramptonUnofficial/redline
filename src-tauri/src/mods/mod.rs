@@ -3,11 +3,14 @@
 //! Every serialization type in this module matches `src/bridge/types.ts`
 //! (`ModsBridge`) field-for-field in camelCase.
 
+pub mod cache;
 pub mod defender;
 pub mod installer;
+pub mod overlays;
 pub mod process;
 pub mod profile;
 pub mod scanner;
+pub mod tools;
 
 #[cfg(test)]
 mod tests;
@@ -130,11 +133,42 @@ pub struct InstalledModInfo {
     pub is_folder: bool,
 }
 
-/// Snapshot of installed mods and game runtime state read from disk.
+/// One installed standalone Tool unpacked under `%LOCALAPPDATA%\Redline\Tools\<id>\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledToolInfo {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub start_file: Option<String>,
+    pub scanned: bool,
+    pub excluded_defender: bool,
+    pub installed_at: String,
+}
+
+/// One installed game-folder overlay tracked under `%LOCALAPPDATA%\Redline\Overlays\<id>\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledOverlayInfo {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub enabled: bool,
+    pub scanned: bool,
+    pub excluded_defender: bool,
+    pub start_file: Option<String>,
+    pub installed_at: String,
+}
+
+/// Snapshot of installed mods, tools, overlays, and game runtime state read from disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledModsSnapshot {
     pub mods: Vec<InstalledModInfo>,
+    pub tools: Vec<InstalledToolInfo>,
+    pub overlays: Vec<InstalledOverlayInfo>,
     pub game_running: bool,
     pub profile_error: Option<String>,
     pub duplicate_ids: Vec<String>,
@@ -175,11 +209,14 @@ pub enum ModActionResult {
     },
 }
 
-/// Result of installing a mod from the verified catalogue.
+/// Result of installing a mod, pack, tool, or overlay from the verified catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum InstallModResult {
-    #[serde(rename_all = "camelCase")]
     Installed {
         snapshot: InstalledModsSnapshot,
         scanned: bool,
@@ -191,10 +228,37 @@ pub enum InstallModResult {
     Cancelled {
         snapshot: InstalledModsSnapshot,
     },
+    LowDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+        snapshot: InstalledModsSnapshot,
+    },
+    DefenderCancelled {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
     Failed {
         reason: String,
         snapshot: InstalledModsSnapshot,
     },
+}
+
+/// Persisted F12 launcher settings stored in `state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSettings {
+    pub start_page: String,
+    pub glass_enabled: bool,
+    pub crash_reports: bool,
+    pub cache_auto_clean: bool,
+}
+
+/// Validates a persisted start page choice (`home`, `browse`, or `my-mods`).
+pub fn validate_start_page(page: &str) -> Result<(), String> {
+    match page {
+        "home" | "browse" | "my-mods" => Ok(()),
+        _ => Err("Choose Home, Browse, or My mods as the start page.".to_string()),
+    }
 }
 
 /// Saved Windows Defender scan preference.
@@ -286,8 +350,41 @@ pub fn build_installed_snapshot(
         });
     }
 
+    let tools: Vec<InstalledToolInfo> = saved
+        .installed_tools
+        .values()
+        .map(|rec| InstalledToolInfo {
+            id: rec.id.clone(),
+            version: rec.version.clone(),
+            sha256: rec.sha256.clone(),
+            size_bytes: rec.size_bytes,
+            start_file: rec.start_file.clone(),
+            scanned: rec.scanned,
+            excluded_defender: rec.excluded_defender,
+            installed_at: rec.installed_at.clone(),
+        })
+        .collect();
+
+    let overlays: Vec<InstalledOverlayInfo> = saved
+        .installed_overlays
+        .values()
+        .map(|rec| InstalledOverlayInfo {
+            id: rec.id.clone(),
+            version: rec.version.clone(),
+            sha256: rec.sha256.clone(),
+            size_bytes: rec.size_bytes,
+            enabled: rec.enabled,
+            scanned: rec.scanned,
+            excluded_defender: rec.excluded_defender,
+            start_file: rec.start_file.clone(),
+            installed_at: rec.installed_at.clone(),
+        })
+        .collect();
+
     Ok(InstalledModsSnapshot {
         mods,
+        tools,
+        overlays,
         game_running,
         profile_error,
         duplicate_ids,
@@ -657,6 +754,30 @@ pub fn resolve_current_game_build(saved: &LauncherState) -> Option<u64> {
     match inspected.source {
         game::GameSource::Steam => inspected.build,
         game::GameSource::Manual => saved.manual_build,
+    }
+}
+
+/// Opens the validated saved `<GameFolder>` in Windows Explorer. Takes no raw path (F13).
+pub fn open_game_folder_in_explorer(saved: &LauncherState) -> Result<(), String> {
+    let folder = saved
+        .game_folder
+        .as_deref()
+        .ok_or_else(|| "Set up your game folder first.".to_string())?;
+    let game_dir = Path::new(folder);
+    ensure_not_reparse_point(game_dir)?;
+    let _ = game::inspect_game_folder(game_dir)?;
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(game_dir)
+            .spawn()
+            .map_err(|error| format!("Could not open the game folder: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Opening the game folder is only supported on Windows.".to_string())
     }
 }
 

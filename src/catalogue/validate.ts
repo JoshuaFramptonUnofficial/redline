@@ -5,7 +5,7 @@
 
 import type { Catalogue } from "./types";
 
-const LISTING_KINDS = ["mod", "pack", "tool"] as const;
+const LISTING_KINDS = ["mod", "pack", "tool", "overlay"] as const;
 const STATUS_LEVELS = ["info", "warning", "critical"] as const;
 const PULLED_REASONS = ["unsafe", "removed"] as const;
 const MAX_SCREENSHOTS = 8;
@@ -67,6 +67,11 @@ function asListing(value: unknown, path: string): void {
   asArray(listing.parts, `${path}.parts`).forEach((item, index) =>
     asPart(item, `${path}.parts[${index}]`),
   );
+  if (listing.dependencies !== undefined) {
+    asArray(listing.dependencies, `${path}.dependencies`).forEach((item, index) =>
+      asDependency(item, `${path}.dependencies[${index}]`),
+    );
+  }
   // The items are not defined yet, so only the array itself is checked.
   asArray(listing.addons, `${path}.addons`);
   asStringOrNull(listing.donationLink, `${path}.donationLink`);
@@ -80,6 +85,12 @@ function asPart(value: unknown, path: string): void {
   const part = asObject(value, path);
   asString(part.modId, `${path}.modId`);
   if (typeof part.required !== "boolean") fail(`${path}.required`, "a boolean");
+}
+
+function asDependency(value: unknown, path: string): void {
+  const dep = asObject(value, path);
+  asString(dep.listingId, `${path}.listingId`);
+  if (typeof dep.required !== "boolean") fail(`${path}.required`, "a boolean");
 }
 
 function asVersion(value: unknown, path: string): void {

@@ -25,12 +25,17 @@ export interface GameBuild {
   label: string | null;
 }
 
-export type ListingKind = "mod" | "pack" | "tool";
+export type ListingKind = "mod" | "pack" | "tool" | "overlay";
 
 export type PulledReason = "unsafe" | "removed";
 
 export interface CataloguePart {
   modId: string;
+  required: boolean;
+}
+
+export interface CatalogueDependency {
+  listingId: string;
   required: boolean;
 }
 
@@ -62,6 +67,8 @@ export interface CatalogueListing {
   coOwners: string[];
   screenshots: string[];
   parts: CataloguePart[];
+  /** Optional required/recommended listing dependencies (empty/omitted when none). */
+  dependencies?: CatalogueDependency[];
   /** Always empty for now; its items are not defined yet. */
   addons: unknown[];
   donationLink: string | null;

@@ -1,8 +1,12 @@
-//! On-demand Windows Defender file scanning via `MpCmdRun.exe`.
+//! On-demand Windows Defender file scanning via `MpCmdRun.exe` and
+//! UAC-elevated folder exclusion helper (`Add-MpPreference`, FIRST-BUILD-SPEC F14).
 
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 /// Standard Windows Defender CLI path on Windows 10/11.
 pub const DEFENDER_EXE_PATH: &str = r"C:\Program Files\Windows Defender\MpCmdRun.exe";
@@ -99,5 +103,217 @@ pub fn scan_file_with_defender(file_path: &Path) -> DefenderOutcome {
         Err(error) => {
             DefenderOutcome::Unavailable(format!("Could not run Windows Defender: {error}"))
         }
+    }
+}
+
+/// Player's explicit choice in the every-time Tool / Overlay Defender dialog (F14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefenderAction {
+    ScanAnyway,
+    AddException,
+}
+
+/// Outcome of requesting an elevated Windows Defender exclusion via UAC (F14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DefenderExclusionResult {
+    Added,
+    Cancelled,
+    Failed { reason: String },
+}
+
+/// Validates `target_dir` and returns the UTF-16LE Base64-encoded PowerShell
+/// `-EncodedCommand` payload for `Add-MpPreference -ExclusionPath`.
+///
+/// Using a single-quoted PowerShell literal (`'` doubled to `''`) inside
+/// `-EncodedCommand` eliminates shell metacharacter and quoting injection.
+pub fn encode_add_exclusion_command(target_dir: &Path) -> Result<String, String> {
+    let raw = target_dir
+        .to_str()
+        .ok_or_else(|| "Exclusion folder path is not valid UTF-8.".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Exclusion folder path cannot be empty.".to_string());
+    }
+    if !target_dir.is_absolute() {
+        return Err("Exclusion folder path must be absolute.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Exclusion folder path contains invalid control characters.".to_string());
+    }
+
+    let escaped = trimmed.replace('\'', "''");
+    let script = format!("Add-MpPreference -ExclusionPath '{escaped}' -ErrorAction Stop");
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(BASE64_STANDARD.encode(utf16le))
+}
+
+/// Launches elevated PowerShell via Windows UAC (`ShellExecuteExW` with verb
+/// `"runas"`) to add `target_dir` to Windows Defender's exclusion list.
+///
+/// Never silently bypasses Defender: if the player cancels UAC (`ERROR_CANCELLED`),
+/// returns [`DefenderExclusionResult::Cancelled`].
+pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
+    let encoded = match encode_add_exclusion_command(target_dir) {
+        Ok(encoded) => encoded,
+        Err(reason) => return DefenderExclusionResult::Failed { reason },
+    };
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        use windows_sys::Win32::System::Threading::INFINITE;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+        use windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW;
+        use windows_sys::Win32::UI::Shell::ShellExecuteExW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        fn to_wide_null(text: &str) -> Vec<u16> {
+            OsStr::new(text)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        let verb = to_wide_null("runas");
+        let file = to_wide_null("powershell.exe");
+        let params_text =
+            format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}");
+        let params = to_wide_null(&params_text);
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = SW_HIDE;
+
+        let launched = unsafe { ShellExecuteExW(&mut sei) };
+        if launched == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return DefenderExclusionResult::Cancelled;
+            }
+            return DefenderExclusionResult::Failed {
+                reason: format!("Could not request administrator permission (error {err})."),
+            };
+        }
+
+        if sei.hProcess.is_null() {
+            return DefenderExclusionResult::Failed {
+                reason: "Windows did not return a process handle for the Defender exclusion."
+                    .to_string(),
+            };
+        }
+        let _guard = HandleGuard(sei.hProcess);
+
+        unsafe {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+        }
+
+        let mut exit_code: u32 = 1;
+        let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+        if got_code != 0 && exit_code == 0 {
+            DefenderExclusionResult::Added
+        } else {
+            DefenderExclusionResult::Failed {
+                reason: format!(
+                    "Windows Defender could not add the exclusion (exit code {exit_code})."
+                ),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = encoded;
+        DefenderExclusionResult::Failed {
+            reason: "Windows Defender exclusions are only supported on Windows.".to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn decode_utf16le_base64(encoded: &str) -> String {
+        let bytes = BASE64_STANDARD.decode(encoded).expect("valid base64");
+        assert_eq!(bytes.len() % 2, 0);
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).expect("valid utf16")
+    }
+
+    #[test]
+    fn encode_add_exclusion_command_escapes_single_quotes_and_encodes_utf16le() {
+        let path = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\O'Connor\AppData\Local\Redline\Tools\my.tool")
+        } else {
+            PathBuf::from("/tmp/O'Connor/Redline/Tools/my.tool")
+        };
+        let encoded = encode_add_exclusion_command(&path).expect("encode valid path");
+        let decoded = decode_utf16le_base64(&encoded);
+        assert!(decoded.starts_with("Add-MpPreference -ExclusionPath '"));
+        assert!(decoded.ends_with("' -ErrorAction Stop"));
+        assert!(decoded.contains("O''Connor"));
+    }
+
+    #[test]
+    fn encode_add_exclusion_command_rejects_relative_and_control_char_paths() {
+        assert!(encode_add_exclusion_command(Path::new("relative/folder")).is_err());
+        let bad = if cfg!(windows) {
+            PathBuf::from("C:\\Games\\Bad\nPath")
+        } else {
+            PathBuf::from("/tmp/Bad\nPath")
+        };
+        assert!(encode_add_exclusion_command(&bad).is_err());
+    }
+
+    #[test]
+    fn defender_action_and_exclusion_result_serialize_camel_case() {
+        let parsed: DefenderAction =
+            serde_json::from_str("\"addException\"").expect("parse addException");
+        assert_eq!(parsed, DefenderAction::AddException);
+        let parsed2: DefenderAction =
+            serde_json::from_str("\"scanAnyway\"").expect("parse scanAnyway");
+        assert_eq!(parsed2, DefenderAction::ScanAnyway);
+
+        let val = serde_json::to_value(DefenderExclusionResult::Failed {
+            reason: "nope".to_string(),
+        })
+        .expect("serialize exclusion");
+        assert_eq!(val["outcome"], "failed");
+        assert_eq!(val["reason"], "nope");
     }
 }
