@@ -402,7 +402,6 @@ export default function App() {
       bridge.mods.updatePreferences().catch(() => DEFAULT_UPDATE_PREFS),
       bridge.reports.launcherVersion().catch(() => "0.1.0"),
       bridge.settings.get().catch(() => DEFAULT_SETTINGS),
-      bridge.cache.status().catch(() => null),
     ]).then(
       ([
         nextSetup,
@@ -417,7 +416,6 @@ export default function App() {
         nextUpdatePrefs,
         nextLauncherVersion,
         nextSettings,
-        nextCache,
       ]) => {
         if (cancelled) return;
         setSnapshot(nextSetup);
@@ -434,7 +432,15 @@ export default function App() {
         setLauncherVersion(nextLauncherVersion);
         setSettings(nextSettings);
         setActivePage(nextSettings.startPage);
-        setCacheStatus(nextCache);
+
+        // Measured on its own: on a first start it reads every mod file not yet hashed, which
+        // takes minutes for a few GB, and the window must not wait for it.
+        void bridge.cache
+          .status()
+          .catch(() => null)
+          .then((nextCache) => {
+            if (!cancelled) setCacheStatus(nextCache);
+          });
 
         // Background live refresh on startup: updates to the latest verified signed
         // catalogue, download counts, and open report counts without blocking initial render.
@@ -2667,7 +2673,11 @@ export default function App() {
         allListings={allListings}
         gameBuild={readyGame.build}
         favourite={favourites.has(openListing.id)}
-        downloadCounts={resolveDownloadNumbers(openListing, allListings, downloadCounts)}
+        downloadCounts={
+          openListingIsLocalOnly
+            ? undefined
+            : resolveDownloadNumbers(openListing, allListings, downloadCounts)
+        }
         reportCount={openListingIsLocalOnly ? undefined : (reportCounts[openListing.id] ?? 0)}
         onOpenReports={
           openListingIsLocalOnly
