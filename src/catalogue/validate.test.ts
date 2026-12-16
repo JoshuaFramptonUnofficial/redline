@@ -247,4 +247,53 @@ describe("validateCatalogue", () => {
     version.signaturePaths = Array.from({ length: 64 }, (_, i) => `f${i}.dll`);
     expect(() => validateCatalogue(sample)).not.toThrow();
   });
+
+  it("accepts a listing video, with or without a thumbnail, and a catalogue without one", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    expect(validateCatalogue(sample).listings[0].video).toBeUndefined();
+
+    listing.video = {
+      youtubeId: "dQw4w9WgXcQ",
+      title: "A trailer",
+      thumbnail: "https://files.wotwmods.download/pics/ironclad.tripod/video.webp",
+    };
+    expect(validateCatalogue(sample).listings[0].video?.youtubeId).toBe("dQw4w9WgXcQ");
+    listing.video = { youtubeId: "a_b-c1D2e3F", title: null, thumbnail: null };
+    expect(() => validateCatalogue(sample)).not.toThrow();
+  });
+
+  it("refuses a video with a bad id or a thumbnail from another host", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    const goodThumb = "https://files.wotwmods.download/pics/ironclad.tripod/video.webp";
+    const bad: [Record<string, unknown> | string | null, RegExp][] = [
+      [{ youtubeId: "short", title: null, thumbnail: null }, /video\.youtubeId/],
+      [{ youtubeId: "dQw4w9WgXcQx", title: null, thumbnail: null }, /video\.youtubeId/],
+      [{ youtubeId: "dQw4w9WgXc!", title: null, thumbnail: null }, /video\.youtubeId/],
+      [{ youtubeId: "dQw4w9WgXc\n", title: null, thumbnail: null }, /video\.youtubeId/],
+      [{ youtubeId: 12345678901, title: null, thumbnail: null }, /video\.youtubeId/],
+      [
+        { youtubeId: "dQw4w9WgXcQ", title: null, thumbnail: "https://i.ytimg.com/vi/x/hqdefault.jpg" },
+        /video\.thumbnail/,
+      ],
+      [
+        {
+          youtubeId: "dQw4w9WgXcQ",
+          title: null,
+          thumbnail: "https://files.wotwmods.download.evil.example/pics/a/video.webp",
+        },
+        /video\.thumbnail/,
+      ],
+      [{ youtubeId: "dQw4w9WgXcQ", title: null, thumbnail: goodThumb + "?x=1" }, /video\.thumbnail/],
+      [{ youtubeId: "dQw4w9WgXcQ", title: null, thumbnail: goodThumb.replace("https", "http") }, /video\.thumbnail/],
+      [{ youtubeId: "dQw4w9WgXcQ", title: 5, thumbnail: null }, /video\.title/],
+      ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", /listings\[0\]\.video/],
+      [null, /listings\[0\]\.video/],
+    ];
+    for (const [value, pattern] of bad) {
+      listing.video = value;
+      expect(() => validateCatalogue(sample), JSON.stringify(value).slice(0, 60)).toThrowError(pattern);
+    }
+  });
 });

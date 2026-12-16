@@ -45,6 +45,23 @@ const FORBIDDEN_GROUPS = [
   "single-instance:",
 ];
 
+/** A content security policy as { directive: [sources] }. */
+function parseCsp(policy: string): Record<string, string[]> {
+  const directives: Record<string, string[]> = {};
+  for (const part of policy.split(";")) {
+    const [name, ...sources] = part.trim().split(/\s+/);
+    if (name) directives[name] = sources;
+  }
+  return directives;
+}
+
+function capabilityFiles(): { name: string; capability: Record<string, unknown> }[] {
+  const folder = "src-tauri/capabilities";
+  return readdirSync(resolve(root, folder))
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => ({ name, capability: JSON.parse(read(`${folder}/${name}`)) }));
+}
+
 function capabilityPermissions(): string[] {
   const folder = "src-tauri/capabilities";
   const files = readdirSync(resolve(root, folder)).filter((name) => name.endsWith(".json"));
@@ -67,7 +84,37 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
       expect(policy).toContain("default-src 'self'");
       expect(policy).toContain("object-src 'none'");
       expect(policy).toContain("base-uri 'self'");
-      expect(policy).toContain("frame-src 'none'");
+    }
+  });
+
+  it("frame nothing but the privacy-friendly YouTube player, and change no other rule", () => {
+    // The whole policy, directive by directive: the experimental in-Redline player added the
+    // frame-src entry and nothing else, so any other change fails here and is a decision.
+    const DIRECTIVES_IN_BOTH: Record<string, string[]> = {
+      "default-src": ["'self'"],
+      "style-src": ["'self'", "'unsafe-inline'"],
+      "img-src": ["'self'", "asset:", "http://asset.localhost", "data:", "https://files.wotwmods.download"],
+      "font-src": ["'self'", "data:"],
+      "object-src": ["'none'"],
+      "base-uri": ["'self'"],
+      "form-action": ["'self'"],
+      "frame-src": ["https://www.youtube-nocookie.com"],
+    };
+    const { csp, devCsp } = tauri.app.security;
+    expect(parseCsp(csp)).toEqual({
+      ...DIRECTIVES_IN_BOTH,
+      "script-src": ["'self'"],
+      "connect-src": ["ipc:", "http://ipc.localhost"],
+    });
+    expect(parseCsp(devCsp)).toEqual({
+      ...DIRECTIVES_IN_BOTH,
+      "script-src": ["'self'", "'unsafe-inline'"],
+      "connect-src": ["ipc:", "http://ipc.localhost", "ws://localhost:1420", "http://localhost:1420"],
+    });
+    for (const policy of [csp, devCsp]) {
+      expect(policy.endsWith("frame-src https://www.youtube-nocookie.com")).toBe(true);
+      expect(policy).not.toContain("frame-src 'none'");
+      expect(policy).not.toMatch(/child-src|worker-src|media-src/);
     }
   });
 
@@ -101,6 +148,29 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
         expect(permission.startsWith(group), `${permission} belongs to ${group}`).toBe(false);
       }
     }
+  });
+
+  it("never let a page from another origin call the launcher's commands (the YouTube frame)", () => {
+    // Tauri 2.13.1 refuses a command from a non-local origin unless a capability with a
+    // `remote` entry names that origin (tauri/src/webview/mod.rs on_message; tauri/src/ipc/
+    // authority.rs resolve_access). The experimental player frames youtube-nocookie.com, so
+    // no capability, inline in the config or in a file, may ever carry `remote`.
+    const files = capabilityFiles();
+    expect(files.length, "a capability file is needed").toBeGreaterThan(0);
+    for (const { name, capability } of files) {
+      expect(Object.keys(capability), `${name} has a remote entry`).not.toContain("remote");
+      expect(JSON.stringify(capability), name).not.toMatch(/remote|https?:\/\//i);
+    }
+    const inline = (tauri.app.security.capabilities ?? []) as unknown[];
+    for (const entry of inline) {
+      if (typeof entry === "object" && entry !== null) {
+        expect(Object.keys(entry), "an inline capability has a remote entry").not.toContain("remote");
+      }
+    }
+    // The old (Tauri 1) switch for the same thing, and any other spelling of it.
+    expect(JSON.stringify(tauri), "dangerousRemoteDomainIpcAccess is set").not.toMatch(
+      /dangerousRemoteDomainIpcAccess|dangerous-remote-domain-ipc-access|"remote"/i,
+    );
   });
 
   it("install no plugin the interface could use for files, the network, the shell or the updater", () => {

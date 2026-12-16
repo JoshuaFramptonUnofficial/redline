@@ -215,6 +215,10 @@ export const tauriBridge: Bridge = {
     get: () => invoke<LauncherSettings>("get_launcher_settings"),
     set: (settings) => invoke<LauncherSettings>("set_launcher_settings", { settings }),
   },
+  video: {
+    open: (listingId) => invoke<void>("open_listing_video", { listingId }),
+    embedId: (listingId) => invoke<string>("get_listing_video_id", { listingId }),
+  },
   cache: {
     status: () => invoke<CacheStatus>("get_cache_status"),
     clean: () => invoke<CleanCacheResult>("clean_cache"),

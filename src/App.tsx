@@ -110,6 +110,7 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   glassEnabled: true,
   cacheAutoClean: false,
   crashReports: false,
+  videoInApp: false,
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -2587,6 +2588,13 @@ export default function App() {
             ? () => void bridge.mods.openTool(openListing.id).catch(() => {})
             : undefined
         }
+        onOpenVideo={
+          openListing.video && !openListingIsLocalOnly
+            ? () => void bridge.video.open(openListing.id).catch(() => {})
+            : undefined
+        }
+        videoInApp={settings.videoInApp}
+        loadVideoEmbedId={() => bridge.video.embedId(openListing.id)}
         autoUpdateMode={
           openListingIsLocalOnly || openListing.kind !== "mod"
             ? undefined

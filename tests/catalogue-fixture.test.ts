@@ -134,3 +134,25 @@ describe("the test catalogue", () => {
     expect(catalogue.news.some((post) => post.picture !== null)).toBe(true);
   });
 });
+
+describe("the developer browse catalogue", () => {
+  const dev = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, "../fixtures/catalogue/dev-browse.json"), "utf8"),
+  ) as { payload: unknown };
+  const devCatalogue = validateCatalogue(dev.payload);
+
+  it("gives Project 05 Revive, and only it, a placeholder video with no thumbnail", () => {
+    expect(devCatalogue.listings.map((listing) => listing.id)).toEqual([
+      "legacy05.module3-active-26369083",
+    ]);
+    expect(devCatalogue.listings[0].video).toEqual({
+      youtubeId: "REVIVE-demo",
+      title: "Project 05 Revive: placeholder video",
+      thumbnail: null,
+    });
+  });
+
+  it("leaves the made-up test catalogue without any video", () => {
+    expect(catalogue.listings.some((listing) => listing.video !== undefined)).toBe(false);
+  });
+});

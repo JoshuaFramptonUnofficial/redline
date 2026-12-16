@@ -7,8 +7,18 @@ export { PageHeader, type PageHeaderProps } from "./page-header";
 export {
   PictureGallery,
   type GalleryPicture,
+  type GalleryVideo,
   type PictureGalleryProps,
 } from "./picture-gallery";
+export { PlayBadge, VideoTile, type VideoTileProps } from "./video-tile";
+export {
+  embedSrc,
+  isYoutubeId,
+  pressAction,
+  startFrame,
+  type VideoTileMode,
+  type VideoTileState,
+} from "./video-tile-logic";
 export { SectionTitle, type SectionTitleProps } from "./section-title";
 export {
   ScanFileRow,

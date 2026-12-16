@@ -45,6 +45,9 @@ pub const MAX_SIGNATURE_PATHS: usize = 64;
 /// Longest single signature path, in characters.
 pub const MAX_SIGNATURE_PATH_LENGTH: usize = 260;
 
+/// The only place a video thumbnail may come from (the server's copy on the files host).
+pub const VIDEO_THUMBNAIL_PREFIX: &str = "https://files.wotwmods.download/pics/";
+
 /// Standard base64 with mandatory padding, the way the server writes signatures.
 pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -205,6 +208,21 @@ pub struct Listing {
     pub license: Option<String>,
     pub broken_for_builds: Vec<u64>,
     pub versions: Vec<Version>,
+    /// Optional YouTube video (the server checked it). Absent means no video, so an older
+    /// catalogue still reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
+}
+
+/// A listing's optional YouTube video. The launcher never takes a web address from the
+/// catalogue for it: only the 11-character id, from which it builds the address itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Video {
+    pub youtube_id: String,
+    pub title: Option<String>,
+    /// The server's own copy of the thumbnail on the files host; null shows a plain tile.
+    pub thumbnail: Option<String>,
 }
 
 /// What kind of entry a listing is.
@@ -351,6 +369,7 @@ fn verify_payload_signature_and_parse(
     }
 
     validate_signature_paths(&catalogue)?;
+    validate_videos(&catalogue)?;
 
     Ok(catalogue)
 }
@@ -369,6 +388,50 @@ pub fn is_valid_signature_path(path: &str) -> bool {
     }
     path.split('/')
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// `true` when `id` is exactly 11 characters of `[A-Za-z0-9_-]` (a YouTube video id).
+pub fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// `true` when a video thumbnail address is on the files host's `pics/` folder, ends in
+/// `.webp` and has no query, fragment, space, control character or `..`.
+pub fn is_valid_video_thumbnail(url: &str) -> bool {
+    url.starts_with(VIDEO_THUMBNAIL_PREFIX)
+        && url.len() > VIDEO_THUMBNAIL_PREFIX.len() + ".webp".len()
+        && url.ends_with(".webp")
+        && !url.contains("..")
+        && !url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\'))
+}
+
+/// Refuses a catalogue whose videos break the id or thumbnail rules, naming the listing.
+fn validate_videos(catalogue: &Catalogue) -> Result<(), CatalogueError> {
+    for listing in &catalogue.listings {
+        let Some(video) = listing.video.as_ref() else {
+            continue;
+        };
+        if !is_valid_youtube_id(&video.youtube_id) {
+            return Err(CatalogueError::Malformed(format!(
+                "{}: video.youtubeId is not 11 characters of letters, digits, - and _",
+                listing.id
+            )));
+        }
+        if let Some(thumbnail) = video.thumbnail.as_deref()
+            && !is_valid_video_thumbnail(thumbnail)
+        {
+            return Err(CatalogueError::Malformed(format!(
+                "{}: video.thumbnail is not a picture on the Redline files host",
+                listing.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a catalogue whose overlay signatures break the limits, naming the first one.

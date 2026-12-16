@@ -761,6 +761,7 @@ mod tests {
             donation_link: None,
             license: None,
             broken_for_builds: Vec::new(),
+            video: None,
             versions: versions
                 .iter()
                 .map(|spec| Version {

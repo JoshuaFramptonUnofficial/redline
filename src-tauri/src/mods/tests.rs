@@ -233,6 +233,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             donation_link: None,
             license: None,
             broken_for_builds: Vec::new(),
+            video: None,
             versions: vec![version],
         }],
     }
@@ -2117,6 +2118,7 @@ fn pack_test_catalogue(
         donation_link: None,
         license: None,
         broken_for_builds: Vec::new(),
+        video: None,
         versions: Vec::new(),
     }];
     listings.extend(part_listings);
@@ -2152,6 +2154,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         donation_link: None,
         license: None,
         broken_for_builds: Vec::new(),
+        video: None,
         versions: vec![version],
     }
 }

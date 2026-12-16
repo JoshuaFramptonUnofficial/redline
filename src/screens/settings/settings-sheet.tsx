@@ -170,6 +170,17 @@ export function SettingsSheet({
               label="Frosted glass"
             />
           </Row>
+          <Row
+            divided
+            title="Play videos in Redline (experimental)"
+            detail="After you press play, a video plays inside Redline, loaded from YouTube (youtube-nocookie.com). Off by default: a video then opens in your browser."
+          >
+            <Switch
+              checked={settings.videoInApp}
+              onChange={(videoInApp) => onChangeSettings({ ...settings, videoInApp })}
+              label="Play videos in Redline (experimental)"
+            />
+          </Row>
           <Row divided title="Language" detail="English. More languages later." />
         </Group>
 

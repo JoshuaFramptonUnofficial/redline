@@ -9,6 +9,10 @@ const LISTING_KINDS = ["mod", "pack", "tool", "overlay"] as const;
 const STATUS_LEVELS = ["info", "warning", "critical"] as const;
 const PULLED_REASONS = ["unsafe", "removed"] as const;
 const MAX_SCREENSHOTS = 8;
+// A listing's video: the id is exactly 11 characters, the thumbnail is the server's copy on the
+// files host (same rule as the Rust validator).
+const YOUTUBE_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
+const VIDEO_THUMBNAIL_PREFIX = "https://files.wotwmods.download/pics/";
 // Overlay signature paths (same limits as the Rust validator and the server).
 const MAX_SIGNATURE_PATHS = 64;
 const MAX_SIGNATURE_PATH_LENGTH = 260;
@@ -82,6 +86,34 @@ function asListing(value: unknown, path: string): void {
   asArray(listing.versions, `${path}.versions`).forEach((item, index) =>
     asVersion(item, `${path}.versions[${index}]`),
   );
+  // Optional: absence means "no video", so an older catalogue still loads.
+  if (listing.video !== undefined) {
+    asVideo(listing.video, `${path}.video`);
+  }
+}
+
+function asVideo(value: unknown, path: string): void {
+  const video = asObject(value, path);
+  const id = asString(video.youtubeId, `${path}.youtubeId`);
+  if (!YOUTUBE_ID_PATTERN.test(id)) {
+    fail(`${path}.youtubeId`, "11 characters of letters, digits, - and _");
+  }
+  asStringOrNull(video.title, `${path}.title`);
+  const thumbnail = asStringOrNull(video.thumbnail, `${path}.thumbnail`);
+  if (thumbnail !== null && !isVideoThumbnail(thumbnail)) {
+    fail(`${path}.thumbnail`, "a .webp picture on the Redline files host, or null");
+  }
+}
+
+function isVideoThumbnail(value: string): boolean {
+  if (!value.startsWith(VIDEO_THUMBNAIL_PREFIX) || !value.endsWith(".webp")) return false;
+  if (value.length <= VIDEO_THUMBNAIL_PREFIX.length + ".webp".length) return false;
+  if (value.includes("..")) return false;
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x20 || code === 0x7f || ch === "\\" || ch === "?" || ch === "#") return false;
+  }
+  return true;
 }
 
 function asPart(value: unknown, path: string): void {

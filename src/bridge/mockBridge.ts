@@ -52,6 +52,7 @@ import type {
   SupportBridge,
   UpdatePreferences,
   UpdaterBridge,
+  VideoBridge,
   WindowBridge,
 } from "./types";
 
@@ -618,6 +619,7 @@ function createMockSettings(): SettingsBridge {
     glassEnabled: true,
     cacheAutoClean: false,
     crashReports: false,
+    videoInApp: false,
   };
   return {
     async get() {
@@ -626,6 +628,36 @@ function createMockSettings(): SettingsBridge {
     async set(next) {
       current = { ...next };
       return { ...current };
+    },
+  };
+}
+
+/**
+ * The mock never opens anything: `open` only checks, like Rust, that the listing is in the
+ * catalogue and has a video, then tells `onOpened` (tests) which id would have been opened.
+ */
+function createMockVideo(
+  load: () => Promise<unknown>,
+  settings: SettingsBridge,
+  onOpened?: (youtubeId: string) => void,
+): VideoBridge {
+  async function videoIdOf(listingId: string): Promise<string> {
+    const envelope = (await load()) as { payload?: unknown } | null;
+    const catalogue = validateCatalogue(envelope?.payload);
+    const listing = catalogue.listings.find((item) => item.id === listingId);
+    if (!listing) throw new Error("That mod is not in the mods list.");
+    if (!listing.video) throw new Error("That mod has no video.");
+    return listing.video.youtubeId;
+  }
+  return {
+    async open(listingId) {
+      onOpened?.(await videoIdOf(listingId));
+    },
+    async embedId(listingId) {
+      if (!(await settings.get()).videoInApp) {
+        throw new Error("Playing videos in Redline is turned off in Settings.");
+      }
+      return videoIdOf(listingId);
     },
   };
 }
@@ -1197,8 +1229,13 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
 
 export function createMockBridge(
   load: () => Promise<unknown>,
-  options?: { seedReports?: readonly BugReport[] },
+  options?: {
+    seedReports?: readonly BugReport[];
+    /** Called with the video id the default way would have opened (tests only). */
+    onVideoOpened?: (youtubeId: string) => void;
+  },
 ): Bridge {
+  const settings = createMockSettings();
   const { reports, support } = createMockReportsAndSupport(options?.seedReports);
 
   async function loadCatalogue(): Promise<CatalogueStatus> {
@@ -1231,7 +1268,8 @@ export function createMockBridge(
   return {
     kind: "mock",
     setup: createMockSetup(load),
-    settings: createMockSettings(),
+    settings,
+    video: createMockVideo(load, settings, options?.onVideoOpened),
     cache: createMockCache(),
     updater: mockUpdater,
     favourites: createMockFavourites(),

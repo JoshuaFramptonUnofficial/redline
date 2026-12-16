@@ -27,6 +27,7 @@ import {
   PictureGallery,
   StatCell,
   type GalleryPicture,
+  type GalleryVideo,
 } from "@/parts/blocks";
 import {
   Button,
@@ -44,6 +45,7 @@ import {
 import {
   kindLabel,
   resolveListingAvailability,
+  resolvePictureUrl,
   resolvePictureUrls,
   sortVersionsNewestFirst,
 } from "@/screens/browse";
@@ -113,6 +115,15 @@ export interface ModPageProps {
   localOnly?: boolean;
   /** The About text is the description the mod file carries, not store text: say so. */
   descriptionFromModFile?: boolean;
+  /**
+   * The default way to play the listing's video: opens the player's browser. Without it the
+   * video tile is not shown.
+   */
+  onOpenVideo?: () => void;
+  /** The experimental setting "Play videos in Redline": a press frames the video instead. */
+  videoInApp?: boolean;
+  /** Gives the checked 11-character id for the experimental frame. */
+  loadVideoEmbedId?: () => Promise<string>;
 }
 
 type ModTabId =
@@ -180,6 +191,9 @@ export function ModPage({
   onChangeAutoUpdateMode,
   localOnly = false,
   descriptionFromModFile = false,
+  onOpenVideo,
+  videoInApp = false,
+  loadVideoEmbedId,
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
   const [activeTab, setActiveTab] = useState<ModTabId>("about");
@@ -279,6 +293,19 @@ export function ModPage({
       })),
     [listing.screenshots, listing.title],
   );
+
+  // The video is the gallery's first tile; a mod found only on this PC never has one.
+  const galleryVideo = useMemo<GalleryVideo | undefined>(() => {
+    if (!listing.video || !onOpenVideo || localOnly) return undefined;
+    return {
+      title: listing.video.title,
+      thumbnail: resolvePictureUrl(listing.video.thumbnail ?? undefined),
+      mode: videoInApp && loadVideoEmbedId ? "inline" : "browser",
+      onOpenBrowser: onOpenVideo,
+      loadEmbedId: videoInApp ? loadVideoEmbedId : undefined,
+    };
+  }, [listing.video, onOpenVideo, localOnly, videoInApp, loadVideoEmbedId]);
+  const videoOffset = galleryVideo ? 1 : 0;
 
   const categoryLabel = kindLabel(listing.category, listing.kind);
 
@@ -809,7 +836,7 @@ export function ModPage({
             : null))
       : null;
 
-  const showPictureGallery = !localOnly || galleryPictures.length > 0;
+  const showPictureGallery = !localOnly || galleryPictures.length > 0 || Boolean(galleryVideo);
 
   return (
     <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3 pb-16">
@@ -1033,6 +1060,7 @@ export function ModPage({
       {showPictureGallery && (
         <PictureGallery
           pictures={galleryPictures}
+          video={galleryVideo}
           selected={selectedPicture}
           onSelect={setSelectedPicture}
           className="w-full"
@@ -1170,7 +1198,7 @@ export function ModPage({
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {galleryPictures.map((picture, index) => {
-                const isSelected = index === selectedPicture;
+                const isSelected = index + videoOffset === selectedPicture;
                 const failed = Boolean(failedPictures[picture.src]);
                 return (
                   <button
@@ -1178,7 +1206,7 @@ export function ModPage({
                     type="button"
                     aria-label={picture.alt}
                     aria-pressed={isSelected}
-                    onClick={() => setSelectedPicture(index)}
+                    onClick={() => setSelectedPicture(index + videoOffset)}
                     className={cn(
                       "relative aspect-video w-full cursor-pointer overflow-hidden rounded-2xl border bg-window transition-colors duration-(--time-state) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                       isSelected

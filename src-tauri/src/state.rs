@@ -140,6 +140,9 @@ pub struct LauncherState {
     pub glass_enabled: bool,
     #[serde(default)]
     pub cache_auto_clean: bool,
+    /// Experimental: play a listing's video inside Redline instead of in the browser.
+    #[serde(default)]
+    pub video_in_app: bool,
     #[serde(default)]
     pub previous_mod_hashes: BTreeMap<String, String>,
     #[serde(default)]
@@ -172,6 +175,7 @@ impl Default for LauncherState {
             start_page: default_start_page(),
             glass_enabled: true,
             cache_auto_clean: false,
+            video_in_app: false,
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -386,6 +390,7 @@ mod tests {
             start_page: "browse".to_string(),
             glass_enabled: false,
             cache_auto_clean: true,
+            video_in_app: true,
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -395,6 +400,25 @@ mod tests {
         let loaded = load_state(dir.path());
         assert_eq!(loaded, saved);
         assert!(!dir.path().join(STATE_TEMP_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn the_video_setting_is_off_in_an_old_state_file_and_survives_a_round_trip() {
+        let dir = TempDir::new("video-in-app");
+        let old_json =
+            r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "glassEnabled": false }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+        let loaded = load_state(dir.path());
+        assert!(!loaded.video_in_app);
+        assert!(!loaded.glass_enabled);
+        assert!(!LauncherState::default().video_in_app);
+
+        let saved = LauncherState {
+            video_in_app: true,
+            ..loaded
+        };
+        save_state(dir.path(), &saved).expect("save_state should succeed");
+        assert!(load_state(dir.path()).video_in_app);
     }
 
     #[test]

@@ -63,6 +63,18 @@ export interface CatalogueVersion {
   signaturePaths?: string[];
 }
 
+/**
+ * A listing's optional YouTube video, checked by the server. The launcher never takes a web
+ * address from it for the video itself: only the 11-character id, from which Rust builds the
+ * address. `thumbnail` is the server's own copy on the files host, or null for a plain tile.
+ */
+export interface CatalogueVideo {
+  /** Exactly 11 characters of `[A-Za-z0-9_-]`. */
+  youtubeId: string;
+  title: string | null;
+  thumbnail: string | null;
+}
+
 export interface CatalogueListing {
   id: string;
   kind: ListingKind;
@@ -82,6 +94,8 @@ export interface CatalogueListing {
   license?: string | null;
   brokenForBuilds: number[];
   versions: CatalogueVersion[];
+  /** Optional: absent means no video. */
+  video?: CatalogueVideo;
 }
 
 export interface Catalogue {

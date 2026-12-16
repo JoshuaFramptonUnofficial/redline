@@ -652,6 +652,12 @@ export interface LauncherSettings {
   cacheAutoClean: boolean;
   /** Opt-in crash reports. */
   crashReports: boolean;
+  /**
+   * Experimental, off by default: a listing's video plays inside Redline (a frame from
+   * youtube-nocookie.com, loaded only after the player presses play) instead of opening the
+   * browser. An older settings file without it reads as off.
+   */
+  videoInApp: boolean;
 }
 
 export interface SettingsBridge {
@@ -731,12 +737,28 @@ export interface Bridge {
   readonly setup: SetupBridge;
   /** Start page, frosted glass, cache auto-clean and crash reports (F12). */
   readonly settings: SettingsBridge;
+  /** A listing's YouTube video: open in the browser, or the id for the experimental player. */
+  readonly video: VideoBridge;
   /** PackageCache gauge and safe clean-up (F10). */
   readonly cache: CacheBridge;
   /** The launcher's own updates (F11). */
   readonly updater: UpdaterBridge;
   /** The window the interface is shown in. */
   readonly window: WindowBridge;
+}
+
+/**
+ * A listing's YouTube video. Both calls take only the listing id: Rust finds the video in the
+ * verified catalogue, so no web address ever comes from the interface.
+ */
+export interface VideoBridge {
+  /** The default way: opens the video in the player's own browser. */
+  open(listingId: string): Promise<void>;
+  /**
+   * The checked 11-character id for the experimental in-Redline player. Refused while
+   * `videoInApp` is off. The interface checks the pattern again before it builds the frame.
+   */
+  embedId(listingId: string): Promise<string>;
 }
 
 /** What the title bar needs of the window itself. */

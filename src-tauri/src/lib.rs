@@ -11,6 +11,7 @@ pub mod mods;
 pub mod reports;
 pub mod state;
 pub mod updater;
+pub mod video;
 mod window;
 
 use std::collections::BTreeMap;
@@ -1527,6 +1528,7 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         glass_enabled: saved.glass_enabled,
         crash_reports: saved.crash_reports,
         cache_auto_clean: saved.cache_auto_clean,
+        video_in_app: saved.video_in_app,
     }
 }
 
@@ -1552,8 +1554,45 @@ fn set_launcher_settings(
     saved.glass_enabled = settings.glass_enabled;
     saved.crash_reports = settings.crash_reports;
     saved.cache_auto_clean = settings.cache_auto_clean;
+    saved.video_in_app = settings.video_in_app;
     state::save_state(&dir, &saved)?;
     Ok(settings)
+}
+
+/// Opens a listing's video in the player's default browser. Takes only the listing id: Rust
+/// finds the video in the verified catalogue, re-checks its 11-character id and builds the
+/// YouTube address itself, so no address ever comes from the page.
+#[tauri::command]
+fn open_listing_video(listing_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let catalogue = load_verified_catalogue(&dir)?;
+    let res = video::open_listing_video_in_browser(&catalogue, &listing_id);
+    match &res {
+        Ok(()) => logging::log_event(
+            &dir,
+            "open_listing_video",
+            &[("listing", &listing_id), ("outcome", "ok")],
+        ),
+        Err(reason) => logging::log_error(
+            &dir,
+            "open_listing_video",
+            &[("listing", &listing_id)],
+            reason,
+        ),
+    }
+    res
+}
+
+/// The 11-character video id of a listing for the experimental in-Redline player. Refused
+/// while the setting is off, so nothing can ask for a frame address unless the player chose it.
+#[tauri::command]
+fn get_listing_video_id(listing_id: String, app: tauri::AppHandle) -> Result<String, String> {
+    let dir = state_dir(&app)?;
+    if !state::load_state(&dir).video_in_app {
+        return Err("Playing videos in Redline is turned off in Settings.".to_string());
+    }
+    let catalogue = load_verified_catalogue(&dir)?;
+    video::listing_video_id(&catalogue, &listing_id)
 }
 
 /// Measures the game's `PackageCache\v1` folder (F10): total and reclaimable bytes.
@@ -2374,6 +2413,8 @@ pub fn run() {
         list_queued_support_requests,
         get_launcher_settings,
         set_launcher_settings,
+        open_listing_video,
+        get_listing_video_id,
         get_cache_status,
         clean_cache,
         check_launcher_update,
@@ -2441,6 +2482,8 @@ pub fn run() {
         list_queued_support_requests,
         get_launcher_settings,
         set_launcher_settings,
+        open_listing_video,
+        get_listing_video_id,
         get_cache_status,
         clean_cache,
         check_launcher_update,

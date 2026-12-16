@@ -522,8 +522,10 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       glassEnabled: false,
       cacheAutoClean: true,
       crashReports: true,
+      videoInApp: true,
     });
     expect(await bridge.settings.get()).toEqual(saved);
+    expect(saved.videoInApp).toBe(true);
 
     const before = await bridge.cache.status();
     expect(before.overThreshold).toBe(true);
@@ -531,5 +533,58 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     expect(cleaned.outcome).toBe("cleaned");
     expect((await bridge.cache.status()).overThreshold).toBe(false);
     expect((await bridge.cache.clean()).outcome).toBe("nothingToClean");
+  });
+
+  describe("video", () => {
+    const VIDEO = { youtubeId: "dQw4w9WgXcQ", title: null, thumbnail: null };
+
+    function bridgeWithVideo() {
+      const base = samplePayload();
+      const payload = {
+        ...base,
+        listings: [
+          { ...base.listings[0], id: "has-video", video: VIDEO },
+          { ...base.listings[0], id: "no-video" },
+        ],
+      };
+      const opened: string[] = [];
+      const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }), {
+        onVideoOpened: (id) => opened.push(id),
+      });
+      return { bridge, opened };
+    }
+
+    const SETTINGS_OFF = {
+      startPage: "home",
+      glassEnabled: true,
+      cacheAutoClean: false,
+      crashReports: false,
+      videoInApp: false,
+    } as const;
+
+    it("starts with the in-Redline player off", async () => {
+      const { bridge } = bridgeWithVideo();
+      expect((await bridge.settings.get()).videoInApp).toBe(false);
+    });
+
+    it("opens a listing's video by its id alone, and refuses an unknown listing or no video", async () => {
+      const { bridge, opened } = bridgeWithVideo();
+      await bridge.video.open("has-video");
+      expect(opened).toEqual(["dQw4w9WgXcQ"]);
+      await expect(bridge.video.open("no-video")).rejects.toThrow(/no video/);
+      await expect(bridge.video.open("nope")).rejects.toThrow(/not in the mods list/);
+      expect(opened).toHaveLength(1);
+    });
+
+    it("hands out the frame id only while the setting is on", async () => {
+      const { bridge, opened } = bridgeWithVideo();
+      await expect(bridge.video.embedId("has-video")).rejects.toThrow(/turned off/);
+      await bridge.settings.set({ ...SETTINGS_OFF, videoInApp: true });
+      expect(await bridge.video.embedId("has-video")).toBe("dQw4w9WgXcQ");
+      await expect(bridge.video.embedId("no-video")).rejects.toThrow(/no video/);
+      expect(opened).toEqual([]);
+      await bridge.settings.set(SETTINGS_OFF);
+      await expect(bridge.video.embedId("has-video")).rejects.toThrow(/turned off/);
+    });
   });
 });

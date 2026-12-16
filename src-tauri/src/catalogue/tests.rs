@@ -427,6 +427,12 @@ fn dev_browse_fixture_verifies_and_holds_only_project_05_revive() {
     assert_eq!(catalogue.listings[0].id, "legacy05.module3-active-26369083");
     assert_eq!(catalogue.listings[0].title, "Project 05 Revive");
     assert!(is_valid_mod_id(&catalogue.listings[0].id));
+    let video = catalogue.listings[0]
+        .video
+        .as_ref()
+        .expect("a placeholder video");
+    assert!(is_valid_youtube_id(&video.youtube_id));
+    assert_eq!(video.thumbnail, None);
     let builds: Vec<u64> = catalogue.builds.iter().map(|entry| entry.build).collect();
     assert_eq!(builds, vec![26_369_083, 26_748_874, 27_174_492]);
 }
@@ -623,4 +629,94 @@ fn signature_paths_over_the_limits_are_malformed() {
         overlay_payload_with_signature(&format!(r#","signaturePaths":[{}]"#, sixty_four.join(",")));
     let envelope = signed_envelope(&signing, &payload_text, "dev");
     assert!(parse_and_verify(envelope.as_bytes(), &trusted, None).is_ok());
+}
+
+fn payload_with_video(video_json: &str) -> String {
+    let base = overlay_payload_with_signature("");
+    base.replacen(
+        r#""brokenForBuilds":[],"versions""#,
+        &format!(r#""brokenForBuilds":[]{video_json},"versions""#),
+        1,
+    )
+}
+
+const FILES_PICS: &str = "https://files.wotwmods.download/pics";
+
+#[test]
+fn a_listing_video_is_accepted_and_round_trips() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    for video_json in [
+        format!(
+            r#","video":{{"youtubeId":"dQw4w9WgXcQ","title":"A trailer","thumbnail":"{FILES_PICS}/slythixx.melonloader/video.webp"}}"#
+        ),
+        r#","video":{"youtubeId":"a_b-c1D2e3F","title":null,"thumbnail":null}"#.to_string(),
+    ] {
+        let payload_text = payload_with_video(&video_json);
+        assert!(payload_text.contains("youtubeId"));
+        let envelope = signed_envelope(&signing, &payload_text, "dev");
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        assert!(catalogue.listings[0].video.is_some());
+        let payload_value: serde_json::Value = serde_json::from_str(&payload_text).unwrap();
+        assert_eq!(serde_json::to_value(&catalogue).unwrap(), payload_value);
+    }
+}
+
+#[test]
+fn a_catalogue_without_a_video_still_validates() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    for payload_text in [full_payload_text(), overlay_payload_with_signature("")] {
+        let envelope = signed_envelope(&signing, &payload_text, "dev");
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        assert!(
+            catalogue
+                .listings
+                .iter()
+                .all(|listing| listing.video.is_none())
+        );
+        let payload_value: serde_json::Value = serde_json::from_str(&payload_text).unwrap();
+        assert_eq!(serde_json::to_value(&catalogue).unwrap(), payload_value);
+    }
+}
+
+#[test]
+fn a_video_with_a_bad_id_or_thumbnail_host_is_malformed() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let cases = [
+        r#","video":{"youtubeId":"short","title":null,"thumbnail":null}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXcQx","title":null,"thumbnail":null}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXc!","title":null,"thumbnail":null}"#.to_string(),
+        r#","video":{"youtubeId":"","title":null,"thumbnail":null}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXcQ","title":null,"thumbnail":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXcQ","title":null,"thumbnail":"https://files.wotwmods.download.evil.example/pics/a/video.webp"}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXcQ","title":null,"thumbnail":"http://files.wotwmods.download/pics/a/video.webp"}"#.to_string(),
+        r#","video":{"youtubeId":"dQw4w9WgXcQ","title":null,"thumbnail":"https://files.wotwmods.download/pics/a/video.webp?x=1"}"#.to_string(),
+    ];
+    for video_json in cases {
+        let payload_text = payload_with_video(&video_json);
+        let envelope = signed_envelope(&signing, &payload_text, "dev");
+        let error = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap_err();
+        assert!(
+            matches!(error, CatalogueError::Malformed(_)),
+            "{video_json:.90} should be malformed, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_video_id_and_thumbnail_rules_stand_alone() {
+    assert!(is_valid_youtube_id("dQw4w9WgXcQ"));
+    assert!(is_valid_youtube_id("-_-_-_-_-_-"));
+    assert!(!is_valid_youtube_id("dQw4w9WgXc"));
+    assert!(!is_valid_youtube_id("dQw4w9WgXcQ "));
+    assert!(!is_valid_youtube_id("dQw4w9WgX\u{e9}"));
+    assert!(is_valid_video_thumbnail(&format!(
+        "{FILES_PICS}/x.y/video.webp"
+    )));
+    assert!(!is_valid_video_thumbnail(&format!("{FILES_PICS}/")));
+    assert!(!is_valid_video_thumbnail(&format!(
+        "{FILES_PICS}/../x.webp"
+    )));
 }

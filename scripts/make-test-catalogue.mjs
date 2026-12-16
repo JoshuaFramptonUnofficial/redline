@@ -451,6 +451,9 @@ const DEV_BROWSE_LISTINGS = [
       "Requires Windows x64 and game build 26748874 or newer, tested on build 27174492. " +
       "This mod is not officially endorsed by the game or Paramount.",
     screenshotCount: 4,
+    // A placeholder of the right shape (11 characters), not a real video. The thumbnail is null
+    // so the plain play tile shows; the real picture copy comes from the server.
+    video: { youtubeId: "REVIVE-demo", title: "Project 05 Revive: placeholder video", thumbnail: null },
     versions: [
       {
         version: "2.0.0",
@@ -639,7 +642,7 @@ function toVersion(listing, versionSpec) {
 }
 
 function toListing(listingSpec) {
-  return {
+  const listing = {
     id: listingSpec.id,
     kind: listingSpec.kind,
     category: listingSpec.category,
@@ -654,6 +657,11 @@ function toListing(listingSpec) {
     brokenForBuilds: listingSpec.brokenForBuilds ?? [],
     versions: listingSpec.versions.map((versionSpec) => toVersion(listingSpec, versionSpec)),
   };
+  // Optional: only a listing with a video carries the key; absent means no video.
+  if (listingSpec.video) {
+    listing.video = listingSpec.video;
+  }
+  return listing;
 }
 
 function buildPayload() {

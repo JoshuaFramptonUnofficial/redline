@@ -313,6 +313,9 @@ pub struct LauncherSettings {
     pub glass_enabled: bool,
     pub crash_reports: bool,
     pub cache_auto_clean: bool,
+    /// Experimental: play videos inside Redline. Absent in an older file means off.
+    #[serde(default)]
+    pub video_in_app: bool,
 }
 
 /// Validates a persisted start page choice (`home`, `browse`, or `my-mods`).
