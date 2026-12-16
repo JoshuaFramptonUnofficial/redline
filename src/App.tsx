@@ -15,6 +15,7 @@ import type {
   InstallProgressEvent,
   LauncherSettings,
   LauncherUpdateStatus,
+  ModActionResult,
   MyReportsSnapshot,
   QueuedSupportRequest,
   ReportCountsRecord,
@@ -24,6 +25,7 @@ import type {
   UpdatePreferences,
 } from "@/bridge/types";
 import { findDependentsOf, planRequiredDependencies } from "@/catalogue/dependencies";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 import { Confirm, TickBox } from "@/parts/controls";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
@@ -65,6 +67,7 @@ import {
   countWaitingUpdates,
   createLocalListingFallback,
   findAffectedInstalledPacks,
+  findPartsToSwitchOffWithDisplaced,
   hasEnabledMarkedMod,
   localOpenId,
   MyModsPage,
@@ -301,6 +304,12 @@ export default function App() {
   const prevNetworkOfflineRef = useRef(networkOffline);
   // Which installed ids are tools or overlays; they live outside the mods list (see mergeInstalledItems).
   const extraKindsRef = useRef<Map<string, "tool" | "overlay">>(new Map());
+  // What is installed and listed right now, for the switch handlers (see switchOffDisplacedParts).
+  const displacementRef = useRef<{
+    items: InstalledItem[];
+    listings: CatalogueListing[];
+    catalogueLoading: boolean;
+  }>({ items: [], listings: [], catalogueLoading: true });
 
   const refreshMods = useCallback(async () => {
     try {
@@ -936,20 +945,44 @@ export default function App() {
     }
   }, []);
 
+  // The game lets only one mod hold some slots (the tripod skin), so switching a mod on can switch
+  // another off. When that one is a part of a pack, the pack's other parts go off in the same move
+  // so a pack is never left half on. `before` is what was installed before the switch.
+  const switchOffDisplacedParts = useCallback(
+    async (before: InstalledItem[], result: ModActionResult, requestedIds: string[]) => {
+      if (result.outcome !== "ok") return;
+      const { listings, catalogueLoading } = displacementRef.current;
+      const rest = findPartsToSwitchOffWithDisplaced({
+        before,
+        after: mergeInstalledItems(result.snapshot, listings, { catalogueLoading }),
+        requestedIds,
+        listings,
+        installedPacks: result.snapshot.installedPacks,
+      });
+      if (rest.length === 0) return;
+      const followUp = await bridge.mods.setManyEnabled(rest, false);
+      setModsSnapshot(followUp.snapshot);
+    },
+    [],
+  );
+
   const executeSetManyEnabled = useCallback(
     async (modIds: string[], enabled: boolean) => {
       try {
+        const before = displacementRef.current.items;
         const result = await bridge.mods.setManyEnabled(modIds, enabled);
         setModsSnapshot(result.snapshot);
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "setManyEnabled", modIds, enabled });
+        } else if (enabled) {
+          await switchOffDisplacedParts(before, result, modIds);
         }
       } catch {
         void refreshMods();
       }
     },
-    [refreshMods],
+    [refreshMods, switchOffDisplacedParts],
   );
 
   const loadedCatalogue =
@@ -970,6 +1003,8 @@ export default function App() {
   const installedById = useMemo(() => linkedItemsById(installedItems), [installedItems]);
 
   const installedPacks = useMemo(() => modsSnapshot?.installedPacks ?? [], [modsSnapshot]);
+
+  displacementRef.current = { items: installedItems, listings: allListings, catalogueLoading };
 
   // What a bug report may be about: a mod Redline knows, or a file with an id of its own. A file
   // of unknown origin that only wears a listing's id is left out, so a report cannot land on
@@ -1789,18 +1824,24 @@ export default function App() {
   );
 
   // Mods switch through the profile, overlays through their manifest; both answer the same way.
-  const setEnabledById = useCallback(async (id: string, enabled: boolean) => {
-    const result =
-      extraKindsRef.current.get(id) === "overlay"
+  const setEnabledById = useCallback(
+    async (id: string, enabled: boolean) => {
+      const before = displacementRef.current.items;
+      const isOverlay = extraKindsRef.current.get(id) === "overlay";
+      const result = isOverlay
         ? await bridge.mods.setOverlayEnabled(id, enabled)
         : await bridge.mods.setEnabled(id, enabled);
-    setModsSnapshot(result.snapshot);
-    if (result.outcome === "conflict" || result.outcome === "error") {
-      const reason = result.reason;
-      setInstallErrors((prev) => ({ ...prev, [id]: reason }));
-    }
-    return result;
-  }, []);
+      setModsSnapshot(result.snapshot);
+      if (result.outcome === "conflict" || result.outcome === "error") {
+        const reason = result.reason;
+        setInstallErrors((prev) => ({ ...prev, [id]: reason }));
+      } else if (enabled && !isOverlay) {
+        await switchOffDisplacedParts(before, result, [id]);
+      }
+      return result;
+    },
+    [switchOffDisplacedParts],
+  );
 
   const handleToggleMod = useCallback(
     (id: string, enabled: boolean) => {

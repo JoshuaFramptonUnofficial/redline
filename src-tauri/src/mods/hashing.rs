@@ -12,6 +12,11 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use crate::state;
@@ -30,6 +35,127 @@ pub const MODS_HASHED_EVENT: &str = "redline://mods-hashed";
 
 /// How often one file is tried again when it changes while it is being read.
 const MAX_ATTEMPTS_PER_FILE: u8 = 3;
+
+/// What this process knows about one file's hash, at the size and modified time it was read at.
+enum Shared {
+    /// Some thread is reading the file right now.
+    Hashing,
+    /// Read to the end; the thread that saves it in `state.json` may not have done so yet.
+    Hashed {
+        size_bytes: u64,
+        modified_secs: u64,
+        sha256: String,
+    },
+    /// Could not be read, or kept changing while it was read: it is not waited for any more.
+    GaveUp { size_bytes: u64, modified_secs: u64 },
+}
+
+fn shared_hashes() -> &'static (Mutex<BTreeMap<PathBuf, Shared>>, Condvar) {
+    static SHARED: OnceLock<(Mutex<BTreeMap<PathBuf, Shared>>, Condvar)> = OnceLock::new();
+    SHARED.get_or_init(|| (Mutex::new(BTreeMap::new()), Condvar::new()))
+}
+
+fn lock_shared(
+    lock: &'static Mutex<BTreeMap<PathBuf, Shared>>,
+) -> MutexGuard<'static, BTreeMap<PathBuf, Shared>> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Removes the "reading" mark when the reader leaves, even by a panic, so nobody waits for ever.
+struct HashingMark {
+    path: PathBuf,
+    result: Option<Shared>,
+}
+
+impl Drop for HashingMark {
+    fn drop(&mut self) {
+        let (lock, wake) = shared_hashes();
+        let mut known = lock_shared(lock);
+        match self.result.take() {
+            Some(result) => {
+                known.insert(self.path.clone(), result);
+            }
+            None => {
+                known.remove(&self.path);
+            }
+        }
+        wake.notify_all();
+    }
+}
+
+/// The SHA-256 of a `.wotwmod` file at the size and modified time given, read once per process
+/// however many callers ask: the background hashing thread and the cache gauge both come here,
+/// so a file one of them is reading is waited for by the other, and one already read is not read
+/// again. A file the reader had to give up on is read again by the next caller.
+pub fn sha256_shared(path: &Path, size_bytes: u64, modified_secs: u64) -> Result<String, String> {
+    let (lock, wake) = shared_hashes();
+    let mut known = lock_shared(lock);
+    loop {
+        match known.get(path) {
+            Some(Shared::Hashing) => {
+                known = wake
+                    .wait(known)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(Shared::Hashed {
+                size_bytes: size,
+                modified_secs: modified,
+                sha256,
+            }) if *size == size_bytes && *modified == modified_secs => {
+                return Ok(sha256.clone());
+            }
+            _ => break,
+        }
+    }
+    known.insert(path.to_path_buf(), Shared::Hashing);
+    drop(known);
+
+    let mut mark = HashingMark {
+        path: path.to_path_buf(),
+        result: None,
+    };
+    #[cfg(test)]
+    tests::count_a_read(path);
+    let sha256 = sha256_file_lower(path)?;
+    // A file replaced or still being copied while it was read says nothing: the caller may try again.
+    if file_stamp(path) != Some((size_bytes, modified_secs)) {
+        return Err("The file changed while it was being read.".to_string());
+    }
+    mark.result = Some(Shared::Hashed {
+        size_bytes,
+        modified_secs,
+        sha256: sha256.clone(),
+    });
+    Ok(sha256)
+}
+
+/// Notes that a file at this size and modified time could not be hashed, so it is no longer
+/// reported as waiting for a hash (it is shown as an unknown mod) until it changes.
+fn give_up_on(path: &Path, size_bytes: u64, modified_secs: u64) {
+    let (lock, _) = shared_hashes();
+    lock_shared(lock).insert(
+        path.to_path_buf(),
+        Shared::GaveUp {
+            size_bytes,
+            modified_secs,
+        },
+    );
+}
+
+fn has_given_up_on(disk_mod: &DiskMod) -> bool {
+    let (lock, _) = shared_hashes();
+    matches!(
+        lock_shared(lock).get(&disk_mod.path),
+        Some(Shared::GaveUp { size_bytes, modified_secs })
+            if *size_bytes == disk_mod.size_bytes && *modified_secs == disk_mod.modified_secs
+    )
+}
+
+/// True for a `.wotwmod` file whose hash is still to come: no usable record, and the hashing
+/// thread has not given up on it. A file it gave up on settles as an unknown mod.
+pub fn is_hash_pending(disk_mod: &DiskMod, saved: &LauncherState) -> bool {
+    !disk_mod.is_folder && recorded_hash(disk_mod, saved).is_none() && !has_given_up_on(disk_mod)
+}
 
 /// The key a file's record is kept under: its lower-case file name (Windows ignores case).
 pub fn file_key(path: &Path) -> Option<String> {
@@ -107,10 +233,7 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
 /// True when some `.wotwmod` file in `Mods\` has no remembered hash yet.
 pub fn has_pending_files(data_dir: &Path, saved: &LauncherState) -> bool {
     scan_mods_dir(&mods_dir_for(data_dir))
-        .map(|mods| {
-            mods.iter()
-                .any(|entry| !entry.is_folder && recorded_hash(entry, saved).is_none())
-        })
+        .map(|mods| mods.iter().any(|entry| is_hash_pending(entry, saved)))
         .unwrap_or(false)
 }
 
@@ -136,13 +259,20 @@ where
             .filter_map(|entry| file_key(&entry.path))
             .collect();
 
-        let next = disk_mods.iter().find(|entry| {
-            !entry.is_folder
-                && recorded_hash(entry, &saved).is_none()
-                && file_key(&entry.path).is_some_and(|key| {
-                    attempts.get(&key).copied().unwrap_or(0) < MAX_ATTEMPTS_PER_FILE
-                })
-        });
+        let tried_out = |entry: &DiskMod| {
+            file_key(&entry.path).is_some_and(|key| {
+                attempts.get(&key).copied().unwrap_or(0) >= MAX_ATTEMPTS_PER_FILE
+            })
+        };
+        // A file that could not be read in its allowed attempts stops counting as "waiting".
+        for entry in &disk_mods {
+            if is_hash_pending(entry, &saved) && tried_out(entry) {
+                give_up_on(&entry.path, entry.size_bytes, entry.modified_secs);
+            }
+        }
+        let next = disk_mods
+            .iter()
+            .find(|entry| is_hash_pending(entry, &saved) && !tried_out(entry));
         let Some(next) = next else {
             // Nothing left to hash: tidy the records of files that are gone.
             let _guard = state::lock_state_writes();
@@ -157,13 +287,9 @@ where
         };
         *attempts.entry(key.clone()).or_insert(0) += 1;
 
-        let Ok(sha256) = sha256_file_lower(&next.path) else {
+        let Ok(sha256) = sha256_shared(&next.path, next.size_bytes, next.modified_secs) else {
             continue;
         };
-        // A file replaced or still being copied while it was read says nothing: try it again.
-        if file_stamp(&next.path) != Some((next.size_bytes, next.modified_secs)) {
-            continue;
-        }
 
         {
             let _guard = state::lock_state_writes();
@@ -198,6 +324,20 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
+    static READS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    /// Called by `sha256_shared` each time it really starts reading a file.
+    pub(super) fn count_a_read(path: &Path) {
+        *READS
+            .lock()
+            .expect("reads")
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    fn reads_of(path: &Path) -> usize {
+        READS.lock().expect("reads").get(path).copied().unwrap_or(0)
+    }
 
     struct TempDir(PathBuf);
 
@@ -413,5 +553,107 @@ mod tests {
             saved.file_hashes["a.wotwmod"].sha256,
             saved.file_hashes["copy-of-a.wotwmod"].sha256
         );
+    }
+
+    #[test]
+    fn many_callers_asking_for_one_file_read_it_once() {
+        let dir = TempDir::new("shared");
+        let path = dir.0.join("big.wotwmod");
+        write_mod(&path, "big.mod", &vec![7u8; 4 * 1024 * 1024]);
+        let (size_bytes, modified_secs) = file_stamp(&path).expect("stamp");
+
+        let answers: Vec<String> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| sha256_shared(&path, size_bytes, modified_secs)))
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().expect("join").expect("hash"))
+                .collect()
+        });
+        assert!(answers.iter().all(|sha| *sha == answers[0]));
+        assert_eq!(answers[0], sha256_file_lower(&path).expect("hash"));
+        assert_eq!(reads_of(&path), 1);
+
+        // Asked again later (the gauge after the thread, or the other way round): still no read.
+        sha256_shared(&path, size_bytes, modified_secs).expect("again");
+        assert_eq!(reads_of(&path), 1);
+
+        // A file that changed has another size or time: it is read again.
+        write_mod(&path, "big.mod", b"much smaller");
+        let (size_bytes, modified_secs) = file_stamp(&path).expect("stamp");
+        let fresh = sha256_shared(&path, size_bytes, modified_secs).expect("fresh");
+        assert_eq!(fresh, sha256_file_lower(&path).expect("hash"));
+        assert_eq!(reads_of(&path), 2);
+    }
+
+    #[test]
+    fn the_cache_gauge_reads_no_file_the_thread_has_read() {
+        let dir = TempDir::new("gauge");
+        let data_dir = dir.0.join("data");
+        let state_dir = dir.0.join("state");
+        let mods_dir = mods_dir_for(&data_dir);
+        fs::create_dir_all(&mods_dir).expect("mods dir");
+        let path = mods_dir.join("a.wotwmod");
+        write_mod(&path, "a.mod", b"payload");
+
+        // The thread has read the file but has not saved it yet (state.json is still empty).
+        let (size_bytes, modified_secs) = file_stamp(&path).expect("stamp");
+        let sha = sha256_shared(&path, size_bytes, modified_secs).expect("thread hash");
+        assert_eq!(reads_of(&path), 1);
+
+        let saved = state::load_state(&state_dir);
+        let hashes =
+            super::super::cache::collect_installed_mod_hashes(&data_dir, &saved).expect("gauge");
+        assert!(hashes.contains(&sha));
+        assert_eq!(reads_of(&path), 1);
+
+        // The other way round: a hash the gauge worked out is not worked out again by the thread.
+        let second = mods_dir.join("b.wotwmod");
+        write_mod(&second, "b.mod", b"other payload");
+        let hashes =
+            super::super::cache::collect_installed_mod_hashes(&data_dir, &saved).expect("gauge");
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(reads_of(&second), 1);
+        assert_eq!(hash_pending_files(&data_dir, &state_dir, || {}), 2);
+        assert_eq!(reads_of(&second), 1);
+        assert_eq!(reads_of(&path), 1);
+    }
+
+    #[test]
+    fn a_file_given_up_on_is_no_longer_waiting_until_it_changes() {
+        let dir = TempDir::new("give-up");
+        let data_dir = dir.0.join("data");
+        let mods_dir = mods_dir_for(&data_dir);
+        fs::create_dir_all(&mods_dir).expect("mods dir");
+        let path = mods_dir.join("odd.wotwmod");
+        write_mod(&path, "odd.mod", b"one");
+        let entry = disk_mod_for(&path, "odd.mod");
+        let saved = LauncherState::default();
+        assert!(is_hash_pending(&entry, &saved));
+        assert!(has_pending_files(&data_dir, &saved));
+
+        give_up_on(&path, entry.size_bytes, entry.modified_secs);
+        assert!(!is_hash_pending(&entry, &saved));
+        assert!(!has_pending_files(&data_dir, &saved));
+
+        // A different size or time is a different file: it waits for its hash again.
+        let mut changed = entry.clone();
+        changed.size_bytes += 1;
+        assert!(is_hash_pending(&changed, &saved));
+
+        // A folder is never waiting, and a remembered hash ends the wait too.
+        let mut folder = entry.clone();
+        folder.is_folder = true;
+        assert!(!is_hash_pending(&folder, &saved));
+        let mut known = LauncherState::default();
+        remember_file_hash(
+            &mut known,
+            &path,
+            &"ab".repeat(32),
+            changed.size_bytes,
+            changed.modified_secs,
+        );
+        assert!(!is_hash_pending(&changed, &known));
     }
 }

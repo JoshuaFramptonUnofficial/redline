@@ -73,6 +73,15 @@ export interface InstalledItem extends InstalledModInfo {
   pulled: PulledReason | null;
 }
 
+/**
+ * What is on this PC, by listing id (see `linkedItemsById`). `hashesPending` is true while some
+ * file's hash is still being worked out: such a file is not in the map yet, though it may turn
+ * out to be a part of a pack, so nothing may be said about a part being missing until it settles.
+ */
+export type InstalledLookup = ReadonlyMap<string, InstalledItem> & {
+  readonly hashesPending: boolean;
+};
+
 /** The mods Redline cannot name: not recognised by hash, and not waiting for a hash either. */
 export function isUnknownMod(item: InstalledItem): boolean {
   return item.listingId === null && !item.hashPending;

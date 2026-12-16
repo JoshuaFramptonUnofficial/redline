@@ -5,6 +5,7 @@ import type {
   InstalledModInfo,
 } from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
+import { linkedItemsById } from "@/screens/install-flow/install-chain";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import {
   buildGameFolderFindings,
@@ -14,6 +15,7 @@ import {
   entryTileState,
   filterInstalledMods,
   findAffectedInstalledPacks,
+  findPartsToSwitchOffWithDisplaced,
   hasEnabledMarkedMod,
   isPackInstalled,
   LOCAL_MOD_PICTURE,
@@ -767,6 +769,45 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(none.installed).toBe(false);
   });
 
+  it("says nothing is missing while a file's hash is still being worked out", () => {
+    const core = makeInstalled({ id: "pack.part.core", version: "1.1.0" });
+    // The rig file is on the PC but its hash is not known yet, so it cannot be told from a
+    // stranger: the pack must not claim the rig is missing.
+    const pending = makeUnknown({ id: "pack.part.rig", hashPending: true });
+
+    const waiting = buildInstalledModEntries({
+      mods: [core, pending],
+      listings: [packA, partCore, partRig, partOpt],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    const waitingPack = waiting.find((entry) => entry.id === "pack.alpha");
+    expect(waitingPack?.missingRequiredPartIds).toEqual([]);
+    expect(entryTileState(waitingPack!, false).missingParts).toBe(false);
+
+    // Once the hash is known and it is not the rig, the warning comes back.
+    const settled = buildInstalledModEntries({
+      mods: [core, { ...pending, hashPending: false }],
+      listings: [packA, partCore, partRig, partOpt],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(settled.find((entry) => entry.id === "pack.alpha")?.missingRequiredPartIds).toEqual([
+      "pack.part.rig",
+    ]);
+
+    // The same through the lookup the pages use.
+    const lookup = linkedItemsById([core, pending]);
+    expect(lookup.hashesPending).toBe(true);
+    expect(
+      resolvePackInstalledState(packA, allListings, lookup, 27181).missingRequiredPartIds,
+    ).toEqual([]);
+    expect(
+      resolvePackInstalledState(packA, allListings, linkedItemsById([core]), 27181)
+        .missingRequiredPartIds,
+    ).toEqual(["pack.part.rig"]);
+  });
+
   it("rolls up pack shield (every installed part scanned), on/off, updates, marks, and install progress", () => {
     const installedById = new Map<string, InstalledModInfo>([
       [
@@ -1195,5 +1236,111 @@ describe("resolveAutoUpdate", () => {
     const prefs = { ...on, perModOverrides: { a: true, b: false } };
     expect(resolveAutoUpdate(prefs, "part", ["a", "b"])).toBe(false);
     expect(resolveAutoUpdate(prefs, "part", ["a"])).toBe(true);
+  });
+});
+
+describe("findPartsToSwitchOffWithDisplaced", () => {
+  const listing = (id: string, parts?: string[], kind: CatalogueListing["kind"] = "mod") =>
+    makeListing({
+      id,
+      kind,
+      parts: (parts ?? []).map((modId) => ({ modId, required: true })),
+    });
+  // Two tripod packs (skin + horns each), one shared sound part, and a lone mod.
+  const skinA = listing("a.skin");
+  const hornsA = listing("a.horns");
+  const skinB = listing("b.skin");
+  const hornsB = listing("b.horns");
+  const shared = listing("shared.sound");
+  const lone = listing("lone.mod");
+  const packOne = listing("pack.one", ["a.skin", "a.horns", "shared.sound"], "pack");
+  const packTwo = listing("pack.two", ["b.skin", "b.horns", "shared.sound"], "pack");
+  const packThree = listing("pack.three", ["shared.sound"], "pack");
+  const listings = [packOne, packTwo, packThree, skinA, hornsA, skinB, hornsB, shared, lone];
+
+  const items = (on: string[], ids: string[]) =>
+    ids.map((id) => makeInstalled({ id, enabled: on.includes(id) }));
+  const all = ["a.skin", "a.horns", "b.skin", "b.horns", "shared.sound", "lone.mod"];
+
+  it("switches off the rest of a pack whose skin lost the tripod slot", () => {
+    // Pack one is on; turning pack two on gave the tripod slot to b.skin, so a.skin went off.
+    const before = items(["a.skin", "a.horns"], all);
+    const after = items(["b.skin", "b.horns", "a.horns"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({
+        before,
+        after,
+        requestedIds: ["b.skin", "b.horns"],
+        listings,
+      }),
+    ).toEqual(["a.horns"]);
+  });
+
+  it("works the same when a single part is switched on", () => {
+    const before = items(["a.skin", "a.horns"], all);
+    const after = items(["b.skin", "a.horns"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["b.skin"], listings }),
+    ).toEqual(["a.horns"]);
+  });
+
+  it("does nothing when no slot was taken over", () => {
+    // Sound parts are not exclusive: switching more on switches nothing off.
+    const before = items(["a.skin", "a.horns"], all);
+    const after = items(["a.skin", "a.horns", "shared.sound"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["shared.sound"], listings }),
+    ).toEqual([]);
+    // Nothing was asked for and nothing changed.
+    expect(
+      findPartsToSwitchOffWithDisplaced({ before, after: before, requestedIds: [], listings }),
+    ).toEqual([]);
+  });
+
+  it("leaves a mod that is not in a pack alone, and keeps a part another pack still needs", () => {
+    // A lone mod pushed out: no pack, so nothing else moves.
+    const before = items(["lone.mod", "a.skin"], all);
+    const after = items(["a.skin"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["b.skin"], listings }),
+    ).toEqual([]);
+
+    // Pack one loses its skin but its sound part is also pack three's, which was not displaced:
+    // that one stays on, the pack's own horns go.
+    const beforeShared = items(["a.skin", "a.horns", "shared.sound"], all);
+    const afterShared = items(["b.skin", "a.horns", "shared.sound"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({
+        before: beforeShared,
+        after: afterShared,
+        requestedIds: ["b.skin"],
+        listings,
+        installedPacks: ["pack.one", "pack.three"],
+      }),
+    ).toEqual(["a.horns"]);
+  });
+
+  it("never switches off what was asked for, and names a part once for two displaced packs", () => {
+    // Pack two is turned on and its shared sound part was already on for pack one: the asked-for
+    // part stays on even though pack one is displaced.
+    const before = items(["a.skin", "a.horns", "shared.sound"], all);
+    const after = items(["b.skin", "b.horns", "a.horns", "shared.sound"], all);
+    expect(
+      findPartsToSwitchOffWithDisplaced({
+        before,
+        after,
+        requestedIds: ["b.skin", "b.horns", "shared.sound"],
+        listings,
+      }),
+    ).toEqual(["a.horns"]);
+  });
+
+  it("does not touch a pack none of whose parts is on this PC any more", () => {
+    // The displaced file is gone from the PC after the change: nothing to compare, nothing done.
+    const before = items(["a.skin"], all);
+    const after = items([], all.filter((id) => id !== "a.skin"));
+    expect(
+      findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["b.skin"], listings }),
+    ).toEqual([]);
   });
 });

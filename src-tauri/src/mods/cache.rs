@@ -242,7 +242,8 @@ pub(crate) fn sha256_file_lower(path: &Path) -> Result<String, String> {
 /// Collects lowercase SHA-256 hashes of all currently installed `.wotwmod` files in `Mods\`.
 ///
 /// Uses the remembered hash (`saved.file_hashes`, or the Defender scan record) as a fast path
-/// when the file's size and modified time still match, and streams SHA-256 from disk otherwise.
+/// when the file's size and modified time still match. Otherwise it asks for the hash through
+/// `hashing::sha256_shared`, which reads the file only if the background thread has not.
 pub fn collect_installed_mod_hashes(
     data_dir: &Path,
     saved: &LauncherState,
@@ -261,8 +262,14 @@ pub fn collect_installed_mod_hashes(
             hashes.insert(known);
             continue;
         }
-        // A mod that cannot be hashed must never make its cache entry look unused.
-        hashes.insert(sha256_file_lower(&disk_mod.path)?);
+        // Shared with the background hashing thread: a file it is reading is waited for and a
+        // file it has read is not read again. A mod that cannot be hashed must never make its
+        // cache entry look unused.
+        hashes.insert(super::hashing::sha256_shared(
+            &disk_mod.path,
+            disk_mod.size_bytes,
+            disk_mod.modified_secs,
+        )?);
     }
 
     // Be conservative: a `.wotwmod` the scanner skipped (unreadable `mod.json`) still

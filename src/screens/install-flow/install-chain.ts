@@ -4,6 +4,7 @@ import {
   buildHashIndex,
   resolveInstalledMod,
   type InstalledItem,
+  type InstalledLookup,
 } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 
@@ -180,14 +181,13 @@ export function mergeInstalledItems(
  * The catalogue lookup of what is installed: only items recognised as a listing, by that
  * listing's id. An unknown mod is never in it, even when its file carries a listing's id.
  */
-export function linkedItemsById(
-  items: readonly InstalledItem[],
-): Map<string, InstalledItem> {
+export function linkedItemsById(items: readonly InstalledItem[]): Map<string, InstalledItem> &
+  InstalledLookup {
   const map = new Map<string, InstalledItem>();
   for (const item of items) {
     if (item.listingId !== null) map.set(item.listingId, item);
   }
-  return map;
+  return Object.assign(map, { hashesPending: items.some((item) => item.hashPending === true) });
 }
 
 /** The dependency helpers' view of what is on this PC, from the merged installed items. */

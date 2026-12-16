@@ -456,7 +456,7 @@ pub fn build_installed_snapshot(
             .is_some_and(|p| p.is_enabled(&disk_mod.manifest.id));
         let scanned = is_scanned_clean(disk_mod, saved);
         let sha256 = hashing::recorded_hash(disk_mod, saved);
-        let hash_pending = !disk_mod.is_folder && sha256.is_none();
+        let hash_pending = hashing::is_hash_pending(disk_mod, saved);
         mods.push(InstalledModInfo {
             id: disk_mod.manifest.id.clone(),
             display_name,

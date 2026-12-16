@@ -14,6 +14,7 @@ import {
   type ListingAvailability,
 } from "@/screens/browse/catalogue-logic";
 import { resolvePictureUrl } from "@/screens/browse/dev-pictures";
+import { linkedItemsById } from "@/screens/install-flow/install-chain";
 
 /**
  * Tiny dark matte 16:9 SVG placeholder for unlisted local mods with no cover art,
@@ -324,7 +325,7 @@ export function isPackInstalled(
 export function resolvePackInstalledState(
   pack: CatalogueListing,
   allListings: readonly CatalogueListing[],
-  installedById: ReadonlyMap<string, InstalledModInfo>,
+  installedById: ReadonlyMap<string, InstalledModInfo> & { readonly hashesPending?: boolean },
   gameBuild: number | null,
   installing?: Readonly<Record<string, InstallProgressEvent>>,
   rememberedPackIds: readonly string[] = [],
@@ -334,10 +335,13 @@ export function resolvePackInstalledState(
   const installedPartIds = uniquePartIds(pack).filter((id) => installedById.has(id));
 
   // Only a required part can be missing: an optional part that is not on this PC is a choice.
+  // While a file's hash is still being worked out that file may be the part, so nothing is
+  // missing yet: the warning waits until every file is known (a file that cannot be read stops
+  // counting as pending, so it always settles).
   const requiredIds = new Set(pack.parts.filter((part) => part.required).map((part) => part.modId));
-  const missingRequiredPartIds = uniquePartIds(pack).filter(
-    (id) => requiredIds.has(id) && !installedById.has(id),
-  );
+  const missingRequiredPartIds = installedById.hashesPending
+    ? []
+    : uniquePartIds(pack).filter((id) => requiredIds.has(id) && !installedById.has(id));
 
   const listingById = new Map<string, CatalogueListing>();
   for (const item of allListings) {
@@ -507,6 +511,61 @@ export function parseLocalOpenId(openId: string): string | null {
 }
 
 /**
+ * A pack's parts go on and off together. The game lets only one mod hold some slots (the tripod
+ * skin, and the exclusive content profiles), so switching one mod on can switch another off. When
+ * the one switched off is a part of a pack, the rest of that pack's parts that are still on would
+ * be left half working: this names them so they can be switched off in the same move.
+ *
+ * `before` and `after` are the installed items around the change and `requestedIds` what was
+ * asked for. A mod that was on, is off now and was not asked for is "displaced". Left alone:
+ * the requested mods themselves, and a part that another pack, one not displaced, also lists
+ * (that pack still needs it). Slots that are not exclusive never displace anything, so a change
+ * to them gives an empty list.
+ */
+export function findPartsToSwitchOffWithDisplaced({
+  before,
+  after,
+  requestedIds,
+  listings,
+  installedPacks = [],
+}: {
+  before: readonly InstalledItem[];
+  after: readonly InstalledItem[];
+  requestedIds: readonly string[];
+  listings: readonly CatalogueListing[];
+  installedPacks?: readonly string[];
+}): string[] {
+  const requested = new Set(requestedIds);
+  const afterById = linkedItemsById(after);
+  const wasOn = new Set(before.filter((item) => item.enabled).map((item) => item.id));
+  const displaced = new Set(
+    [...wasOn].filter((id) => {
+      const now = afterById.get(id);
+      return now !== undefined && !now.enabled && !requested.has(id);
+    }),
+  );
+  if (displaced.size === 0) return [];
+
+  const shown = resolveShownPacks(listings, afterById, installedPacks);
+  const packs = listings.filter((listing) => listing.kind === "pack" && shown.has(listing.id));
+  const isDisplaced = (pack: CatalogueListing) =>
+    uniquePartIds(pack).some((id) => displaced.has(id));
+  const stillNeeded = new Set(
+    packs.filter((pack) => !isDisplaced(pack)).flatMap((pack) => uniquePartIds(pack)),
+  );
+
+  const toSwitchOff = new Set<string>();
+  for (const pack of packs.filter(isDisplaced)) {
+    for (const id of uniquePartIds(pack)) {
+      if (afterById.get(id)?.enabled && !requested.has(id) && !stillNeeded.has(id)) {
+        toSwitchOff.add(id);
+      }
+    }
+  }
+  return [...toSwitchOff];
+}
+
+/**
  * Merges installed disk mods with catalogue metadata, groups installed multi-part
  * packs into one tile (hiding their covered parts from the top-level gallery), and
  * sorts with favourites pinned first, then alphabetically by title (case-insensitive,
@@ -530,10 +589,7 @@ export function buildInstalledModEntries({
     listingById.set(listing.id, listing);
   }
 
-  const installedById = new Map<string, InstalledItem>();
-  for (const mod of mods) {
-    if (mod.listingId !== null) installedById.set(mod.listingId, mod);
-  }
+  const installedById = linkedItemsById(mods);
 
   const duplicateSet = new Set(duplicateIds);
   const shownPacks = resolveShownPacks(listings, installedById, installedPacks);

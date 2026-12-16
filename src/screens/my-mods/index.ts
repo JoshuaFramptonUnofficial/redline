@@ -6,6 +6,7 @@ export {
   entryTileState,
   filterInstalledMods,
   findAffectedInstalledPacks,
+  findPartsToSwitchOffWithDisplaced,
   hasEnabledMarkedMod,
   isPackInstalled,
   LOCAL_MOD_PICTURE,
