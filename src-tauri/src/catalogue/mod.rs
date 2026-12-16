@@ -200,6 +200,11 @@ pub struct Listing {
     pub description: String,
     pub screenshots: Vec<String>,
     pub parts: Vec<Part>,
+    /// True for a mod that belongs to a pack: it is shown through the pack and installed only
+    /// by installing the pack, never on its own. Left out when false, so an older catalogue
+    /// still reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pack_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<Dependency>,
     pub addons: Vec<serde_json::Value>,

@@ -75,6 +75,44 @@ describe("resolveTile — each row of DESIGN-LANGUAGE 4.3", () => {
     });
   });
 
+  it("a pack with a required part missing: the same caution tape and amber warning, with its own words", () => {
+    const look = resolveTile({ ...BASE_INSTALLED, kind: "pack", missingParts: true });
+    expect(look).toEqual({
+      picture: "full",
+      outline: true,
+      tape: true,
+      marks: ["shield", "missing"],
+      strip: "switch",
+      showVersion: true,
+      progress: false,
+    });
+    expect(TILE_HOVER.missing).not.toBe(TILE_HOVER.warning);
+    expect(tileLabel({ ...BASE_INSTALLED, kind: "pack", missingParts: true }, "Pack", "Me")).toContain(
+      "parts missing",
+    );
+    // Nothing is said when no required part is missing (an optional one never counts).
+    expect(resolveTile({ ...BASE_INSTALLED, kind: "pack", missingParts: false }).tape).toBe(false);
+  });
+
+  it("a version pulled as unsafe: tape and the amber warning too, with its own words", () => {
+    const look = resolveTile({ ...BASE_INSTALLED, pulledUnsafe: true });
+    expect(look.tape).toBe(true);
+    expect(look.marks).toEqual(["shield", "unsafe"]);
+    expect(tileLabel({ ...BASE_INSTALLED, pulledUnsafe: true }, "Mod", "Me")).toContain(
+      "pulled as unsafe",
+    );
+  });
+
+  it("a creator's mark and a missing part both show, in a fixed order", () => {
+    expect(
+      resolveTile({ ...BASE_INSTALLED, update: true, marked: true, missingParts: true }).marks,
+    ).toEqual(["shield", "update", "warning", "missing"]);
+    // A tile made for a newer game still wins over every warning.
+    expect(
+      resolveTile({ ...BASE_INSTALLED, needsNewerGame: true, missingParts: true }).marks,
+    ).toEqual(["lock"]);
+  });
+
   it("needs a newer game: grey picture, caution tape, lock mark, no outline, no shield", () => {
     expect(resolveTile({ ...BASE_BROWSE, needsNewerGame: true })).toEqual({
       picture: "grey",

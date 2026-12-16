@@ -575,14 +575,28 @@ fn spawn_report_verified_download(mod_id: String, version: String) {
 }
 
 /// Lists installed mods, `profile.json` state, duplicates, and whether the game is running.
+///
+/// A `.wotwmod` whose SHA-256 is not known yet is listed as pending, and a background thread
+/// works the hashes out (never on the window's thread); the interface reads the list again
+/// when it announces `redline://mods-hashed`.
 #[tauri::command]
-fn list_installed_mods(app: tauri::AppHandle) -> Result<mods::InstalledModsSnapshot, String> {
+fn list_installed_mods(
+    app: tauri::AppHandle,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<mods::InstalledModsSnapshot, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
     let game_running = mods::process::is_game_running();
     let _ = mods::reconcile_keep_enabled_in_dir(&data_dir, &dir, game_running);
     let saved = state::load_state(&dir);
-    mods::build_installed_snapshot(&data_dir, &saved, game_running)
+    let snapshot = mods::build_installed_snapshot(&data_dir, &saved, game_running)?;
+    if snapshot.mods.iter().any(|item| item.hash_pending) {
+        let emit_app = app.clone();
+        mods_runtime.start_background_hashing(data_dir, dir, move || {
+            let _ = emit_app.emit(mods::hashing::MODS_HASHED_EVENT, ());
+        });
+    }
+    Ok(snapshot)
 }
 
 /// Switches an installed mod on or off in `WotWMods\profile.json`.
@@ -1022,7 +1036,15 @@ fn cancel_install(
 fn remove_mod(mod_id: String, app: tauri::AppHandle) -> Result<mods::ModActionResult, String> {
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
-    let res = mods::remove_mod_in_dir(&data_dir, &dir, &mod_id, mods::process::is_game_running());
+    // The catalogue lets Redline forget a pack once none of its parts is left.
+    let catalogue = load_verified_catalogue(&dir).ok();
+    let res = mods::remove_mods_forgetting_packs(
+        &data_dir,
+        &dir,
+        std::slice::from_ref(&mod_id),
+        mods::process::is_game_running(),
+        catalogue.as_ref(),
+    );
     match &res {
         Ok(mods::ModActionResult::Ok { .. }) => {
             logging::log_event(&dir, "remove", &[("mod", &mod_id), ("outcome", "ok")])
@@ -1049,7 +1071,14 @@ fn remove_mods(
     let dir = state_dir(&app)?;
     let data_dir = mods::resolve_default_data_dir()?;
     let count_str = mod_ids.len().to_string();
-    let res = mods::remove_mods_in_dir(&data_dir, &dir, &mod_ids, mods::process::is_game_running());
+    let catalogue = load_verified_catalogue(&dir).ok();
+    let res = mods::remove_mods_forgetting_packs(
+        &data_dir,
+        &dir,
+        &mod_ids,
+        mods::process::is_game_running(),
+        catalogue.as_ref(),
+    );
     match &res {
         Ok(mods::ModActionResult::Ok { .. }) => {
             logging::log_event(&dir, "remove", &[("count", &count_str), ("outcome", "ok")])

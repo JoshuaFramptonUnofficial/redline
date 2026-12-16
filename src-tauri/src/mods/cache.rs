@@ -241,8 +241,8 @@ pub(crate) fn sha256_file_lower(path: &Path) -> Result<String, String> {
 
 /// Collects lowercase SHA-256 hashes of all currently installed `.wotwmod` files in `Mods\`.
 ///
-/// Uses `saved.scanned_mods` as a fast-path when `(size_bytes, modified_secs)` matches on disk,
-/// falling back to streaming SHA-256 from disk otherwise.
+/// Uses the remembered hash (`saved.file_hashes`, or the Defender scan record) as a fast path
+/// when the file's size and modified time still match, and streams SHA-256 from disk otherwise.
 pub fn collect_installed_mod_hashes(
     data_dir: &Path,
     saved: &LauncherState,
@@ -257,15 +257,9 @@ pub fn collect_installed_mod_hashes(
             continue;
         }
         seen_paths.insert(disk_mod.path.clone());
-        if let Some(record) = saved.scanned_mods.get(&disk_mod.manifest.id)
-            && record.size_bytes == disk_mod.size_bytes
-            && record.modified_secs == disk_mod.modified_secs
-        {
-            let lower = record.sha256.to_ascii_lowercase();
-            if is_lower_sha256_hex(&lower) {
-                hashes.insert(lower);
-                continue;
-            }
+        if let Some(known) = super::hashing::recorded_hash(disk_mod, saved) {
+            hashes.insert(known);
+            continue;
         }
         // A mod that cannot be hashed must never make its cache entry look unused.
         hashes.insert(sha256_file_lower(&disk_mod.path)?);

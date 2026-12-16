@@ -95,6 +95,8 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
   const installed = new Map<string, InstalledModInfo>();
   const tools = new Map<string, InstalledToolInfo>();
   const overlays = new Map<string, InstalledOverlayInfo>();
+  // Packs installed through the mock (see `installedPacks` on the snapshot).
+  let installedPacks: string[] = [];
   const listeners = new Set<(event: InstallProgressEvent) => void>();
   let gameRunning = false;
   let defenderPref: DefenderPreference = { prompted: false, enabled: true };
@@ -112,7 +114,26 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       duplicateIds: [],
       tools: Array.from(tools.values()).map((tool) => ({ ...tool })),
       overlays: Array.from(overlays.values()).map((overlay) => ({ ...overlay })),
+      installedPacks: [...installedPacks],
     };
+  }
+
+  // Like Rust: a remembered pack is forgotten once none of its parts is left on the PC.
+  async function forgetEmptiedPacks(): Promise<void> {
+    if (installedPacks.length === 0) return;
+    try {
+      const envelope = (await load()) as { payload?: unknown } | null;
+      const catalogue = validateCatalogue(envelope?.payload);
+      installedPacks = installedPacks.filter((packId) => {
+        const pack = catalogue.listings.find(
+          (entry) => entry.id === packId && entry.kind === "pack",
+        );
+        if (!pack || pack.parts.length === 0) return true;
+        return pack.parts.some((part) => installed.has(part.modId));
+      });
+    } catch {
+      // Without a catalogue nothing can be judged, so everything stays remembered.
+    }
   }
 
   async function detectableOverlays(): Promise<{ listingId: string; fileCount: number }[]> {
@@ -153,6 +174,13 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
           : versions[versions.length - 1]) ?? null;
       if (!listing || !chosen || chosen.pulled !== null) {
         return { outcome: "failed", reason: "That version isn't available.", snapshot: snapshot() };
+      }
+      if (listing.packOnly) {
+        return {
+          outcome: "failed",
+          reason: "This is part of a pack. Install the pack to get it.",
+          snapshot: snapshot(),
+        };
       }
       emitProgress({ modId: listingId, stage: "downloading", percent: 30 });
       emitProgress({ modId: listingId, stage: "verifying", percent: 80 });
@@ -195,10 +223,13 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     }
   }
 
-  async function installSingle(
+  // `viaPack` is true only when a pack install asks for one of its own parts: a pack-only
+  // listing is never installed on its own (as in Rust).
+  async function installPart(
     modId: string,
-    version?: string | null,
-    scanWithDefender?: boolean | null,
+    version: string | null | undefined,
+    scanWithDefender: boolean | null | undefined,
+    viaPack: boolean,
   ): Promise<InstallModResult> {
     if (gameRunning) {
       return { outcome: "gameRunning", snapshot: snapshot() };
@@ -208,6 +239,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     let slot: string;
     let resolvedVersion: string;
     let sizeBytes: number;
+    let sha256: string;
 
     try {
       const envelope = (await load()) as { payload?: unknown } | null;
@@ -217,6 +249,13 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
         return {
           outcome: "failed",
           reason: "That mod isn't in the mods list.",
+          snapshot: snapshot(),
+        };
+      }
+      if (listing.packOnly && !viaPack) {
+        return {
+          outcome: "failed",
+          reason: "This is part of a pack. Install the pack to get it.",
           snapshot: snapshot(),
         };
       }
@@ -243,6 +282,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       slot = listing.category;
       resolvedVersion = chosen.version;
       sizeBytes = chosen.sizeBytes;
+      sha256 = chosen.bundleSha256.toLowerCase();
     } catch {
       return {
         outcome: "failed",
@@ -271,6 +311,9 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       scanned: scan,
       sizeBytes,
       isFolder: false,
+      // The hash the real installer verified at download: the mock knows the file at once.
+      sha256,
+      hashPending: false,
     });
 
     return {
@@ -315,7 +358,8 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       return { outcome: "ok", snapshot: snapshot() };
     },
 
-    install: installSingle,
+    install: (modId, version, scanWithDefender) =>
+      installPart(modId, version, scanWithDefender, false),
 
     async installPack(
       packId: string,
@@ -374,13 +418,14 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
           stage: "downloading",
           percent: Math.round((i / Math.max(1, partIds.length)) * 100),
         });
-        const res = await installSingle(partId, null, scanWithDefender);
+        const res = await installPart(partId, null, scanWithDefender, true);
         if (res.outcome !== "installed") {
           return res;
         }
         if (!res.scanned) allScanned = false;
       }
 
+      if (!installedPacks.includes(packId)) installedPacks = [...installedPacks, packId];
       emitProgress({ modId: packId, stage: "installing", percent: 100 });
       return {
         outcome: "installed",
@@ -397,6 +442,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
         return { outcome: "gameRunning", snapshot: snapshot() };
       }
       installed.delete(modId);
+      await forgetEmptiedPacks();
       return { outcome: "ok", snapshot: snapshot() };
     },
 
@@ -407,6 +453,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       for (const modId of modIds) {
         installed.delete(modId);
       }
+      await forgetEmptiedPacks();
       return { outcome: "ok", snapshot: snapshot() };
     },
 
@@ -518,6 +565,11 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
 
     async addDefenderException() {
       return { outcome: "added" as const };
+    },
+
+    // The stand-in never has a hash pending, so there is nothing to announce.
+    onModsHashed(): () => void {
+      return () => {};
     },
 
     onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void {

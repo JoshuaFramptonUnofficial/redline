@@ -4,19 +4,26 @@ import type {
   InstallProgressEvent,
   InstalledModInfo,
 } from "@/bridge/types";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import {
   buildGameFolderFindings,
   buildInstalledModEntries,
   countWaitingUpdates,
   createLocalListingFallback,
+  entryTileState,
   filterInstalledMods,
   findAffectedInstalledPacks,
   hasEnabledMarkedMod,
   isPackInstalled,
   LOCAL_MOD_PICTURE,
+  localOpenId,
+  parseLocalOpenId,
+  resolveAutoUpdate,
   resolveInstalledUpdate,
   resolvePackInstalledState,
+  resolveShownPacks,
+  UNKNOWN_MOD_CREATOR,
   usesModFileDescription,
 } from "./my-mods-logic";
 
@@ -55,19 +62,32 @@ function makeListing(overrides: Partial<CatalogueListing> = {}): CatalogueListin
   };
 }
 
-function makeInstalled(overrides: Partial<InstalledModInfo> = {}): InstalledModInfo {
+/**
+ * A mod already recognised by its file hash as the listing of the same id (the hash step is
+ * tested in `installed-match.test.ts`). `makeUnknown` is one that matched nothing.
+ */
+function makeInstalled(overrides: Partial<InstalledItem> = {}): InstalledItem {
+  const id = overrides.id ?? "example.mod";
+  const version = overrides.version ?? "1.0.0";
   return {
-    id: "example.mod",
+    id,
     displayName: "Example Local Name",
-    version: "1.0.0",
+    version,
     author: "Local Author",
     slot: "tripod",
     enabled: false,
     scanned: false,
     sizeBytes: 4096,
     isFolder: false,
+    listingId: id,
+    matchedVersion: version,
+    pulled: null,
     ...overrides,
   };
+}
+
+function makeUnknown(overrides: Partial<InstalledItem> = {}): InstalledItem {
+  return makeInstalled({ listingId: null, matchedVersion: null, ...overrides });
 }
 
 describe("buildInstalledModEntries", () => {
@@ -91,7 +111,7 @@ describe("buildInstalledModEntries", () => {
           enabled: true,
           scanned: true,
         }),
-        makeInstalled({
+        makeUnknown({
           id: "local.custom-sound",
           displayName: "Custom Horn",
           version: "0.4.0",
@@ -100,7 +120,7 @@ describe("buildInstalledModEntries", () => {
           enabled: false,
           scanned: false,
         }),
-        makeInstalled({
+        makeUnknown({
           id: "local.nameless",
           displayName: "   ",
           version: "1.0.0",
@@ -134,7 +154,9 @@ describe("buildInstalledModEntries", () => {
     const custom = byId.get("local.custom-sound")!;
     expect(custom.listing).toBeNull();
     expect(custom.title).toBe("Custom Horn");
-    expect(custom.creator).toBe("Local mod");
+    expect(custom.creator).toBe(UNKNOWN_MOD_CREATOR);
+    expect(custom.unknown).toBe(true);
+    expect(custom.openId).toBe("local:local.custom-sound");
     expect(custom.picture).toBe("");
     expect(custom.kind).toBe("mod");
     expect(custom.scanned).toBe(false);
@@ -142,7 +164,11 @@ describe("buildInstalledModEntries", () => {
 
     const nameless = byId.get("local.nameless")!;
     expect(nameless.title).toBe("local.nameless");
-    expect(nameless.creator).toBe("Local mod");
+    expect(nameless.creator).toBe(UNKNOWN_MOD_CREATOR);
+
+    // A recognised mod opens its listing's page under the listing's own id.
+    expect(revive.unknown).toBe(false);
+    expect(revive.openId).toBe("legacy05.revive");
   });
 
   it("pins favourites first and sorts alphabetically by title without jumping when enabled toggles", () => {
@@ -378,7 +404,7 @@ describe("buildInstalledModEntries", () => {
     expect(entries[1].scanned).toBe(false);
   });
 
-  it("matches local mod artwork by title when its id differs from the catalogue", () => {
+  it("never links a file to the catalogue by its id or title: only a hash match does", () => {
     const catalogueListing = makeListing({
       id: "legacy05.module3-active-26369083",
       title: "Project 05 Revive",
@@ -386,26 +412,101 @@ describe("buildInstalledModEntries", () => {
       screenshots: [
         "https://files.wotwmods.download/pics/legacy05.module3-active-26369083/1.webp",
       ],
+      versions: [makeVersion({ version: "9.9.9", date: "2026-12-10" })],
     });
-    const ogEdition = makeInstalled({
+    // Same title as a listing (an edition variant), and another file wearing the listing's own id.
+    const ogEdition = makeUnknown({
       id: "legacy05.module3-active-26369083-og",
       displayName: "Project 05 Revive - OG Movie Sounds",
       author: "@framptonbtw",
       version: "2.2.1",
     });
+    const faked = makeUnknown({
+      id: "legacy05.module3-active-26369083",
+      displayName: "Project 05 Revive",
+      author: "Joshua Frampton",
+      version: "1.0.0",
+    });
 
-    const [entry] = buildInstalledModEntries({
-      mods: [ogEdition],
+    const entries = buildInstalledModEntries({
+      mods: [ogEdition, faked],
       listings: [catalogueListing],
       gameBuild: 27174492,
       favourites: new Set(),
     });
 
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      expect(entry.listing).toBeNull();
+      expect(entry.unknown).toBe(true);
+      expect(entry.picture).toBe("");
+      expect(entry.creator).toBe(UNKNOWN_MOD_CREATOR);
+      expect(entry.kind).toBe("mod");
+      expect(entry.updateWaiting).toBe(false);
+      expect(entry.recommendedVersion).toBeNull();
+      expect(entry.marked).toBe(false);
+      expect(entry.openId.startsWith("local:")).toBe(true);
+    }
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    expect(byId.get("legacy05.module3-active-26369083-og")?.title).toBe(
+      "Project 05 Revive - OG Movie Sounds",
+    );
+    // The faked file keeps its own name and version, and its page is not the listing's page.
+    expect(byId.get("legacy05.module3-active-26369083")?.version).toBe("1.0.0");
+    expect(byId.get("legacy05.module3-active-26369083")?.openId).toBe(
+      localOpenId("legacy05.module3-active-26369083"),
+    );
+  });
+
+  it("shows a file whose hash is still pending plainly: no unknown label, no catalogue", () => {
+    const [entry] = buildInstalledModEntries({
+      mods: [
+        makeUnknown({
+          id: "pending.mod",
+          displayName: "Waiting Mod",
+          author: "Some Author",
+          hashPending: true,
+        }),
+      ],
+      listings: [makeListing({ id: "pending.mod", title: "Listed Title" })],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(entry.unknown).toBe(false);
     expect(entry.listing).toBeNull();
-    expect(entry.matchedByMetadata).toBe(true);
-    expect(entry.picture).not.toBe("");
-    expect(entry.title).toBe("Project 05 Revive - OG Movie Sounds");
+    expect(entry.title).toBe("Waiting Mod");
+    expect(entry.creator).toBe("Some Author");
     expect(entry.updateWaiting).toBe(false);
+    expect(entry.marked).toBe(false);
+  });
+
+  it("marks an installed copy of a version pulled as unsafe and leaves other pulls alone", () => {
+    const listing = makeListing({
+      id: "mod.pulled-later",
+      versions: [
+        makeVersion({ version: "1.0.0", date: "2026-11-01", pulled: "unsafe" }),
+        makeVersion({ version: "1.1.0", date: "2026-12-01" }),
+      ],
+    });
+    const [unsafe] = buildInstalledModEntries({
+      mods: [makeInstalled({ id: "mod.pulled-later", version: "1.0.0", pulled: "unsafe" })],
+      listings: [listing],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(unsafe.pulledUnsafe).toBe(true);
+    // The hash still matches the listing, so it is still linked and still sees its update.
+    expect(unsafe.listing).toBe(listing);
+    expect(unsafe.updateWaiting).toBe(true);
+    expect(entryTileState(unsafe, false).pulledUnsafe).toBe(true);
+
+    const [removed] = buildInstalledModEntries({
+      mods: [makeInstalled({ id: "mod.pulled-later", version: "1.0.0", pulled: "removed" })],
+      listings: [listing],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(removed.pulledUnsafe).toBe(false);
   });
 });
 
@@ -413,7 +514,7 @@ describe("filterInstalledMods", () => {
   const entries = buildInstalledModEntries({
     mods: [
       makeInstalled({ id: "legacy05.revive", version: "2.2.1" }),
-      makeInstalled({
+      makeUnknown({
         id: "local.soundpack",
         displayName: "Classic Siren",
         author: "Alex",
@@ -441,7 +542,10 @@ describe("filterInstalledMods", () => {
     expect(filterInstalledMods(entries, "revive").map((e) => e.id)).toEqual([
       "legacy05.revive",
     ]);
-    expect(filterInstalledMods(entries, "ALEX").map((e) => e.id)).toEqual([
+    expect(filterInstalledMods(entries, "CLASSIC siren").map((e) => e.id)).toEqual([
+      "local.soundpack",
+    ]);
+    expect(filterInstalledMods(entries, "unknown mod").map((e) => e.id)).toEqual([
       "local.soundpack",
     ]);
     expect(filterInstalledMods(entries, "legacy05").map((e) => e.id)).toEqual([
@@ -471,14 +575,15 @@ describe("createLocalListingFallback", () => {
     expect(listing.kind).toBe("mod");
     expect(listing.category).toBe("tripod");
     expect(listing.title).toBe("Vintage Tripod");
-    expect(listing.creator).toBe("Player One");
+    // The file's author is its own say-so: the page never presents it as the maker.
+    expect(listing.creator).toBe(UNKNOWN_MOD_CREATOR);
     expect(listing.screenshots).toEqual([]);
     expect(listing.versions).toHaveLength(1);
     expect(listing.versions[0].version).toBe("1.4.2");
     expect(listing.versions[0].sizeBytes).toBe(12_345_678);
   });
 
-  it("falls back to id and Local mod when displayName or author are blank", () => {
+  it("falls back to the id when the display name is blank", () => {
     const listing = createLocalListingFallback(
       makeInstalled({
         id: "local.bare",
@@ -491,7 +596,7 @@ describe("createLocalListingFallback", () => {
     );
 
     expect(listing.title).toBe("local.bare");
-    expect(listing.creator).toBe("Local mod");
+    expect(listing.creator).toBe(UNKNOWN_MOD_CREATOR);
     expect(listing.category).toBe("mod");
     expect(listing.versions).toEqual([]);
     expect(LOCAL_MOD_PICTURE.startsWith("data:image/svg+xml,")).toBe(true);
@@ -558,14 +663,17 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
 
   const allListings = [packA, packB, partCore, partRig, partOpt, standalone];
 
-  it("checks isPackInstalled for required parts, optional-only packs, and non-packs", () => {
-    const partial = new Map<string, InstalledModInfo>([
+  it("shows a pack when any one of its parts is on this PC, required or optional", () => {
+    const onlyCore = new Map<string, InstalledModInfo>([
       ["pack.part.core", makeInstalled({ id: "pack.part.core" })],
     ]);
-    expect(isPackInstalled(packA, partial)).toBe(false);
-    expect(isPackInstalled(packB, partial)).toBe(true);
-    expect(isPackInstalled(standalone, partial)).toBe(false);
+    // Alpha and Bravo both list the core part; Alpha has more of its parts to show, so only one
+    // tile is made for the one part (the next test covers the rules).
+    expect(isPackInstalled(packA, allListings, onlyCore)).toBe(true);
+    expect(isPackInstalled(packB, allListings, onlyCore)).toBe(false);
+    expect(isPackInstalled(standalone, allListings, onlyCore)).toBe(false);
 
+    // An optional part alone is enough, and so is a pack with no required part at all.
     const optionalOnlyPack = makeListing({
       id: "pack.optional-only",
       kind: "pack",
@@ -574,16 +682,89 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
         { modId: "mod.standalone", required: false },
       ],
     });
-    expect(isPackInstalled(optionalOnlyPack, new Map())).toBe(false);
-    expect(
-      isPackInstalled(
-        optionalOnlyPack,
-        new Map([["pack.part.opt", makeInstalled({ id: "pack.part.opt" })]]),
-      ),
-    ).toBe(true);
+    const withOptional = new Map<string, InstalledModInfo>([
+      ["pack.part.opt", makeInstalled({ id: "pack.part.opt" })],
+    ]);
+    expect(isPackInstalled(optionalOnlyPack, [optionalOnlyPack], new Map())).toBe(false);
+    expect(isPackInstalled(optionalOnlyPack, [optionalOnlyPack], withOptional)).toBe(true);
 
     const emptyPack = makeListing({ id: "pack.empty", kind: "pack", parts: [] });
-    expect(isPackInstalled(emptyPack, partial)).toBe(false);
+    expect(isPackInstalled(emptyPack, [emptyPack], onlyCore)).toBe(false);
+  });
+
+  it("applies the remembered-pack and one-tile-per-part rules in resolveShownPacks", () => {
+    const small = makeListing({
+      id: "pack.small",
+      kind: "pack",
+      title: "Small",
+      parts: [{ modId: "pack.part.core", required: true }],
+    });
+    const listings = [packA, packB, small, partCore, partRig, partOpt];
+    const on = (...ids: string[]) =>
+      new Map<string, InstalledModInfo>(ids.map((id) => [id, makeInstalled({ id })] as const));
+
+    // Nothing on the PC: no tile, remembered or not (a remembered pack with no part left is stale).
+    expect([...resolveShownPacks(listings, on(), ["pack.alpha"])]).toEqual([]);
+
+    // One shared part: the pack with the most parts present wins; a tie goes to catalogue order.
+    expect([...resolveShownPacks(listings, on("pack.part.core"))]).toEqual(["pack.alpha"]);
+    expect([...resolveShownPacks(listings, on("pack.part.core", "pack.part.opt"))]).toEqual([
+      "pack.alpha",
+    ]);
+    // Bravo holds core and opt but Alpha holds core, rig and opt: with all of core and opt and
+    // rig on this PC, Alpha covers every part and no second tile appears.
+    expect([
+      ...resolveShownPacks(listings, on("pack.part.core", "pack.part.rig", "pack.part.opt")),
+    ]).toEqual(["pack.alpha"]);
+
+    // The remembered pack is the one shown, even with fewer parts present.
+    expect([...resolveShownPacks(listings, on("pack.part.core"), ["pack.small"])]).toEqual([
+      "pack.small",
+    ]);
+    expect([
+      ...resolveShownPacks(listings, on("pack.part.core", "pack.part.rig"), ["pack.bravo"]),
+    ]).toEqual(["pack.bravo", "pack.alpha"]);
+
+    // Two remembered packs both keep their tile.
+    expect([
+      ...resolveShownPacks(listings, on("pack.part.core", "pack.part.opt"), [
+        "pack.alpha",
+        "pack.bravo",
+      ]),
+    ]).toEqual(["pack.alpha", "pack.bravo"]);
+
+    // A pack that covers a part nobody else shows gets its own tile too.
+    const lonely = makeListing({
+      id: "pack.lonely",
+      kind: "pack",
+      parts: [{ modId: "mod.standalone", required: true }],
+    });
+    expect([
+      ...resolveShownPacks([...listings, lonely, standalone], on("pack.part.core", "mod.standalone")),
+    ]).toEqual(["pack.alpha", "pack.lonely"]);
+  });
+
+  it("names the required parts that are missing, and never an optional one", () => {
+    const withoutRig = new Map<string, InstalledModInfo>([
+      ["pack.part.core", makeInstalled({ id: "pack.part.core", version: "1.1.0" })],
+    ]);
+    const missing = resolvePackInstalledState(packA, allListings, withoutRig, 27181);
+    expect(missing.installed).toBe(true);
+    expect(missing.installedPartIds).toEqual(["pack.part.core"]);
+    expect(missing.missingRequiredPartIds).toEqual(["pack.part.rig"]);
+
+    // The optional part is absent and nothing is said about it.
+    const noOptional = new Map<string, InstalledModInfo>([
+      ["pack.part.core", makeInstalled({ id: "pack.part.core", version: "1.1.0" })],
+      ["pack.part.rig", makeInstalled({ id: "pack.part.rig", version: "1.0.1" })],
+    ]);
+    expect(
+      resolvePackInstalledState(packA, allListings, noOptional, 27181).missingRequiredPartIds,
+    ).toEqual([]);
+
+    // Not on this PC at all: not installed, though every required part is "missing".
+    const none = resolvePackInstalledState(packA, allListings, new Map(), 27181);
+    expect(none.installed).toBe(false);
   });
 
   it("rolls up pack shield (every installed part scanned), on/off, updates, marks, and install progress", () => {
@@ -644,6 +825,7 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(state.needsNewerGame).toBe(false);
     expect(state.version).toBe("2.0.0");
     expect(state.installingPercent).toBe(45);
+    expect(state.missingRequiredPartIds).toEqual([]);
 
     // Once every installed part is scanned, enabled, and up to date:
     const cleanInstalled = new Map<string, InstalledModInfo>([
@@ -679,6 +861,8 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(cleanState.updateWaiting).toBe(false);
     expect(cleanState.marked).toBe(false);
     expect(cleanState.installingPercent).toBe(80);
+    // The optional part is not installed, which is no reason for a warning.
+    expect(cleanState.missingRequiredPartIds).toEqual([]);
   });
 
   it("emits one tile per installed pack in buildInstalledModEntries and hides covered parts", () => {
@@ -715,7 +899,10 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(packEntry.recommendedVersion).toBe("2.0.0");
     expect(packEntry.favourite).toBe(true);
 
-    // If a pack is NOT installed (missing required part rig), installed parts remain individual tiles.
+    expect(packEntry.missingRequiredPartIds).toEqual([]);
+
+    // One part on this PC is enough for the pack's tile; the missing required part is named on
+    // the tile and the part itself has no tile of its own.
     const partialEntries = buildInstalledModEntries({
       mods: [
         makeInstalled({ id: "pack.part.core", version: "1.1.0" }),
@@ -725,11 +912,66 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
       gameBuild: 27181,
       favourites: new Set(),
     });
-    expect(partialEntries.map((entry) => entry.id)).toEqual([
-      "pack.part.core",
-      "mod.standalone",
-    ]);
-    expect(partialEntries.every((entry) => !entry.isPack)).toBe(true);
+    expect(partialEntries.map((entry) => entry.id)).toEqual(["pack.alpha", "mod.standalone"]);
+    expect(partialEntries[0].isPack).toBe(true);
+    expect(partialEntries[0].installedPartIds).toEqual(["pack.part.core"]);
+    expect(partialEntries[0].missingRequiredPartIds).toEqual(["pack.part.rig"]);
+    expect(entryTileState(partialEntries[0], false).missingParts).toBe(true);
+    expect(entryTileState(partialEntries[1], false).missingParts).toBe(false);
+  });
+
+  it("makes one tile for a part two packs share, and counts a pack once", () => {
+    const entries = buildInstalledModEntries({
+      mods: [
+        makeInstalled({ id: "pack.part.core", version: "1.1.0", enabled: true }),
+        makeInstalled({ id: "pack.part.opt", version: "1.0.0", enabled: true }),
+      ],
+      listings: allListings,
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    // Core and the optional part are in both Alpha and Bravo, and each has both on this PC:
+    // neither is remembered, so the tie goes to the catalogue order and Alpha is the only tile.
+    expect(entries.map((entry) => entry.id)).toEqual(["pack.alpha"]);
+    expect(entries).toHaveLength(1);
+    // Alpha's required rig is not here: that is a warning, not an update.
+    expect(entries[0].missingRequiredPartIds).toEqual(["pack.part.rig"]);
+    expect(countWaitingUpdates(entries)).toBe(0);
+  });
+
+  it("keeps a remembered pack's tile and lets the other pack sharing its part go", () => {
+    const mods = [
+      makeInstalled({ id: "pack.part.core", version: "1.1.0" }),
+      makeInstalled({ id: "pack.part.opt", version: "1.0.0" }),
+    ];
+    const entries = buildInstalledModEntries({
+      mods,
+      listings: allListings,
+      gameBuild: 27181,
+      favourites: new Set(),
+      installedPacks: ["pack.bravo"],
+    });
+    expect(entries.map((entry) => entry.id)).toEqual(["pack.bravo"]);
+    expect(entries[0].installedPartIds).toEqual(["pack.part.core", "pack.part.opt"]);
+  });
+
+  it("keeps an unknown file wearing a part's id out of the pack", () => {
+    const entries = buildInstalledModEntries({
+      mods: [
+        makeInstalled({ id: "pack.part.core", version: "1.1.0" }),
+        makeUnknown({ id: "pack.part.rig", displayName: "Edited Rig" }),
+      ],
+      listings: allListings,
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    const pack = entries.find((entry) => entry.id === "pack.alpha");
+    expect(pack?.installedPartIds).toEqual(["pack.part.core"]);
+    // The rig is still missing as far as the pack goes, and the edited file is its own tile.
+    expect(pack?.missingRequiredPartIds).toEqual(["pack.part.rig"]);
+    const edited = entries.find((entry) => entry.id === "pack.part.rig");
+    expect(edited?.unknown).toBe(true);
+    expect(edited?.listing).toBeNull();
   });
 
   it("finds other installed packs requiring a shared part via findAffectedInstalledPacks", () => {
@@ -739,11 +981,18 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
       ["pack.part.opt", makeInstalled({ id: "pack.part.opt" })],
     ]);
 
-    // Disabling/removing pack.part.core affects both installed packs.
+    const both = ["pack.alpha", "pack.bravo"];
+
+    // Both packs were installed through Redline, so both have a tile: disabling or removing
+    // pack.part.core affects both.
     expect(
-      findAffectedInstalledPacks(["pack.part.core"], allListings, installedById).map(
-        (pack) => pack.id,
-      ),
+      findAffectedInstalledPacks(
+        ["pack.part.core"],
+        allListings,
+        installedById,
+        undefined,
+        both,
+      ).map((pack) => pack.id),
     ).toEqual(["pack.alpha", "pack.bravo"]);
 
     // Excluding pack.alpha (e.g. disabling Alpha Pack itself) still warns about Bravo Pack.
@@ -753,22 +1002,35 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
         allListings,
         installedById,
         "pack.alpha",
+        both,
       ).map((pack) => pack.id),
     ).toEqual(["pack.bravo"]);
 
     // Optional part does not trigger a required-part warning.
     expect(
-      findAffectedInstalledPacks(["pack.part.opt"], allListings, installedById),
+      findAffectedInstalledPacks(["pack.part.opt"], allListings, installedById, undefined, both),
     ).toEqual([]);
 
-    // Uninstalled packs are never reported.
+    // A pack with no tile is never reported: dropped in by hand, Alpha shows all three parts,
+    // so Bravo has no tile of its own and nothing is needed by it.
+    expect(
+      findAffectedInstalledPacks(["pack.part.core"], allListings, installedById).map(
+        (pack) => pack.id,
+      ),
+    ).toEqual(["pack.alpha"]);
+
+    // Only one pack has a tile when only one is remembered or installed.
     const onlyCore = new Map<string, InstalledModInfo>([
       ["pack.part.core", makeInstalled({ id: "pack.part.core" })],
     ]);
     expect(
-      findAffectedInstalledPacks(["pack.part.core"], allListings, onlyCore).map(
-        (pack) => pack.id,
-      ),
+      findAffectedInstalledPacks(
+        ["pack.part.core"],
+        allListings,
+        onlyCore,
+        undefined,
+        ["pack.bravo"],
+      ).map((pack) => pack.id),
     ).toEqual(["pack.bravo"]);
   });
 
@@ -787,6 +1049,12 @@ describe("multi-part pack grouping, shield rule, and dependency helpers", () => 
     expect(hasEnabledMarkedMod(disabledMarked, allListings, 27181)).toBe(false);
     expect(hasEnabledMarkedMod(enabledWorking, allListings, 27181)).toBe(false);
     expect(hasEnabledMarkedMod(enabledMarked, allListings, null)).toBe(false);
+
+    // An unknown file wearing the marked part's id carries no catalogue record: no warning.
+    const unknownSameId = [
+      makeUnknown({ id: "pack.part.rig", version: "1.0.0", enabled: true }),
+    ];
+    expect(hasEnabledMarkedMod(unknownSameId, allListings, 27181)).toBe(false);
   });
 });
 
@@ -801,23 +1069,36 @@ describe("an unlisted mod's own description", () => {
     const listing = createLocalListingFallback(withText);
     expect(listing.description).toBe("Santa hat and sleigh bells.");
     expect(usesModFileDescription(withText)).toBe(true);
-    expect(usesModFileDescription(withText, null)).toBe(true);
   });
 
   it("keeps the plain sentence when the file has no description", () => {
     for (const description of [undefined, "", "   "]) {
       const bare = makeInstalled({ id: "local.bare", description });
       expect(createLocalListingFallback(bare).description).toBe(
-        "Installed locally on this PC. Not listed in the catalogue.",
+        "Redline doesn't know this file: it matches no mod in the mods list.",
       );
       expect(usesModFileDescription(bare)).toBe(false);
     }
+    // While the hash is still being worked out, nothing wrong is said about the file.
+    const pending = makeUnknown({ id: "local.pending", hashPending: true });
+    expect(createLocalListingFallback(pending).description).toBe(
+      "Redline is still checking this file.",
+    );
   });
 
-  it("never replaces store text when a catalogue listing matched", () => {
-    const matched = makeListing({ description: "Store text." });
-    expect(createLocalListingFallback(withText, matched).description).toBe("Store text.");
-    expect(usesModFileDescription(withText, matched)).toBe(false);
+  it("carries nothing from the catalogue, whatever id the file wears", () => {
+    const faked = makeUnknown({ id: "example.mod", displayName: "Edited", slot: "" });
+    const listing = createLocalListingFallback(faked);
+    expect(listing.screenshots).toEqual([]);
+    expect(listing.coOwners).toEqual([]);
+    expect(listing.donationLink).toBeNull();
+    expect(listing.parts).toEqual([]);
+    expect(listing.dependencies).toBeUndefined();
+  });
+
+  it("round-trips the page name an unknown mod is opened under", () => {
+    expect(parseLocalOpenId(localOpenId("a.b"))).toBe("a.b");
+    expect(parseLocalOpenId("a.b")).toBeNull();
   });
 });
 
@@ -871,5 +1152,48 @@ describe("buildGameFolderFindings", () => {
       matches: [],
       others: [],
     });
+  });
+});
+
+describe("resolveAutoUpdate", () => {
+  const off = { autoUpdateEnabled: false, perModOverrides: {} };
+  const on = { autoUpdateEnabled: true, perModOverrides: {} };
+
+  it("follows the global setting when nobody chose anything", () => {
+    expect(resolveAutoUpdate(off, "part", ["pack"])).toBe(false);
+    expect(resolveAutoUpdate(on, "part", ["pack"])).toBe(true);
+    expect(resolveAutoUpdate(on, "part")).toBe(true);
+  });
+
+  it("lets a pack's choice reach its parts", () => {
+    expect(
+      resolveAutoUpdate({ ...off, perModOverrides: { pack: true } }, "part", ["pack"]),
+    ).toBe(true);
+    expect(
+      resolveAutoUpdate({ ...on, perModOverrides: { pack: false } }, "part", ["pack"]),
+    ).toBe(false);
+    // A pack that does not hold the part has no say.
+    expect(
+      resolveAutoUpdate({ ...off, perModOverrides: { other: true } }, "part", ["pack"]),
+    ).toBe(false);
+  });
+
+  it("lets the part's own page choice win over its pack's", () => {
+    expect(
+      resolveAutoUpdate({ ...off, perModOverrides: { part: true, pack: false } }, "part", [
+        "pack",
+      ]),
+    ).toBe(true);
+    expect(
+      resolveAutoUpdate({ ...on, perModOverrides: { part: false, pack: true } }, "part", [
+        "pack",
+      ]),
+    ).toBe(false);
+  });
+
+  it("never updates a part against the Off of any pack that holds it", () => {
+    const prefs = { ...on, perModOverrides: { a: true, b: false } };
+    expect(resolveAutoUpdate(prefs, "part", ["a", "b"])).toBe(false);
+    expect(resolveAutoUpdate(prefs, "part", ["a"])).toBe(true);
   });
 });

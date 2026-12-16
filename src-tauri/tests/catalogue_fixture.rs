@@ -57,6 +57,22 @@ fn the_test_catalogue_passes_the_real_check_with_the_dev_key() {
         .expect("there is a pack");
     assert!(pack.parts.iter().any(|part| part.required));
     assert!(pack.parts.iter().any(|part| !part.required));
+    // Some parts are pack-only and one is not; the flag reaches the interface (the whole-shape
+    // test below proves the key survives).
+    let part_flags: Vec<bool> = pack
+        .parts
+        .iter()
+        .map(|part| {
+            catalogue
+                .listings
+                .iter()
+                .find(|listing| listing.id == part.mod_id)
+                .expect("a part is a listing")
+                .pack_only
+        })
+        .collect();
+    assert!(part_flags.contains(&true));
+    assert!(part_flags.contains(&false));
 
     let tools: Vec<_> = catalogue
         .listings
@@ -162,6 +178,7 @@ fn the_test_catalogue_uses_every_field() {
         "startFile",
         "modId",
         "required",
+        "packOnly",
         "body",
     ] {
         assert!(

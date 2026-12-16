@@ -4,6 +4,7 @@ export {
   chainExtraItems,
   chainKindOf,
   chainNeedsDefenderHeadsUp,
+  linkedItemsById,
   mergeInstalledItems,
   planHasWork,
   presenceFrom,

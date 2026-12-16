@@ -49,6 +49,18 @@ describe("formatBytes", () => {
     expect(formatBytes(Math.round(1.2 * 1024 * 1024 * 1024))).toBe("1.2 GB");
   });
 
+  it("formats sizes above 2 GiB (up to the 5 GiB download cap) without wrapping", () => {
+    const GIB = 1024 * 1024 * 1024;
+    // 2 GiB and 4 GiB are where a signed or unsigned 32-bit number would wrap.
+    expect(formatBytes(2 * GIB)).toBe("2 GB");
+    expect(formatBytes(2 * GIB + 1)).toBe("2 GB");
+    expect(formatBytes(4 * GIB)).toBe("4 GB");
+    expect(formatBytes(4.5 * GIB)).toBe("4.5 GB");
+    expect(formatBytes(5 * GIB)).toBe("5 GB");
+    expect(formatBytes(10 * GIB)).toBe("10 GB");
+    expect(Number.isSafeInteger(5 * GIB)).toBe(true);
+  });
+
   it("promotes values that round up to 1024 into the next unit", () => {
     expect(formatBytes(1024 * 1024 - 1)).toBe("1 MB");
   });

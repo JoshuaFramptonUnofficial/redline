@@ -102,6 +102,17 @@ export interface InstalledModInfo {
   sizeBytes: number;
   /** True when the mod is an unpacked folder rather than a `.wotwmod` archive. */
   isFolder: boolean;
+  /**
+   * SHA-256 (lower-case hex) of the `.wotwmod` file: the only thing the interface recognises a
+   * mod by, since the id and name inside a file can be faked. Null or absent for an unpacked
+   * folder and while the hash is still being worked out (`hashPending`).
+   */
+  sha256?: string | null;
+  /**
+   * True while Rust is still hashing this file in the background (files run up to 5 GB). The
+   * interface shows the mod plainly, with no "Unknown mod" label, until `onModsHashed` fires.
+   */
+  hashPending?: boolean;
 }
 
 /** Snapshot of installed mods and game runtime state read from disk. */
@@ -117,6 +128,11 @@ export interface InstalledModsSnapshot {
   tools: InstalledToolInfo[];
   /** Game-folder overlays Redline tracks by manifest; each can be switched on and off. */
   overlays: InstalledOverlayInfo[];
+  /**
+   * Packs installed through Redline (pack ids), written when a pack install finishes and
+   * cleared when none of the pack's parts is left. A remembered pack keeps its tile.
+   */
+  installedPacks: string[];
 }
 
 /** One standalone tool installed by Redline. `id` is the catalogue listing id. */
@@ -322,6 +338,11 @@ export interface ModsBridge {
   /** Asks Windows for administrator rights (UAC) to add the exclusion; may come back cancelled. */
   addDefenderException(target: DefenderExceptionTarget): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
+  /**
+   * Fires when Rust has finished hashing some files that were pending in the last `list()`, so
+   * the list should be read again.
+   */
+  onModsHashed(listener: () => void): () => void;
 }
 
 /** Display-only download counts returned by the API (`GET /downloads/counts`). */

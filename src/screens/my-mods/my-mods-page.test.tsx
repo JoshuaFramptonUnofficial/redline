@@ -1,9 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { GameFolderDetection, InstalledModsSnapshot } from "@/bridge/types";
+import type { GameFolderDetection } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
-import { MyModsPage, type MyModsPageProps } from "./my-mods-page";
+import { MyModsPage, type MyModsPageProps, type MyModsSnapshot } from "./my-mods-page";
 
 const overlay: CatalogueListing = {
   id: "slythixx.melonloader",
@@ -21,7 +21,7 @@ const overlay: CatalogueListing = {
   versions: [],
 };
 
-function snapshot(overrides: Partial<InstalledModsSnapshot> = {}): InstalledModsSnapshot {
+function snapshot(overrides: Partial<MyModsSnapshot> = {}): MyModsSnapshot {
   return {
     mods: [],
     tools: [],
@@ -29,6 +29,7 @@ function snapshot(overrides: Partial<InstalledModsSnapshot> = {}): InstalledMods
     gameRunning: false,
     profileError: null,
     duplicateIds: [],
+    installedPacks: [],
     ...overrides,
   };
 }

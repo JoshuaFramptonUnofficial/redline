@@ -8,15 +8,15 @@ import {
   RefreshCw,
   Link2,
   Search,
-  TriangleAlert,
 } from "lucide-react";
 import type {
   GameFolderDetection,
   InstallProgressEvent,
   InstalledModsSnapshot,
 } from "@/bridge/types";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
-import { EmptyState, SectionTitle } from "@/parts/blocks";
+import { EmptyState, NoticeBar, SectionTitle } from "@/parts/blocks";
 import {
   Button,
   IconButton,
@@ -29,9 +29,13 @@ import type { BrowseViewMode } from "@/screens/browse/catalogue-logic";
 import {
   buildGameFolderFindings,
   buildInstalledModEntries,
+  entryTileState,
   filterInstalledMods,
   LOCAL_MOD_PICTURE,
 } from "./my-mods-logic";
+
+/** The installed snapshot with its mods already recognised by file hash (see `mergeInstalledItems`). */
+export type MyModsSnapshot = Omit<InstalledModsSnapshot, "mods"> & { mods: InstalledItem[] };
 
 const VIEW_OPTIONS: SegmentedOption[] = [
   { id: "tiles", label: "", icon: LayoutGrid, ariaLabel: "Tiles view" },
@@ -39,7 +43,7 @@ const VIEW_OPTIONS: SegmentedOption[] = [
 ];
 
 export interface MyModsPageProps {
-  snapshot: InstalledModsSnapshot | null;
+  snapshot: MyModsSnapshot | null;
   listings: readonly CatalogueListing[];
   gameBuild: number | null;
   favourites: ReadonlySet<string>;
@@ -99,6 +103,7 @@ export function MyModsPage({
       favourites,
       installing,
       duplicateIds: snapshot.duplicateIds,
+      installedPacks: snapshot.installedPacks,
     });
   }, [snapshot, listings, gameBuild, favourites, installing]);
 
@@ -174,33 +179,12 @@ export function MyModsPage({
         </div>
       </div>
 
-      {snapshot.profileError && (
-        <div
-          role="alert"
-          className="flex items-center gap-2.5 rounded-lg border border-line bg-raised px-4 py-2.5 text-body text-text"
-        >
-          <TriangleAlert
-            className="size-4 shrink-0 text-amber"
-            aria-hidden="true"
-          />
-          <span>{snapshot.profileError}</span>
-        </div>
-      )}
+      {snapshot.profileError && <NoticeBar>{snapshot.profileError}</NoticeBar>}
 
       {snapshot.duplicateIds.length > 0 && (
-        <div
-          role="alert"
-          className="flex items-center gap-2.5 rounded-lg border border-line bg-raised px-4 py-2.5 text-body text-text"
-        >
-          <TriangleAlert
-            className="size-4 shrink-0 text-amber"
-            aria-hidden="true"
-          />
-          <span>
-            Duplicate mods in both Mods folders:{" "}
-            {snapshot.duplicateIds.join(", ")}
-          </span>
-        </div>
+        <NoticeBar>
+          Duplicate mods in both Mods folders: {snapshot.duplicateIds.join(", ")}
+        </NoticeBar>
       )}
 
       {folderFindings.matches.length > 0 && (
@@ -281,19 +265,8 @@ export function MyModsPage({
                 creator={entry.creator}
                 picture={entry.picture || LOCAL_MOD_PICTURE}
                 version={entry.version || undefined}
-                state={{
-                  installed: true,
-                  on: entry.enabled,
-                  kind: entry.kind,
-                  update: entry.updateWaiting,
-                  marked: entry.marked,
-                  needsNewerGame: entry.needsNewerGame,
-                  installing: entry.installingPercent,
-                  favourite: entry.favourite,
-                  scanned: entry.scanned,
-                  gameRunning: snapshot.gameRunning,
-                }}
-                onOpen={() => onOpenMod(entry.id)}
+                state={entryTileState(entry, snapshot.gameRunning)}
+                onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>
                   entry.isPack && onTogglePack
                     ? onTogglePack(entry.id, next)
@@ -320,19 +293,8 @@ export function MyModsPage({
                 creator={entry.creator}
                 picture={entry.picture || LOCAL_MOD_PICTURE}
                 version={entry.version || undefined}
-                state={{
-                  installed: true,
-                  on: entry.enabled,
-                  kind: entry.kind,
-                  update: entry.updateWaiting,
-                  marked: entry.marked,
-                  needsNewerGame: entry.needsNewerGame,
-                  installing: entry.installingPercent,
-                  favourite: entry.favourite,
-                  scanned: entry.scanned,
-                  gameRunning: snapshot.gameRunning,
-                }}
-                onOpen={() => onOpenMod(entry.id)}
+                state={entryTileState(entry, snapshot.gameRunning)}
+                onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>
                   entry.isPack && onTogglePack
                     ? onTogglePack(entry.id, next)

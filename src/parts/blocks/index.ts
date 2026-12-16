@@ -3,6 +3,11 @@ export {
   type EmptyStateAction,
   type EmptyStateProps,
 } from "./empty-state";
+export {
+  NoticeBar,
+  type NoticeBarAction,
+  type NoticeBarProps,
+} from "./notice-bar";
 export { PageHeader, type PageHeaderProps } from "./page-header";
 export {
   PictureGallery,

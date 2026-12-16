@@ -9,6 +9,16 @@ export interface TileState {
   update: boolean;
   marked: boolean;
   needsNewerGame: boolean;
+  /**
+   * A pack with a required part that is not on this PC. Drawn like a creator's "not working"
+   * mark (tape and the amber warning) with its own hover text.
+   */
+  missingParts?: boolean;
+  /**
+   * The installed version was pulled from the list as unsafe. Drawn like "not working" too,
+   * with its own hover text.
+   */
+  pulledUnsafe?: boolean;
   installing: number | null;
   favourite: boolean;
   scanned: boolean;
@@ -16,7 +26,7 @@ export interface TileState {
 }
 
 export type TilePicture = "full" | "dimmed" | "grey";
-export type TileMark = "shield" | "update" | "warning" | "lock";
+export type TileMark = "shield" | "update" | "warning" | "missing" | "unsafe" | "lock";
 export type TileStrip = "none" | "switch" | "lock";
 
 export interface TileLook {
@@ -36,6 +46,8 @@ export const TILE_HOVER: Record<
   shield: "Defender found nothing known on this PC; mods are made by players.",
   update: "A newer version works on your game.",
   warning: "The maker says this version does not work on your game.",
+  missing: "Some parts of this mod are missing. Open it to install them.",
+  unsafe: "This version was pulled as unsafe. Update or remove it.",
   lock: "Made for a newer game build than yours.",
   gameRunning: "Close the game first",
   favourite: "Favourite",
@@ -76,13 +88,15 @@ export function resolveTile(state: TileState): TileLook {
   if (state.installed && state.scanned) marks.push("shield");
   if (state.update && !installing) marks.push("update");
   if (state.marked) marks.push("warning");
+  if (state.missingParts) marks.push("missing");
+  if (state.pulledUnsafe) marks.push("unsafe");
 
   const strip: TileStrip = hasSwitch ? (state.gameRunning ? "lock" : "switch") : "none";
 
   return {
     picture,
     outline: hasSwitch && state.on,
-    tape: state.marked,
+    tape: state.marked || Boolean(state.missingParts) || Boolean(state.pulledUnsafe),
     marks,
     strip,
     showVersion: state.installed && !installing,
@@ -112,6 +126,8 @@ export function tileLabel(
   if (look.showVersion && version) parts.push(`version ${version}`);
   if (look.marks.includes("update")) parts.push("update waiting");
   if (look.marks.includes("warning")) parts.push("not working on your game");
+  if (look.marks.includes("missing")) parts.push("parts missing");
+  if (look.marks.includes("unsafe")) parts.push("pulled as unsafe");
   if (look.marks.includes("lock")) parts.push("needs a newer game");
   if (look.progress) parts.push("installing");
   if (state.favourite) parts.push("favourite");

@@ -1,5 +1,10 @@
 import type { InstalledModInfo, InstalledModsSnapshot } from "@/bridge/types";
 import type { InstalledPresence, RequiredDependencyPlan } from "@/catalogue/dependencies";
+import {
+  buildHashIndex,
+  resolveInstalledMod,
+  type InstalledItem,
+} from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 
 /** What a step installs: a `.wotwmod` mod, a standalone tool, or a game-folder overlay. */
@@ -111,17 +116,29 @@ export function chainExtraItems(
 }
 
 /**
- * Tools and overlays are not in the mods list, so the interface folds them in as installed items:
- * the same lookups, tiles and My Mods entries then work for every kind. A tool has no switch and
- * counts as on.
+ * What is on this PC, as items. Each `.wotwmod` is recognised by the hash of its file against
+ * every version in the catalogue (see `installed-match`); one that matches nothing is an unknown
+ * mod, never linked to a listing. Tools and overlays are not in the mods list's `.wotwmod`
+ * files: Redline installed them and holds its own record of each, so they are linked by that
+ * record. The interface then folds them in as installed items: the same lookups, tiles and My
+ * Mods entries work for every kind. A tool has no switch and counts as on.
  */
 export function mergeInstalledItems(
   snapshot: InstalledModsSnapshot | null,
   listings: readonly CatalogueListing[],
-): InstalledModInfo[] {
+  options: { catalogueLoading?: boolean } = {},
+): InstalledItem[] {
   if (!snapshot) return [];
   const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
-  const merged: InstalledModInfo[] = [...snapshot.mods];
+  const index = buildHashIndex(listings);
+  const merged: InstalledItem[] = snapshot.mods.map((mod) => {
+    const item = resolveInstalledMod(mod, index);
+    // Before the first catalogue has loaded nothing can be recognised yet, and saying
+    // "unknown" would be wrong: the file is shown plainly, as if its hash were pending.
+    return options.catalogueLoading && item.listingId === null
+      ? { ...item, hashPending: true }
+      : item;
+  });
   for (const tool of snapshot.tools ?? []) {
     const listing = byId.get(tool.id);
     merged.push({
@@ -134,6 +151,9 @@ export function mergeInstalledItems(
       scanned: tool.scanned,
       sizeBytes: tool.sizeBytes,
       isFolder: true,
+      listingId: tool.id,
+      matchedVersion: tool.version,
+      pulled: null,
     });
   }
   for (const overlay of snapshot.overlays ?? []) {
@@ -148,9 +168,26 @@ export function mergeInstalledItems(
       scanned: overlay.scanned,
       sizeBytes: overlay.sizeBytes,
       isFolder: true,
+      listingId: overlay.id,
+      matchedVersion: overlay.version,
+      pulled: null,
     });
   }
   return merged;
+}
+
+/**
+ * The catalogue lookup of what is installed: only items recognised as a listing, by that
+ * listing's id. An unknown mod is never in it, even when its file carries a listing's id.
+ */
+export function linkedItemsById(
+  items: readonly InstalledItem[],
+): Map<string, InstalledItem> {
+  const map = new Map<string, InstalledItem>();
+  for (const item of items) {
+    if (item.listingId !== null) map.set(item.listingId, item);
+  }
+  return map;
 }
 
 /** The dependency helpers' view of what is on this PC, from the merged installed items. */

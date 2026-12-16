@@ -248,6 +248,20 @@ describe("validateCatalogue", () => {
     expect(() => validateCatalogue(sample)).not.toThrow();
   });
 
+  it("accepts packOnly as a boolean, and a catalogue without it", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    expect(validateCatalogue(sample).listings[0].packOnly).toBeUndefined();
+    listing.packOnly = true;
+    expect(validateCatalogue(sample).listings[0].packOnly).toBe(true);
+    listing.packOnly = false;
+    expect(() => validateCatalogue(sample)).not.toThrow();
+    for (const bad of ["true", 1, null]) {
+      listing.packOnly = bad;
+      expect(() => validateCatalogue(sample), String(bad)).toThrowError(/listings\[0\]\.packOnly/);
+    }
+  });
+
   it("accepts a listing video, with or without a thumbnail, and a catalogue without one", () => {
     const sample = sampleCatalogue() as unknown as Record<string, unknown>;
     const listing = (sample.listings as Record<string, unknown>[])[0];

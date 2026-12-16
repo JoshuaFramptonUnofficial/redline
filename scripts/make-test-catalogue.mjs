@@ -311,6 +311,7 @@ const LISTING_SPECS = [
     category: "creature",
     title: "Martian Horns Rig",
     creator: "Yusuf Bran",
+    packOnly: true,
     description:
       "Creature rig and mesh for the Martian Horns set. Provides the head and neck bones that horn pieces snap onto. " +
       "Requires the core script to be present.",
@@ -334,6 +335,7 @@ const LISTING_SPECS = [
     category: "alien_skin",
     title: "Martian Horns Variants",
     creator: "Yusuf Bran",
+    packOnly: true,
     description:
       "Optional horn styles for the Martian Horns set: swept, curled and broken. " +
       "Each style can be mixed per creature from the dressing menu.",
@@ -660,6 +662,10 @@ function toListing(listingSpec) {
   // Optional: only a listing with a video carries the key; absent means no video.
   if (listingSpec.video) {
     listing.video = listingSpec.video;
+  }
+  // Optional: only a pack's own part carries the key (true); absent means "not pack-only".
+  if (listingSpec.packOnly) {
+    listing.packOnly = true;
   }
   return listing;
 }

@@ -15,6 +15,11 @@ export interface RequiredDependencyPlan {
   toEnable: CatalogueListing[];
   /** Required ids the catalogue does not list (hidden or removed): the install must stop. */
   missingFromCatalogue: string[];
+  /**
+   * Required dependencies that are not installed and are installed only through a pack
+   * (`packOnly`): they are never installed on their own, so the install must stop.
+   */
+  onlyInPacks: CatalogueListing[];
 }
 
 /**
@@ -27,7 +32,12 @@ export function planRequiredDependencies(
   lookup: InstalledLookup,
 ): RequiredDependencyPlan {
   const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
-  const plan: RequiredDependencyPlan = { toInstall: [], toEnable: [], missingFromCatalogue: [] };
+  const plan: RequiredDependencyPlan = {
+    toInstall: [],
+    toEnable: [],
+    missingFromCatalogue: [],
+    onlyInPacks: [],
+  };
   const visited = new Set<string>([listingId]);
 
   const visit = (id: string): void => {
@@ -44,8 +54,10 @@ export function planRequiredDependencies(
       // Its own requirements come first.
       visit(target.id);
       const presence = lookup(target.id);
-      if (!presence.installed) plan.toInstall.push(target);
-      else if (!presence.enabled && target.kind !== "tool") plan.toEnable.push(target);
+      if (!presence.installed) {
+        if (target.packOnly) plan.onlyInPacks.push(target);
+        else plan.toInstall.push(target);
+      } else if (!presence.enabled && target.kind !== "tool") plan.toEnable.push(target);
     }
   };
 

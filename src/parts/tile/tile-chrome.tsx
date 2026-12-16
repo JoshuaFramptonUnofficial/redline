@@ -101,11 +101,14 @@ export function TileMarkIcon({
       );
     case "update":
       return <UpdateChip onUpdate={onUpdate} />;
+    // One amber triangle for every warning; only the words on hover differ.
     case "warning":
+    case "missing":
+    case "unsafe":
       return (
-        <HoverText text={TILE_HOVER.warning}>
+        <HoverText text={TILE_HOVER[mark]}>
           <span
-            aria-label={TILE_HOVER.warning}
+            aria-label={TILE_HOVER[mark]}
             className="inline-flex size-4 shrink-0 items-center justify-center text-amber"
           >
             <TriangleAlert className="size-4" aria-hidden="true" />

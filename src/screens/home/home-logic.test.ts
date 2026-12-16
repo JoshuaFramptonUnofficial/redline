@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { InstalledModInfo } from "@/bridge/types";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import type {
   CatalogueListing,
   CatalogueVersion,
@@ -57,11 +57,10 @@ function makeListing(
   };
 }
 
-function makeInstalled(
-  overrides: Partial<InstalledModInfo> = {},
-): InstalledModInfo {
+function makeInstalled(overrides: Partial<InstalledItem> = {}): InstalledItem {
+  const id = overrides.id ?? "example.mod";
   return {
-    id: "example.mod",
+    id,
     displayName: "Example Mod",
     version: "1.0.0",
     author: "Creator",
@@ -70,6 +69,9 @@ function makeInstalled(
     scanned: true,
     sizeBytes: 4096,
     isFolder: false,
+    listingId: id,
+    matchedVersion: "1.0.0",
+    pulled: null,
     ...overrides,
   };
 }
@@ -240,6 +242,44 @@ describe("selectHomeTrending", () => {
       "mod.rising",
       "mod.alpha-tie",
     ]);
+  });
+
+  it("hides a pack's own mods from Trending but still ranks the pack by their summed downloads", () => {
+    const listings = [
+      makeListing({ id: "part.skin", title: "Skin", packOnly: true }),
+      makeListing({ id: "part.horns", title: "Horns", packOnly: true }),
+      makeListing({
+        id: "the.pack",
+        kind: "pack",
+        title: "The Pack",
+        parts: [
+          { modId: "part.skin", required: true },
+          { modId: "part.horns", required: true },
+        ],
+      }),
+      makeListing({ id: "solo.mod", title: "Solo" }),
+    ];
+    const counts: DownloadCountsMap = {
+      "part.skin": { total: 300, recent7d: 30 },
+      "part.horns": { total: 200, recent7d: 25 },
+      "solo.mod": { total: 400, recent7d: 40 },
+    };
+
+    const byDownloads = selectHomeTrending(listings, {
+      gameBuild: BUILD,
+      sort: "downloads",
+      downloadCounts: counts,
+    });
+    // 300 + 200 = 500 for the pack beats the solo mod's 400; the parts are not listed.
+    expect(byDownloads.map((item) => item.listing.id)).toEqual(["the.pack", "solo.mod"]);
+
+    const popular = selectHomeTrending(listings, {
+      gameBuild: BUILD,
+      sort: "popular",
+      downloadCounts: counts,
+    });
+    // 30 + 25 = 55 recent for the pack beats 40.
+    expect(popular.map((item) => item.listing.id)).toEqual(["the.pack", "solo.mod"]);
   });
 
   it("re-exports catalogue age and offline hover helpers cleanly", () => {

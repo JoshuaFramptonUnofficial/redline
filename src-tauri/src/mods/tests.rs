@@ -229,6 +229,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             screenshots: Vec::new(),
             parts: Vec::new(),
             dependencies: Vec::new(),
+            pack_only: false,
             addons: Vec::new(),
             donation_link: None,
             license: None,
@@ -1514,12 +1515,15 @@ fn bridge_types_serialize_matching_typescript_contract() {
             scanned: true,
             size_bytes: 1234,
             is_folder: false,
+            sha256: Some("ab".repeat(32)),
+            hash_pending: false,
         }],
         tools: vec![],
         overlays: vec![],
         game_running: false,
         profile_error: None,
         duplicate_ids: vec![],
+        installed_packs: vec!["test.pack".to_string()],
     };
 
     let installed_json = serde_json::to_value(InstallModResult::Installed {
@@ -1541,6 +1545,12 @@ fn bridge_types_serialize_matching_typescript_contract() {
     );
     assert_eq!(installed_json["snapshot"]["mods"][0]["sizeBytes"], 1234);
     assert_eq!(installed_json["snapshot"]["mods"][0]["isFolder"], false);
+    assert_eq!(
+        installed_json["snapshot"]["mods"][0]["sha256"],
+        "ab".repeat(32)
+    );
+    assert_eq!(installed_json["snapshot"]["mods"][0]["hashPending"], false);
+    assert_eq!(installed_json["snapshot"]["installedPacks"][0], "test.pack");
 
     let progress_json = serde_json::to_value(InstallProgressEvent {
         mod_id: "test.mod".to_string(),
@@ -2114,6 +2124,7 @@ fn pack_test_catalogue(
         screenshots: Vec::new(),
         parts,
         dependencies: Vec::new(),
+        pack_only: false,
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -2150,6 +2161,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         screenshots: Vec::new(),
         parts: Vec::new(),
         dependencies: Vec::new(),
+        pack_only: false,
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -2555,6 +2567,7 @@ fn empty_snapshot() -> InstalledModsSnapshot {
         game_running: false,
         profile_error: None,
         duplicate_ids: vec![],
+        installed_packs: vec![],
     }
 }
 
@@ -2829,4 +2842,547 @@ fn remove_tool_clears_its_folder_and_record() {
 
     // An invalid id never reaches the file system.
     assert!(super::remove_tool_in_dirs(&data_dir, &tools_root, &state_dir, "../escape").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Hash-only recognition, remembered packs, pack-only parts, the 5 GiB cap
+// ---------------------------------------------------------------------------
+
+fn plain_version(version: &str, archive: &[u8], url: String) -> Version {
+    Version {
+        version: version.to_string(),
+        game_build: 27_174_492,
+        date: "2026-12-10".to_string(),
+        notes: String::new(),
+        bundle_sha256: sha256_hex(archive),
+        size_bytes: archive.len() as u64,
+        file_url: url,
+        fallback_url: None,
+        pulled: None,
+        not_working_on: Vec::new(),
+        start_file: None,
+        signature_paths: None,
+    }
+}
+
+fn part_archive(id: &str, version: &str, payload: &[u8]) -> Vec<u8> {
+    build_wotwmod_bytes(
+        &format!(r#"{{"formatVersion":4,"id":"{id}","version":"{version}","slot":"sound"}}"#),
+        payload,
+    )
+}
+
+fn pack_part(mod_id: &str, required: bool) -> Part {
+    Part {
+        mod_id: mod_id.to_string(),
+        required,
+    }
+}
+
+fn pack_only(mut listing: Listing) -> Listing {
+    listing.pack_only = true;
+    listing
+}
+
+fn install_pack_quietly(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    pack_id: &str,
+    part_ids: &[&str],
+) -> InstallPipelineOutcome {
+    let ids: Vec<String> = part_ids.iter().map(ToString::to_string).collect();
+    run_async(install_pack_into_dirs_cancellable(
+        data_dir,
+        state_dir,
+        catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        pack_id,
+        &ids,
+        false,
+        HostPolicy::LoopbackOnly,
+        None,
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        |_| {},
+    ))
+}
+
+fn serve(path: &str, body: &[u8]) -> (String, MockResponse) {
+    (
+        path.to_string(),
+        MockResponse {
+            status_line: "200 OK",
+            body: body.to_vec(),
+        },
+    )
+}
+
+#[test]
+fn a_pack_only_part_is_refused_on_its_own_and_installed_through_its_pack() {
+    let dir = TempDir::new("pack-only-part");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let pack_id = "community.only-pack";
+    let part_id = "pack.only-part";
+    let archive = part_archive(part_id, "1.0.0", b"only-part-v1");
+
+    let (base_url, server) = spawn_mock_http_server(vec![serve("/part.wotwmod", &archive)], 1);
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![pack_part(part_id, true)],
+        vec![pack_only(mod_listing(
+            part_id,
+            plain_version("1.0.0", &archive, format!("{base_url}/part.wotwmod")),
+        ))],
+    );
+
+    // On its own: refused before anything is downloaded or written.
+    let alone = run_async(install_mod_into_dirs(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        1_797_249_600,
+        Some(27_174_492),
+        part_id,
+        None,
+        false,
+        HostPolicy::LoopbackOnly,
+        || false,
+        Arc::new(|_| DefenderOutcome::Clean),
+        |_| {},
+    ));
+    assert_eq!(
+        alone,
+        InstallPipelineOutcome::Failed(super::installer::PACK_ONLY_MESSAGE.to_string())
+    );
+    assert!(
+        !mods_dir_for(&data_dir)
+            .join(format!("{part_id}.wotwmod"))
+            .exists()
+    );
+    assert!(state::load_state(&state_dir).installed_packs.is_empty());
+
+    // Through its pack: installed, the pack remembered, the file's hash recorded from the
+    // download so the interface knows the file at once.
+    let outcome = install_pack_quietly(&data_dir, &state_dir, &catalogue, pack_id, &[part_id]);
+    server.join().expect("server thread");
+    assert!(matches!(outcome, InstallPipelineOutcome::Installed { .. }));
+
+    let saved = state::load_state(&state_dir);
+    assert_eq!(saved.installed_packs, vec![pack_id.to_string()]);
+    let snapshot = build_installed_snapshot(&data_dir, &saved, false).expect("snapshot");
+    assert_eq!(snapshot.installed_packs, vec![pack_id.to_string()]);
+    let info = snapshot
+        .mods
+        .iter()
+        .find(|m| m.id == part_id)
+        .expect("part");
+    assert_eq!(info.sha256.as_deref(), Some(sha256_hex(&archive).as_str()));
+    assert!(!info.hash_pending);
+
+    // Removing the last part through Redline forgets the pack and the file's hash record.
+    let removed = super::remove_mods_forgetting_packs(
+        &data_dir,
+        &state_dir,
+        &[part_id.to_string()],
+        false,
+        Some(&catalogue),
+    )
+    .expect("remove");
+    match removed {
+        ModActionResult::Ok { snapshot } => assert!(snapshot.installed_packs.is_empty()),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    let after = state::load_state(&state_dir);
+    assert!(after.installed_packs.is_empty());
+    assert!(after.file_hashes.is_empty());
+}
+
+#[test]
+fn a_file_that_only_claims_a_parts_id_and_version_is_replaced_by_the_real_one() {
+    let dir = TempDir::new("pack-fake-part");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("Mods");
+    let pack_id = "community.fake-pack";
+    let part_id = "pack.fake-part";
+
+    let real = part_archive(part_id, "1.0.0", b"the real file");
+    let fake = part_archive(part_id, "1.0.0", b"an edited file, same id and version");
+    let part_path = mods_dir.join(format!("{part_id}.wotwmod"));
+    fs::write(&part_path, &fake).expect("write fake");
+
+    let (base_url, server) = spawn_mock_http_server(vec![serve("/real.wotwmod", &real)], 1);
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![pack_part(part_id, true)],
+        vec![mod_listing(
+            part_id,
+            plain_version("1.0.0", &real, format!("{base_url}/real.wotwmod")),
+        )],
+    );
+
+    let outcome = install_pack_quietly(&data_dir, &state_dir, &catalogue, pack_id, &[part_id]);
+    server.join().expect("server thread");
+    assert!(matches!(outcome, InstallPipelineOutcome::Installed { .. }));
+    assert_eq!(fs::read(&part_path).expect("read"), real);
+}
+
+#[test]
+fn a_required_part_left_out_of_the_request_counts_only_when_its_file_matches_by_hash() {
+    let dir = TempDir::new("pack-required-by-hash");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("Mods");
+    let pack_id = "community.two-part-pack";
+    let part_a = "pack.part-a";
+    let part_b = "pack.part-b";
+
+    let a_archive = part_archive(part_a, "1.0.0", b"a");
+    let b_real = part_archive(part_b, "1.0.0", b"b real");
+    let b_fake = part_archive(part_b, "1.0.0", b"b faked");
+    let b_path = mods_dir.join(format!("{part_b}.wotwmod"));
+
+    let (base_url, server) = spawn_mock_http_server(vec![serve("/a.wotwmod", &a_archive)], 1);
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![pack_part(part_a, true), pack_part(part_b, true)],
+        vec![
+            mod_listing(
+                part_a,
+                plain_version("1.0.0", &a_archive, format!("{base_url}/a.wotwmod")),
+            ),
+            mod_listing(
+                part_b,
+                plain_version("1.0.0", &b_real, format!("{base_url}/b.wotwmod")),
+            ),
+        ],
+    );
+
+    // Only the id and version are right: part B does not count as installed.
+    fs::write(&b_path, &b_fake).expect("write fake b");
+    let refused = install_pack_quietly(&data_dir, &state_dir, &catalogue, pack_id, &[part_a]);
+    assert_eq!(
+        refused,
+        InstallPipelineOutcome::Failed(
+            "Every required part of this pack must be included.".to_string()
+        )
+    );
+    assert!(state::load_state(&state_dir).installed_packs.is_empty());
+
+    // The real file counts.
+    fs::write(&b_path, &b_real).expect("write real b");
+    let outcome = install_pack_quietly(&data_dir, &state_dir, &catalogue, pack_id, &[part_a]);
+    server.join().expect("server thread");
+    assert!(matches!(outcome, InstallPipelineOutcome::Installed { .. }));
+    assert_eq!(
+        state::load_state(&state_dir).installed_packs,
+        vec![pack_id.to_string()]
+    );
+}
+
+#[test]
+fn installing_a_second_pack_downloads_only_what_the_first_one_did_not_bring() {
+    let dir = TempDir::new("two-packs-share-a-part");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let shared = "pack.shared";
+    let only_b = "pack.only-b";
+    let shared_archive = part_archive(shared, "1.0.0", b"shared");
+    let b_archive = part_archive(only_b, "1.0.0", b"only b");
+
+    // Each part is served once: a second request for the shared part would find no route
+    // left (the server stops after two requests) and the second install would fail.
+    let (base_url, server) = spawn_mock_http_server(
+        vec![
+            serve("/shared.wotwmod", &shared_archive),
+            serve("/b.wotwmod", &b_archive),
+        ],
+        2,
+    );
+    let mut catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        "community.pack-a",
+        vec![pack_part(shared, true)],
+        vec![
+            pack_only(mod_listing(
+                shared,
+                plain_version(
+                    "1.0.0",
+                    &shared_archive,
+                    format!("{base_url}/shared.wotwmod"),
+                ),
+            )),
+            pack_only(mod_listing(
+                only_b,
+                plain_version("1.0.0", &b_archive, format!("{base_url}/b.wotwmod")),
+            )),
+        ],
+    );
+    let mut pack_b = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        "community.pack-b",
+        vec![pack_part(shared, true), pack_part(only_b, true)],
+        Vec::new(),
+    )
+    .listings
+    .remove(0);
+    pack_b.title = "Pack B".to_string();
+    catalogue.listings.push(pack_b);
+
+    let first = install_pack_quietly(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        "community.pack-a",
+        &[shared],
+    );
+    assert!(matches!(first, InstallPipelineOutcome::Installed { .. }));
+    let second = install_pack_quietly(
+        &data_dir,
+        &state_dir,
+        &catalogue,
+        "community.pack-b",
+        &[shared, only_b],
+    );
+    server.join().expect("server thread");
+    assert!(matches!(second, InstallPipelineOutcome::Installed { .. }));
+
+    // Both packs are remembered; the shared part is on disk once.
+    let saved = state::load_state(&state_dir);
+    assert_eq!(
+        saved.installed_packs,
+        vec![
+            "community.pack-a".to_string(),
+            "community.pack-b".to_string()
+        ]
+    );
+    let snapshot = build_installed_snapshot(&data_dir, &saved, false).expect("snapshot");
+    assert_eq!(snapshot.mods.len(), 2);
+
+    // Removing pack B's own part leaves both packs with something: both stay remembered.
+    let removed = super::remove_mods_forgetting_packs(
+        &data_dir,
+        &state_dir,
+        &[only_b.to_string()],
+        false,
+        Some(&catalogue),
+    )
+    .expect("remove");
+    assert!(matches!(removed, ModActionResult::Ok { .. }));
+    assert_eq!(state::load_state(&state_dir).installed_packs.len(), 2);
+
+    // Removing the shared part empties both.
+    let removed = super::remove_mods_forgetting_packs(
+        &data_dir,
+        &state_dir,
+        &[shared.to_string()],
+        false,
+        Some(&catalogue),
+    )
+    .expect("remove");
+    assert!(matches!(removed, ModActionResult::Ok { .. }));
+    assert!(state::load_state(&state_dir).installed_packs.is_empty());
+}
+
+#[test]
+fn forgetting_keeps_a_pack_the_catalogue_no_longer_lists_and_a_pack_with_a_part_left() {
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        "community.pack",
+        vec![pack_part("pack.one", true), pack_part("pack.two", false)],
+        Vec::new(),
+    );
+    let mut saved = LauncherState::default();
+    saved.remember_pack("community.pack");
+    saved.remember_pack("community.unlisted-pack");
+
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert("pack.two".to_string());
+    assert!(!super::forget_emptied_packs(&mut saved, &catalogue, &ids));
+    assert_eq!(saved.installed_packs.len(), 2);
+
+    ids.clear();
+    assert!(super::forget_emptied_packs(&mut saved, &catalogue, &ids));
+    assert_eq!(saved.installed_packs, vec!["community.unlisted-pack"]);
+}
+
+#[test]
+fn a_hand_dropped_file_is_pending_until_hashed_and_a_folder_mod_never_gets_a_hash() {
+    let dir = TempDir::new("snapshot-pending");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("Mods");
+
+    let archive = part_archive("dropped.mod", "1.0.0", b"dropped by hand");
+    fs::write(mods_dir.join("whatever-name.wotwmod"), &archive).expect("write");
+    let folder = mods_dir.join("folder-mod");
+    fs::create_dir_all(&folder).expect("folder");
+    fs::write(
+        folder.join("mod.json"),
+        r#"{"id":"folder.mod","version":"1.0.0"}"#,
+    )
+    .expect("manifest");
+
+    let saved = state::load_state(&state_dir);
+    let snapshot = build_installed_snapshot(&data_dir, &saved, false).expect("snapshot");
+    let dropped = snapshot
+        .mods
+        .iter()
+        .find(|m| m.id == "dropped.mod")
+        .expect("dropped");
+    assert!(dropped.hash_pending);
+    assert_eq!(dropped.sha256, None);
+    let folder_mod = snapshot
+        .mods
+        .iter()
+        .find(|m| m.id == "folder.mod")
+        .expect("folder");
+    assert!(!folder_mod.hash_pending);
+    assert_eq!(folder_mod.sha256, None);
+
+    // The background thread fills the hash in and says so once per file.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runtime = super::ModsRuntime::default();
+    runtime.start_background_hashing(data_dir.clone(), state_dir.clone(), move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the hash was announced");
+
+    let saved = state::load_state(&state_dir);
+    let snapshot = build_installed_snapshot(&data_dir, &saved, false).expect("snapshot");
+    let dropped = snapshot
+        .mods
+        .iter()
+        .find(|m| m.id == "dropped.mod")
+        .expect("dropped");
+    assert!(!dropped.hash_pending);
+    assert_eq!(
+        dropped.sha256.as_deref(),
+        Some(sha256_hex(&archive).as_str())
+    );
+}
+
+#[test]
+fn the_download_cap_is_5_gib_and_sizes_above_2_gib_are_handled_as_u64() {
+    use super::installer::MAX_DOWNLOAD_BYTES;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(MAX_DOWNLOAD_BYTES, 5 * GIB);
+
+    let dir = TempDir::new("cap-5-gib");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mod_id = "huge.mod";
+    let sized = |size_bytes: u64| {
+        let mut version = plain_version(
+            "1.0.0",
+            b"unused",
+            // Nothing listens here: a size that passes the checks fails at the download.
+            "http://127.0.0.1:9/huge.wotwmod".to_string(),
+        );
+        version.size_bytes = size_bytes;
+        test_catalogue("2026-12-13T12:00:00Z", mod_id, version)
+    };
+    let try_install = |catalogue: &Catalogue| {
+        run_async(super::installer::install_mod_into_dirs_with_options(
+            &data_dir,
+            &state_dir,
+            catalogue,
+            1_797_249_600,
+            Some(27_174_492),
+            mod_id,
+            Some("1.0.0"),
+            false,
+            // The free-space check reads this machine's disk, which is not what is tested.
+            true,
+            HostPolicy::LoopbackOnly,
+            None,
+            || false,
+            Arc::new(|_| DefenderOutcome::Clean),
+            |_| {},
+        ))
+    };
+
+    // 3 GiB (above the old 2 GiB cap) and 5 GiB pass the size check and reach the download.
+    for size in [3 * GIB, 5 * GIB] {
+        match try_install(&sized(size)) {
+            InstallPipelineOutcome::Failed(reason) => {
+                assert_ne!(reason, RECORD_MISMATCH_MESSAGE, "size {size} was refused");
+            }
+            other => panic!("expected the download to fail, got {other:?}"),
+        }
+    }
+    // One byte over 5 GiB, and a zero size, are refused as a mismatch with the record.
+    for size in [5 * GIB + 1, 0] {
+        assert_eq!(
+            try_install(&sized(size)),
+            InstallPipelineOutcome::Failed(RECORD_MISMATCH_MESSAGE.to_string())
+        );
+    }
+
+    // The free-space check works on the real size: it asks for twice 5 GiB.
+    let low = super::cache::check_free_space_with_available(Some(9 * GIB), 5 * GIB)
+        .expect("9 GiB free is not enough for a 5 GiB mod");
+    assert_eq!(low.required_bytes, 10 * GIB);
+    assert!(super::cache::check_free_space_with_available(Some(10 * GIB), 5 * GIB).is_none());
+}
+
+#[test]
+fn installing_only_the_missing_part_leaves_an_older_installed_part_alone() {
+    let dir = TempDir::new("pack-missing-only");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("Mods");
+    let pack_id = "community.repair-pack";
+    let part_a = "pack.repair-a";
+    let part_b = "pack.repair-b";
+
+    // Part A is here at its old version; the catalogue now has a newer one that must NOT be
+    // fetched by a repair of part B (the server has a route for B only).
+    let a_old = part_archive(part_a, "1.0.0", b"a old");
+    let a_new = part_archive(part_a, "2.0.0", b"a new");
+    let b_archive = part_archive(part_b, "1.0.0", b"b");
+    let a_path = mods_dir.join(format!("{part_a}.wotwmod"));
+    fs::write(&a_path, &a_old).expect("write a");
+
+    let (base_url, server) = spawn_mock_http_server(vec![serve("/b.wotwmod", &b_archive)], 1);
+    let mut a_listing = mod_listing(
+        part_a,
+        plain_version("1.0.0", &a_old, format!("{base_url}/a-old.wotwmod")),
+    );
+    let mut newer = plain_version("2.0.0", &a_new, format!("{base_url}/a-new.wotwmod"));
+    newer.date = "2026-12-12".to_string();
+    a_listing.versions.push(newer);
+    let catalogue = pack_test_catalogue(
+        "2026-12-13T12:00:00Z",
+        pack_id,
+        vec![pack_part(part_a, true), pack_part(part_b, true)],
+        vec![
+            a_listing,
+            mod_listing(
+                part_b,
+                plain_version("1.0.0", &b_archive, format!("{base_url}/b.wotwmod")),
+            ),
+        ],
+    );
+
+    let outcome = install_pack_quietly(&data_dir, &state_dir, &catalogue, pack_id, &[part_b]);
+    server.join().expect("server thread");
+    assert!(matches!(outcome, InstallPipelineOutcome::Installed { .. }));
+    assert_eq!(fs::read(&a_path).expect("read a"), a_old);
+    assert!(mods_dir.join(format!("{part_b}.wotwmod")).is_file());
+    assert_eq!(
+        state::load_state(&state_dir).installed_packs,
+        vec![pack_id.to_string()]
+    );
 }

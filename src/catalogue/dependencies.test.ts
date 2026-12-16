@@ -58,6 +58,18 @@ describe("planRequiredDependencies", () => {
     expect(plan.missingFromCatalogue).toEqual(["gone"]);
   });
 
+  it("never plans to install a pack-only dependency on its own, but still switches an installed one on", () => {
+    const partOfPack = { ...listing("only-in-pack", [], "mod"), packOnly: true };
+    const needy = [listing("needs-it", [{ listingId: "only-in-pack", required: true }], "mod"), partOfPack];
+    const missing = planRequiredDependencies("needs-it", needy, lookupFrom({}));
+    expect(missing.toInstall).toEqual([]);
+    expect(missing.onlyInPacks.map((item) => item.id)).toEqual(["only-in-pack"]);
+
+    const off = planRequiredDependencies("needs-it", needy, lookupFrom({ "only-in-pack": false }));
+    expect(off.onlyInPacks).toEqual([]);
+    expect(off.toEnable.map((item) => item.id)).toEqual(["only-in-pack"]);
+  });
+
   it("survives a dependency cycle", () => {
     const cyclic = [
       listing("a", [{ listingId: "b", required: true }]),

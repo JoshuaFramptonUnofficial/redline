@@ -11,7 +11,6 @@ import type {
   DefenderPreference,
   DownloadCountsRecord,
   GameFolderDetection,
-  InstalledModInfo,
   InstalledModsSnapshot,
   InstallProgressEvent,
   LauncherSettings,
@@ -37,6 +36,7 @@ import {
   formatOfflineHoverText,
   isCatalogueExpiredForDownloads,
   isCatalogueStale,
+  resolveDownloadNumbers,
   resolveListingAvailability,
   resolvePictureUrl,
   type BrowseViewMode,
@@ -48,6 +48,7 @@ import {
   buildInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
+  linkedItemsById,
   mergeInstalledItems,
   planHasWork,
   presenceFrom,
@@ -65,9 +66,13 @@ import {
   createLocalListingFallback,
   findAffectedInstalledPacks,
   hasEnabledMarkedMod,
+  localOpenId,
   MyModsPage,
+  parseLocalOpenId,
+  resolveAutoUpdate,
   resolveInstalledUpdate,
   resolvePackInstalledState,
+  resolveShownPacks,
   usesModFileDescription,
 } from "@/screens/my-mods";
 import {
@@ -195,12 +200,6 @@ function resolveAutoUpdateMode(
   if (override === true) return "always";
   if (override === false) return "never";
   return "global";
-}
-
-function shouldAutoUpdateMod(prefs: UpdatePreferences, modId: string): boolean {
-  const override = prefs.perModOverrides[modId];
-  if (override !== undefined) return override;
-  return prefs.autoUpdateEnabled;
 }
 
 export default function App() {
@@ -528,6 +527,10 @@ export default function App() {
     window.addEventListener("focus", handleWindowFocus);
     return () => window.removeEventListener("focus", handleWindowFocus);
   }, [refreshMods]);
+
+  // Rust works out the hash of files it has not seen yet in the background; it says so after
+  // each one, and the list is read again so the mod is recognised.
+  useEffect(() => bridge.mods.onModsHashed(() => void refreshMods()), [refreshMods]);
 
   // Subscribe to Rust install progress events.
   useEffect(() => {
@@ -891,7 +894,10 @@ export default function App() {
         delete next[modId];
         return next;
       });
-      if (isLocalOnly && openListingIdRef.current === modId) {
+      if (
+        isLocalOnly &&
+        (openListingIdRef.current === modId || openListingIdRef.current === localOpenId(modId))
+      ) {
         setOpenListingId(null);
       }
     } catch (error) {
@@ -945,6 +951,31 @@ export default function App() {
 
   const allListings = useMemo(() => loadedCatalogue?.listings ?? [], [loadedCatalogue]);
 
+  // What is on this PC, each `.wotwmod` recognised by the hash of its file against the catalogue
+  // and by nothing else. While the first catalogue is still loading nothing is called unknown.
+  const catalogueLoading = catalogueStatus === null;
+  const installedItems = useMemo(
+    () => mergeInstalledItems(modsSnapshot, allListings, { catalogueLoading }),
+    [modsSnapshot, allListings, catalogueLoading],
+  );
+
+  // Only items recognised as a listing, by that listing's id: an unknown mod is never in it,
+  // even when its file wears a listing's id.
+  const installedById = useMemo(() => linkedItemsById(installedItems), [installedItems]);
+
+  const installedPacks = useMemo(() => modsSnapshot?.installedPacks ?? [], [modsSnapshot]);
+
+  // What a bug report may be about: a mod Redline knows, or a file with an id of its own. A file
+  // of unknown origin that only wears a listing's id is left out, so a report cannot land on
+  // that listing's creator.
+  const reportableItems = useMemo(
+    () =>
+      installedItems.filter(
+        (item) => item.listingId !== null || !allListings.some((listing) => listing.id === item.id),
+      ),
+    [installedItems, allListings],
+  );
+
   const runQueuedGameAction = useCallback(
     (action: QueuedModAction) => {
       switch (action.type) {
@@ -955,8 +986,10 @@ export default function App() {
           void executeInstallPack(action.packId, action.partIds, action.scanWithDefender);
           break;
         case "remove": {
-          const inCatalogue = allListings.some((item) => item.id === action.modId);
-          void executeRemove(action.modId, !inCatalogue);
+          const isLocal = installedItems.some(
+            (item) => item.id === action.modId && item.listingId === null,
+          );
+          void executeRemove(action.modId, isLocal);
           break;
         }
         case "removeMany":
@@ -971,7 +1004,7 @@ export default function App() {
       }
     },
     [
-      allListings,
+      installedItems,
       executeInstall,
       executeInstallPack,
       runChain,
@@ -1007,19 +1040,6 @@ export default function App() {
   }, [shouldPollGame, launchPolling, waitingForClose, refreshMods, runQueuedGameAction]);
 
   const favourites = useMemo(() => new Set(favouritesList), [favouritesList]);
-
-  const installedItems = useMemo(
-    () => mergeInstalledItems(modsSnapshot, allListings),
-    [modsSnapshot, allListings],
-  );
-
-  const installedById = useMemo(() => {
-    const map = new Map<string, InstalledModInfo>();
-    for (const item of installedItems) {
-      map.set(item.id, item);
-    }
-    return map;
-  }, [installedItems]);
 
   extraKindsRef.current = new Map<string, "tool" | "overlay">([
     ...(modsSnapshot?.tools ?? []).map((tool) => [tool.id, "tool"] as const),
@@ -1088,8 +1108,17 @@ export default function App() {
       favourites,
       installing: installingMap,
       duplicateIds: modsSnapshot.duplicateIds,
+      installedPacks,
     });
-  }, [modsSnapshot, installedItems, allListings, readyGameBuild, favourites, installingMap]);
+  }, [
+    modsSnapshot,
+    installedItems,
+    allListings,
+    readyGameBuild,
+    favourites,
+    installingMap,
+    installedPacks,
+  ]);
 
   const waitingUpdateCount = useMemo(
     () => countWaitingUpdates(installedEntries),
@@ -1097,8 +1126,8 @@ export default function App() {
   );
 
   const playWarning = useMemo(
-    () => hasEnabledMarkedMod(modsSnapshot?.mods ?? [], allListings, readyGameBuild),
-    [modsSnapshot, allListings, readyGameBuild],
+    () => hasEnabledMarkedMod(installedItems, allListings, readyGameBuild),
+    [installedItems, allListings, readyGameBuild],
   );
 
   const catalogueStale =
@@ -1251,6 +1280,9 @@ export default function App() {
 
   // Periodic 3-hour catalogue check & background auto-update (F6).
   // Never auto-applies creator-marked updates (`resolveInstalledUpdate` skips `notWorkingOn`).
+  // Only a mod recognised by its file hash is ever updated. Whether a part is updated follows
+  // `resolveAutoUpdate`: its own page's choice, else its packs' choice, else the global one. A
+  // pack-only part is updated through the pack that shows it, never on its own.
   useEffect(() => {
     if (
       !modsSnapshot ||
@@ -1268,28 +1300,75 @@ export default function App() {
       listingById.set(listing.id, listing);
     }
 
-    for (const mod of modsSnapshot.mods) {
-      if (installingMap[mod.id]) continue;
-      const listing = listingById.get(mod.id);
+    const shownPacks = resolveShownPacks(allListings, installedById, installedPacks);
+    const shownPacksOf = (partId: string) =>
+      allListings.filter(
+        (pack) => shownPacks.has(pack.id) && pack.parts.some((part) => part.modId === partId),
+      );
+    const viaPack = new Map<string, string[]>();
+
+    for (const item of installedItems) {
+      if (item.listingId === null || installingMap[item.id]) continue;
+      const listing = listingById.get(item.listingId);
       if (!listing || listing.kind !== "mod") continue;
-      if (!shouldAutoUpdateMod(updatePrefs, mod.id)) continue;
+      const packs = shownPacksOf(item.listingId);
+      if (
+        !resolveAutoUpdate(
+          updatePrefs,
+          item.listingId,
+          packs.map((pack) => pack.id),
+        )
+      ) {
+        continue;
+      }
 
       const updateStatus = resolveInstalledUpdate(
-        mod.version,
+        item.version,
         listing,
         readyGameBuild,
         allListings,
       );
       if (!updateStatus.updateWaiting || !updateStatus.recommendedVersion) continue;
 
-      const attemptKey = `${mod.id}@${updateStatus.recommendedVersion}`;
+      const attemptKey = `${item.listingId}@${updateStatus.recommendedVersion}`;
       if (autoUpdatedAttemptedRef.current.has(attemptKey)) continue;
-      autoUpdatedAttemptedRef.current.add(attemptKey);
 
-      void executeInstall(mod.id, updateStatus.recommendedVersion, defenderPref.enabled);
+      if (listing.packOnly) {
+        // Through the pack that shows it. A pack with a required part missing is left for the
+        // player: the installer would need that part downloaded too, and nothing is downloaded
+        // unasked beyond the update itself.
+        const owner = packs[0];
+        if (!owner || installingMap[owner.id]) continue;
+        if (
+          resolvePackInstalledState(
+            owner,
+            allListings,
+            installedById,
+            readyGameBuild,
+            undefined,
+            installedPacks,
+          ).missingRequiredPartIds.length > 0
+        ) {
+          continue;
+        }
+        autoUpdatedAttemptedRef.current.add(attemptKey);
+        viaPack.set(owner.id, [...(viaPack.get(owner.id) ?? []), item.listingId]);
+        continue;
+      }
+      autoUpdatedAttemptedRef.current.add(attemptKey);
+      void executeInstall(item.listingId, updateStatus.recommendedVersion, defenderPref.enabled);
+    }
+
+    // Only the parts that are due go to the pack's installer: the rest of its parts keep
+    // whatever version their own setting says.
+    for (const [packId, partIds] of viaPack) {
+      void executeInstallPack(packId, partIds, defenderPref.enabled);
     }
   }, [
     modsSnapshot,
+    installedItems,
+    installedById,
+    installedPacks,
     loadedCatalogue,
     allListings,
     readyGameBuild,
@@ -1299,6 +1378,7 @@ export default function App() {
     installingMap,
     defenderPref.enabled,
     executeInstall,
+    executeInstallPack,
   ]);
 
   useEffect(() => {
@@ -1314,7 +1394,7 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, []);
 
-  const installedModIds = useMemo(() => installedItems.map((item) => item.id), [installedItems]);
+  const installedModIds = useMemo(() => reportableItems.map((item) => item.id), [reportableItems]);
 
   const loadReportsBoard = useCallback(async () => {
     setBoardLoading(true);
@@ -1666,6 +1746,7 @@ export default function App() {
         installedById,
         readyGameBuild,
         installingMap,
+        installedPacks,
       );
       if (packState.installedPartIds.length === 0) return;
 
@@ -1675,6 +1756,7 @@ export default function App() {
           allListings,
           installedById,
           pack.id,
+          installedPacks,
         );
         if (affected.length > 0) {
           setSharedPartPrompt({
@@ -1690,7 +1772,14 @@ export default function App() {
 
       void executeSetManyEnabled(packState.installedPartIds, enabled);
     },
-    [allListings, installedById, readyGameBuild, installingMap, executeSetManyEnabled],
+    [
+      allListings,
+      installedById,
+      installedPacks,
+      readyGameBuild,
+      installingMap,
+      executeSetManyEnabled,
+    ],
   );
 
   // Mods switch through the profile, overlays through their manifest; both answer the same way.
@@ -1709,6 +1798,13 @@ export default function App() {
 
   const handleToggleMod = useCallback(
     (id: string, enabled: boolean) => {
+      // A mod Redline does not know has no listing, packs or dependencies, even when its file
+      // wears a listing's id: it is only switched.
+      if (installedItems.some((item) => item.id === id && item.listingId === null)) {
+        void setEnabledById(id, enabled).catch(() => void refreshMods());
+        return;
+      }
+
       const pack = allListings.find((item) => item.id === id && item.kind === "pack");
       if (pack) {
         handleSetPackEnabled(id, enabled);
@@ -1759,7 +1855,13 @@ export default function App() {
       }
 
       if (!enabled) {
-        const affected = findAffectedInstalledPacks([id], allListings, installedById);
+        const affected = findAffectedInstalledPacks(
+          [id],
+          allListings,
+          installedById,
+          undefined,
+          installedPacks,
+        );
         if (affected.length > 0) {
           setSharedPartPrompt({
             title: "Disable part?",
@@ -1776,19 +1878,45 @@ export default function App() {
         void refreshMods();
       });
     },
-    [allListings, installedById, handleSetPackEnabled, refreshMods, setEnabledById, startChain],
+    [
+      allListings,
+      installedById,
+      installedItems,
+      installedPacks,
+      handleSetPackEnabled,
+      refreshMods,
+      setEnabledById,
+      startChain,
+    ],
   );
 
   const handleRequestInstall = useCallback(
     (modId: string, version: string | null) => {
       const isAlreadyInstalled = installedById.has(modId);
       const listing = allListings.find((item) => item.id === modId);
+      if (listing?.packOnly) {
+        // Its page offers no Install, and Rust refuses it too: this is the last guard.
+        setInstallErrors((prev) => ({
+          ...prev,
+          [modId]: "This is part of a pack. Install the pack to get it.",
+        }));
+        return;
+      }
       if (listing && listing.kind !== "pack") {
         const plan = planRequiredDependencies(modId, allListings, presenceFrom(installedById));
         if (plan.missingFromCatalogue.length > 0) {
           setInstallErrors((prev) => ({
             ...prev,
             [modId]: `${listing.title} needs something that is no longer in the mods list.`,
+          }));
+          return;
+        }
+        if (plan.onlyInPacks.length > 0) {
+          setInstallErrors((prev) => ({
+            ...prev,
+            [modId]: `${listing.title} needs ${plan.onlyInPacks
+              .map((item) => item.title)
+              .join(", ")}, which only comes with a pack.`,
           }));
           return;
         }
@@ -1836,21 +1964,47 @@ export default function App() {
           installedById,
           readyGameBuild,
           installingMap,
+          installedPacks,
         );
+        // The installer needs every required part named or already here, so a required part
+        // that is missing comes with the update (the page's "Install missing parts" does the same).
         const partIds =
           packState.installedPartIds.length > 0
-            ? packState.installedPartIds
+            ? [...packState.installedPartIds, ...packState.missingRequiredPartIds]
             : pack.parts.filter((part) => part.required).map((part) => part.modId);
         handleRequestInstallPack(pack.id, partIds);
         return;
       }
+      const listing = allListings.find((item) => item.id === id);
+      if (listing?.packOnly) {
+        // Never installed on its own, not even as an update: the pack that shows it does it.
+        const shown = resolveShownPacks(allListings, installedById, installedPacks);
+        const owner = allListings.find(
+          (item) =>
+            shown.has(item.id) && item.parts.some((part) => part.modId === id),
+        );
+        if (owner) handleRequestInstallPack(owner.id, [id]);
+        return;
+      }
       handleRequestInstall(id, version);
     },
-    [allListings, installedById, readyGameBuild, installingMap, handleRequestInstallPack, handleRequestInstall],
+    [
+      allListings,
+      installedById,
+      installedPacks,
+      readyGameBuild,
+      installingMap,
+      handleRequestInstallPack,
+      handleRequestInstall,
+    ],
   );
 
   const handleRequestRemove = useCallback(
     (listing: CatalogueListing, isLocalOnly: boolean) => {
+      if (isLocalOnly) {
+        void executeRemove(listing.id, true);
+        return;
+      }
       if (listing.kind === "pack") {
         const packState = resolvePackInstalledState(
           listing,
@@ -1858,6 +2012,7 @@ export default function App() {
           installedById,
           readyGameBuild,
           installingMap,
+          installedPacks,
         );
         const targets = packState.installedPartIds;
         if (targets.length === 0) return;
@@ -1867,6 +2022,7 @@ export default function App() {
           allListings,
           installedById,
           listing.id,
+          installedPacks,
         );
         if (affected.length > 0) {
           setSharedPartPrompt({
@@ -1906,7 +2062,13 @@ export default function App() {
         return;
       }
 
-      const affected = findAffectedInstalledPacks([listing.id], allListings, installedById);
+      const affected = findAffectedInstalledPacks(
+        [listing.id],
+        allListings,
+        installedById,
+        undefined,
+        installedPacks,
+      );
       if (affected.length > 0) {
         setSharedPartPrompt({
           title: "Remove part?",
@@ -1919,7 +2081,15 @@ export default function App() {
       }
       void executeRemove(listing.id, isLocalOnly);
     },
-    [allListings, installedById, readyGameBuild, installingMap, executeRemoveMany, executeRemove],
+    [
+      allListings,
+      installedById,
+      installedPacks,
+      readyGameBuild,
+      installingMap,
+      executeRemoveMany,
+      executeRemove,
+    ],
   );
 
   const handleConfirmDefenderPrompt = useCallback(() => {
@@ -2254,31 +2424,28 @@ export default function App() {
   const readyGame = snapshot.game;
 
   const isParts = activePage === "parts" && PartsPage !== null;
+  // A page for a mod Redline does not know is asked for as `local:<id>`: the id inside a file
+  // may be any listing's id, so it must not open that listing's page. Once the file's hash is
+  // known and matches a listing, the same name simply means the listing.
+  const localModId = openListingId ? parseLocalOpenId(openListingId) : null;
+  const unknownOpenMod =
+    !isParts && localModId !== null
+      ? (installedItems.find((item) => item.id === localModId && item.listingId === null) ?? null)
+      : null;
+  const resolvedOpenId = localModId ?? openListingId;
   const matchedCatalogueListing =
-    !isParts && openListingId && loadedCatalogue
-      ? (loadedCatalogue.listings.find((item) => item.id === openListingId) ?? null)
+    !isParts && resolvedOpenId && !unknownOpenMod && loadedCatalogue
+      ? (loadedCatalogue.listings.find((item) => item.id === resolvedOpenId) ?? null)
       : null;
-  const matchedLocalMod =
-    !isParts && openListingId && !matchedCatalogueListing
-      ? (installedById.get(openListingId) ?? null)
-      : null;
-  const matchedMetadataListing =
-    matchedLocalMod && loadedCatalogue
-      ? (loadedCatalogue.listings.find((candidate) => {
-          const a = matchedLocalMod.displayName
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, " ")
-            .trim();
-          const b = candidate.title
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, " ")
-            .trim();
-          return a.length >= 3 && (a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `));
-        }) ?? null)
-      : null;
+  const matchedLocalMod = isParts
+    ? null
+    : (unknownOpenMod ??
+      (resolvedOpenId && !matchedCatalogueListing
+        ? (installedById.get(resolvedOpenId) ?? null)
+        : null));
   const openListing =
     matchedCatalogueListing ??
-    (matchedLocalMod ? createLocalListingFallback(matchedLocalMod, matchedMetadataListing) : null);
+    (matchedLocalMod ? createLocalListingFallback(matchedLocalMod) : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
   const openNewsPost =
@@ -2295,6 +2462,7 @@ export default function App() {
         installedById,
         readyGame.build,
         installingMap,
+        installedPacks,
       );
       if (!packState.installed) return null;
       return {
@@ -2308,13 +2476,15 @@ export default function App() {
       };
     }
 
-    const diskMod = installedById.get(openListing.id);
+    const diskMod = openListingIsLocalOnly ? matchedLocalMod : installedById.get(openListing.id);
     if (!diskMod) return null;
 
     const availability = openListingIsLocalOnly
       ? null
       : resolveListingAvailability(openListing, readyGame.build, allListings);
-    const entry = installedEntries.find((item) => item.id === openListing.id);
+    const entry = openListingIsLocalOnly
+      ? undefined
+      : installedEntries.find((item) => item.id === openListing.id);
     const updateStatus = openListingIsLocalOnly
       ? { updateWaiting: false, recommendedVersion: null }
       : resolveInstalledUpdate(
@@ -2338,6 +2508,7 @@ export default function App() {
       scanned: diskMod.scanned,
       updateWaiting: updateStatus.updateWaiting,
       gameRunning: Boolean(modsSnapshot?.gameRunning),
+      pulledUnsafe: !openListingIsLocalOnly && installedById.get(openListing.id)?.pulled === "unsafe",
       marked:
         entry?.marked ??
         (readyGame.build !== null &&
@@ -2472,7 +2643,7 @@ export default function App() {
       <ReportFormPage
         key={reportFormKey}
         listings={allListings}
-        installedMods={installedItems}
+        installedMods={reportableItems}
         gameBuild={readyGame.build}
         launcherVersion={launcherVersion}
         initialModId={reportFormInitialModId}
@@ -2496,7 +2667,7 @@ export default function App() {
         allListings={allListings}
         gameBuild={readyGame.build}
         favourite={favourites.has(openListing.id)}
-        downloadCounts={downloadCounts[openListing.id]}
+        downloadCounts={resolveDownloadNumbers(openListing, allListings, downloadCounts)}
         reportCount={openListingIsLocalOnly ? undefined : (reportCounts[openListing.id] ?? 0)}
         onOpenReports={
           openListingIsLocalOnly
@@ -2514,10 +2685,11 @@ export default function App() {
           openListingIsLocalOnly ? undefined : () => handleOpenNewReport(openListing.id)
         }
         localOnly={openListingIsLocalOnly}
+        localAuthor={openListingIsLocalOnly && matchedLocalMod ? matchedLocalMod.author : ""}
         descriptionFromModFile={
           openListingIsLocalOnly &&
           matchedLocalMod !== null &&
-          usesModFileDescription(matchedLocalMod, matchedMetadataListing)
+          usesModFileDescription(matchedLocalMod)
         }
         installed={openInstalledState}
         installedById={installedById}
@@ -2596,12 +2768,12 @@ export default function App() {
         videoInApp={settings.videoInApp}
         loadVideoEmbedId={() => bridge.video.embedId(openListing.id)}
         autoUpdateMode={
-          openListingIsLocalOnly || openListing.kind !== "mod"
+          openListingIsLocalOnly || (openListing.kind !== "mod" && openListing.kind !== "pack")
             ? undefined
             : resolveAutoUpdateMode(updatePrefs, openListing.id)
         }
         onChangeAutoUpdateMode={
-          openListingIsLocalOnly || openListing.kind !== "mod"
+          openListingIsLocalOnly || (openListing.kind !== "mod" && openListing.kind !== "pack")
             ? undefined
             : (mode) => handleChangeModAutoUpdateMode(openListing.id, mode)
         }
@@ -2645,6 +2817,7 @@ export default function App() {
             catalogueStatus={catalogueStatus}
             installedEntries={installedEntries}
             installedById={installedById}
+            installedPacks={installedPacks}
             installing={installingMap}
             gameBuild={readyGame.build}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
@@ -2733,6 +2906,7 @@ export default function App() {
             favourites={favourites}
             downloadCounts={downloadCounts}
             installedById={installedById}
+            installedPacks={installedPacks}
             installing={installingMap}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
             viewMode={viewMode}

@@ -1,10 +1,7 @@
 import { useMemo, useState } from "react";
 import { CloudOff, Plus, RefreshCw } from "lucide-react";
-import type {
-  CatalogueStatus,
-  InstallProgressEvent,
-  InstalledModInfo,
-} from "@/bridge/types";
+import type { CatalogueStatus, InstallProgressEvent } from "@/bridge/types";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
   Button,
@@ -18,6 +15,7 @@ import {
 } from "@/screens/browse";
 import { formatShortDate } from "@/screens/mod-page";
 import {
+  entryTileState,
   LOCAL_MOD_PICTURE,
   resolveInstalledUpdate,
   resolveInstalledVersionMarks,
@@ -43,7 +41,9 @@ function isHomeTrendingSort(value: string): value is HomeTrendingSort {
 export interface HomePageProps {
   catalogueStatus: CatalogueStatus | null;
   installedEntries: readonly InstalledModEntry[];
-  installedById: ReadonlyMap<string, InstalledModInfo>;
+  installedById: ReadonlyMap<string, InstalledItem>;
+  /** Packs installed through Redline (their tiles show as installed). */
+  installedPacks?: readonly string[];
   installing: Readonly<Record<string, InstallProgressEvent>>;
   gameBuild: number | null;
   gameRunning: boolean;
@@ -65,6 +65,7 @@ export function HomePage({
   catalogueStatus,
   installedEntries,
   installedById,
+  installedPacks,
   installing,
   gameBuild,
   gameRunning,
@@ -141,6 +142,7 @@ export function HomePage({
         installedById,
         gameBuild,
         installing,
+        installedPacks,
       );
       const isInstalled = packState.installed;
       const updateWaiting = isInstalled && packState.updateWaiting;
@@ -160,6 +162,7 @@ export function HomePage({
         needsNewerGame: isInstalled
           ? packState.needsNewerGame
           : availability.needsNewerGame,
+        missingParts: isInstalled && packState.missingRequiredPartIds.length > 0,
         installing:
           packState.installingPercent ?? installing[listing.id]?.percent ?? null,
         favourite,
@@ -205,6 +208,7 @@ export function HomePage({
       needsNewerGame: installedMarks
         ? installedMarks.needsNewerGame
         : availability.needsNewerGame,
+      pulledUnsafe: installed?.pulled === "unsafe",
       installing: activeInstall ? activeInstall.percent : null,
       favourite,
       // FIRST-BUILD-SPEC F2: Trending never shows the green Defender shield.
@@ -291,19 +295,8 @@ export function HomePage({
                       creator={entry.creator}
                       picture={entry.picture || LOCAL_MOD_PICTURE}
                       version={entry.version || undefined}
-                      state={{
-                        installed: true,
-                        on: entry.enabled,
-                        kind: entry.kind,
-                        update: entry.updateWaiting,
-                        marked: entry.marked,
-                        needsNewerGame: entry.needsNewerGame,
-                        installing: entry.installingPercent,
-                        favourite: entry.favourite,
-                        scanned: entry.scanned,
-                        gameRunning,
-                      }}
-                      onOpen={() => onOpenListing(entry.id)}
+                      state={entryTileState(entry, gameRunning)}
+                      onOpen={() => onOpenListing(entry.openId)}
                       onUpdate={
                         entry.updateWaiting && recommended
                           ? () => onUpdateMod(entry.id, recommended)

@@ -3,8 +3,11 @@ import type {
   InstallProgressEvent,
   InstalledModInfo,
   OtherGameFolderItem,
+  UpdatePreferences,
 } from "@/bridge/types";
+import { isUnknownMod, type InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing, CatalogueVersion, ListingKind } from "@/catalogue/types";
+import type { TileState } from "@/parts/tile";
 import {
   resolveListingAvailability,
   sortVersionsNewestFirst,
@@ -42,6 +45,29 @@ function compareNumericVersions(a: string, b: string): number | null {
   }
 
   return 0;
+}
+
+/**
+ * Whether a mod is updated by itself. The rule, in order:
+ *  1. a choice made on the mod's own page (`perModOverrides[modId]`) wins;
+ *  2. otherwise the choice made on the page of a pack that shows it: when several packs hold the
+ *     part and any of them says Off, the part is not updated (a part is never updated against a
+ *     pack's Off); otherwise Always;
+ *  3. otherwise the global setting.
+ * A pack's own id is never updated as a mod: its choice only reaches its parts through step 2.
+ */
+export function resolveAutoUpdate(
+  prefs: Pick<UpdatePreferences, "autoUpdateEnabled" | "perModOverrides">,
+  modId: string,
+  packIds: readonly string[] = [],
+): boolean {
+  const own = prefs.perModOverrides[modId];
+  if (own !== undefined) return own;
+  const packChoices = packIds
+    .map((packId) => prefs.perModOverrides[packId])
+    .filter((choice): choice is boolean => choice !== undefined);
+  if (packChoices.length > 0) return packChoices.every((choice) => choice);
+  return prefs.autoUpdateEnabled;
 }
 
 export interface InstalledUpdateStatus {
@@ -144,14 +170,24 @@ export function resolveInstalledVersionMarks(
   };
 }
 
+/** What an unknown mod is called under its title: Redline cannot say who made the file. */
+export const UNKNOWN_MOD_CREATOR = "Unknown mod";
+
 export interface InstalledModEntry {
+  /** The id the switch and Remove act on: a listing's id, a pack's id, or the id inside an unknown file. */
   id: string;
+  /**
+   * What opening this entry's page uses. Equal to `id`, except for an unknown mod or one still
+   * waiting for its hash: its id may be a catalogue listing's id (anyone can write it into a
+   * file), so its page is asked for under a name no listing can have.
+   */
+  openId: string;
   /** Disk mod info (for a grouped pack tile, the first installed part's info). */
   installed: InstalledModInfo;
-  /** Exact ID catalogue match, if this mod's ID is in the signed catalogue. */
+  /** The catalogue listing recognised by the file's hash; null for an unknown mod. */
   listing: CatalogueListing | null;
-  /** True when artwork/metadata came from a title fallback match rather than an exact ID match. */
-  matchedByMetadata: boolean;
+  /** True for a file that matches no version in the catalogue (never linked to a listing). */
+  unknown: boolean;
   title: string;
   creator: string;
   picture: string;
@@ -163,10 +199,14 @@ export interface InstalledModEntry {
   installedPartIds: string[];
   /** Installed part IDs with a compatible unmarked update waiting (empty for non-pack entries). */
   updatablePartIds: string[];
+  /** Required parts of this pack that are not on this PC (empty for non-pack entries). */
+  missingRequiredPartIds: string[];
   updateWaiting: boolean;
   recommendedVersion: string | null;
   marked: boolean;
   needsNewerGame: boolean;
+  /** The installed version was pulled from the list as unsafe (the copy on this PC stays). */
+  pulledUnsafe: boolean;
   favourite: boolean;
   scanned: boolean;
   enabled: boolean;
@@ -174,9 +214,31 @@ export interface InstalledModEntry {
   duplicate: boolean;
 }
 
+/** What a tile is told about an entry: the one place an entry becomes a `TileState`. */
+export function entryTileState(entry: InstalledModEntry, gameRunning: boolean): TileState {
+  return {
+    installed: true,
+    on: entry.enabled,
+    kind: entry.kind,
+    update: entry.updateWaiting,
+    marked: entry.marked,
+    needsNewerGame: entry.needsNewerGame,
+    missingParts: entry.missingRequiredPartIds.length > 0,
+    pulledUnsafe: entry.pulledUnsafe,
+    installing: entry.installingPercent,
+    favourite: entry.favourite,
+    scanned: entry.scanned,
+    gameRunning,
+  };
+}
+
 export interface PackInstalledState {
+  /** The pack has its tile: installed through Redline, or one of its parts is on this PC. */
   installed: boolean;
+  /** The pack's parts that are on this PC (hash-recognised), in the pack's order. */
   installedPartIds: string[];
+  /** Required parts that are not on this PC. Optional parts never count. */
+  missingRequiredPartIds: string[];
   enabled: boolean;
   allEnabled: boolean;
   anyEnabled: boolean;
@@ -189,20 +251,70 @@ export interface PackInstalledState {
   installingPercent: number | null;
 }
 
+function uniquePartIds(pack: CatalogueListing): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const part of pack.parts) {
+    if (seen.has(part.modId)) continue;
+    seen.add(part.modId);
+    ids.push(part.modId);
+  }
+  return ids;
+}
+
 /**
- * True when a pack listing has all of its `required` parts installed on disk
- * (or at least one part installed when the pack has zero required parts).
+ * The packs that have a tile on this PC, by id. `installedById` holds only mods recognised by
+ * their file hash. Rules, in order:
+ *  - a pack installed through Redline (`rememberedPackIds`) always has its tile, while at least
+ *    one of its parts is still on this PC;
+ *  - any other pack has its tile when one of its parts is on this PC, but a part never gives two
+ *    tiles: among those packs the one with the most parts present is shown (catalogue order on a
+ *    tie), and the others only when they have a part the shown ones do not cover.
+ */
+export function resolveShownPacks(
+  allListings: readonly CatalogueListing[],
+  installedById: ReadonlyMap<string, InstalledModInfo>,
+  rememberedPackIds: readonly string[] = [],
+): ReadonlySet<string> {
+  const remembered = new Set(rememberedPackIds);
+  const candidates: { id: string; present: string[]; order: number }[] = [];
+  allListings.forEach((listing, order) => {
+    if (listing.kind !== "pack") return;
+    const present = uniquePartIds(listing).filter((id) => installedById.has(id));
+    if (present.length > 0) candidates.push({ id: listing.id, present, order });
+  });
+
+  const shown = new Set<string>();
+  const covered = new Set<string>();
+  for (const candidate of candidates) {
+    if (!remembered.has(candidate.id)) continue;
+    shown.add(candidate.id);
+    candidate.present.forEach((id) => covered.add(id));
+  }
+
+  const rest = candidates
+    .filter((candidate) => !shown.has(candidate.id))
+    .sort((a, b) => b.present.length - a.present.length || a.order - b.order);
+  for (const candidate of rest) {
+    if (candidate.present.every((id) => covered.has(id))) continue;
+    shown.add(candidate.id);
+    candidate.present.forEach((id) => covered.add(id));
+  }
+  return shown;
+}
+
+/**
+ * True when a pack has its tile: Redline installed it, or one of its parts is on this PC (found
+ * by the hash of its file), and no other pack already shows that part (see `resolveShownPacks`).
  */
 export function isPackInstalled(
   pack: CatalogueListing,
+  allListings: readonly CatalogueListing[],
   installedById: ReadonlyMap<string, InstalledModInfo>,
+  rememberedPackIds: readonly string[] = [],
 ): boolean {
   if (pack.kind !== "pack" || pack.parts.length === 0) return false;
-  const requiredParts = pack.parts.filter((part) => part.required);
-  if (requiredParts.length > 0) {
-    return requiredParts.every((part) => installedById.has(part.modId));
-  }
-  return pack.parts.some((part) => installedById.has(part.modId));
+  return resolveShownPacks(allListings, installedById, rememberedPackIds).has(pack.id);
 }
 
 /**
@@ -215,18 +327,17 @@ export function resolvePackInstalledState(
   installedById: ReadonlyMap<string, InstalledModInfo>,
   gameBuild: number | null,
   installing?: Readonly<Record<string, InstallProgressEvent>>,
+  rememberedPackIds: readonly string[] = [],
 ): PackInstalledState {
-  const installed = isPackInstalled(pack, installedById);
+  const installed = isPackInstalled(pack, allListings, installedById, rememberedPackIds);
 
-  const seenParts = new Set<string>();
-  const installedPartIds: string[] = [];
-  for (const part of pack.parts) {
-    if (seenParts.has(part.modId)) continue;
-    seenParts.add(part.modId);
-    if (installedById.has(part.modId)) {
-      installedPartIds.push(part.modId);
-    }
-  }
+  const installedPartIds = uniquePartIds(pack).filter((id) => installedById.has(id));
+
+  // Only a required part can be missing: an optional part that is not on this PC is a choice.
+  const requiredIds = new Set(pack.parts.filter((part) => part.required).map((part) => part.modId));
+  const missingRequiredPartIds = uniquePartIds(pack).filter(
+    (id) => requiredIds.has(id) && !installedById.has(id),
+  );
 
   const listingById = new Map<string, CatalogueListing>();
   for (const item of allListings) {
@@ -294,6 +405,7 @@ export function resolvePackInstalledState(
   return {
     installed,
     installedPartIds,
+    missingRequiredPartIds,
     enabled: allEnabled,
     allEnabled,
     anyEnabled,
@@ -308,7 +420,7 @@ export function resolvePackInstalledState(
 }
 
 /**
- * Finds every OTHER installed pack that requires at least one mod in `targetModIds`,
+ * Finds every OTHER pack with a tile that requires at least one mod in `targetModIds`,
  * used for the shared-part confirmation dialog (DESIGN-LANGUAGE §7 #6, F4).
  */
 export function findAffectedInstalledPacks(
@@ -316,15 +428,17 @@ export function findAffectedInstalledPacks(
   allListings: readonly CatalogueListing[],
   installedById: ReadonlyMap<string, InstalledModInfo>,
   excludingPackId?: string,
+  rememberedPackIds: readonly string[] = [],
 ): CatalogueListing[] {
   const targetSet = new Set(targetModIds);
   if (targetSet.size === 0) return [];
 
+  const shown = resolveShownPacks(allListings, installedById, rememberedPackIds);
   const affected: CatalogueListing[] = [];
   for (const listing of allListings) {
     if (listing.kind !== "pack") continue;
     if (excludingPackId !== undefined && listing.id === excludingPackId) continue;
-    if (!isPackInstalled(listing, installedById)) continue;
+    if (!shown.has(listing.id)) continue;
     if (listing.parts.some((part) => part.required && targetSet.has(part.modId))) {
       affected.push(listing);
     }
@@ -342,10 +456,11 @@ export function findAffectedInstalledPacks(
 
 /**
  * True when any currently enabled installed mod has its installed version marked
- * `notWorkingOn` for `gameBuild` (drives the Play disc amber warning badge, §8).
+ * `notWorkingOn` for `gameBuild` (drives the Play disc amber warning badge, §8). Only a mod
+ * recognised by its hash can be marked: an unknown file has no catalogue record.
  */
 export function hasEnabledMarkedMod(
-  installedMods: readonly InstalledModInfo[],
+  installedMods: readonly InstalledItem[],
   allListings: readonly CatalogueListing[],
   gameBuild: number | null,
 ): boolean {
@@ -357,8 +472,8 @@ export function hasEnabledMarkedMod(
   }
 
   for (const mod of installedMods) {
-    if (!mod.enabled) continue;
-    const listing = listingById.get(mod.id) ?? null;
+    if (!mod.enabled || mod.listingId === null) continue;
+    const listing = listingById.get(mod.listingId) ?? null;
     if (resolveInstalledVersionMarks(mod.version, listing, gameBuild).marked) {
       return true;
     }
@@ -367,45 +482,28 @@ export function hasEnabledMarkedMod(
   return false;
 }
 
-function normalizeMatchText(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function findMetadataFallbackListing(
-  installed: InstalledModInfo,
-  listings: readonly CatalogueListing[],
-): CatalogueListing | null {
-  const normName = normalizeMatchText(installed.displayName);
-  if (normName.length < 3) return null;
-
-  const exactTitleMatches = listings.filter(
-    (candidate) => normalizeMatchText(candidate.title) === normName,
-  );
-  if (exactTitleMatches.length === 1) {
-    return exactTitleMatches[0];
-  }
-
-  // Fallback for edition variants (e.g. "Project 05 Revive - OG Movie Sounds" matching "Project 05 Revive").
-  const prefixMatches = listings.filter((candidate) => {
-    const candidateTitle = normalizeMatchText(candidate.title);
-    return (
-      candidateTitle.length >= 4 &&
-      (normName.startsWith(`${candidateTitle} `) || candidateTitle.startsWith(`${normName} `))
-    );
-  });
-  return prefixMatches.length === 1 ? prefixMatches[0] : null;
-}
-
 export interface BuildInstalledModEntriesOptions {
-  mods: readonly InstalledModInfo[];
+  mods: readonly InstalledItem[];
   listings: readonly CatalogueListing[];
   gameBuild: number | null;
   favourites: ReadonlySet<string>;
   installing?: Readonly<Record<string, InstallProgressEvent>>;
   duplicateIds?: readonly string[];
+  /** Packs installed through Redline (`InstalledModsSnapshot.installedPacks`). */
+  installedPacks?: readonly string[];
+}
+
+/** The name an unknown mod's page is asked for: no listing id can start with it. */
+const LOCAL_OPEN_PREFIX = "local:";
+
+/** The id a page is asked for when it opens an unknown or still-checking mod. */
+export function localOpenId(modId: string): string {
+  return `${LOCAL_OPEN_PREFIX}${modId}`;
+}
+
+/** The mod id inside a `localOpenId`, or null for any other id. */
+export function parseLocalOpenId(openId: string): string | null {
+  return openId.startsWith(LOCAL_OPEN_PREFIX) ? openId.slice(LOCAL_OPEN_PREFIX.length) : null;
 }
 
 /**
@@ -413,6 +511,10 @@ export interface BuildInstalledModEntriesOptions {
  * packs into one tile (hiding their covered parts from the top-level gallery), and
  * sorts with favourites pinned first, then alphabetically by title (case-insensitive,
  * tie-break by id). Deliberately never sorts by `enabled` so toggling never jumps.
+ *
+ * A mod is linked to a listing only when its file hash matched one (`item.listingId`); every
+ * other file is an unknown mod with its own name and description, or, while its hash is still
+ * being worked out, a plain tile with nothing said about it.
  */
 export function buildInstalledModEntries({
   mods,
@@ -421,46 +523,47 @@ export function buildInstalledModEntries({
   favourites,
   installing = {},
   duplicateIds = [],
+  installedPacks = [],
 }: BuildInstalledModEntriesOptions): InstalledModEntry[] {
   const listingById = new Map<string, CatalogueListing>();
   for (const listing of listings) {
     listingById.set(listing.id, listing);
   }
 
-  const installedById = new Map<string, InstalledModInfo>();
+  const installedById = new Map<string, InstalledItem>();
   for (const mod of mods) {
-    installedById.set(mod.id, mod);
+    if (mod.listingId !== null) installedById.set(mod.listingId, mod);
   }
 
   const duplicateSet = new Set(duplicateIds);
+  const shownPacks = resolveShownPacks(listings, installedById, installedPacks);
   const coveredByInstalledPack = new Set<string>();
-  const packEntryIds = new Set<string>();
   const entries: InstalledModEntry[] = [];
 
   for (const listing of listings) {
-    if (listing.kind !== "pack") continue;
+    if (listing.kind !== "pack" || !shownPacks.has(listing.id)) continue;
     const packState = resolvePackInstalledState(
       listing,
       listings,
       installedById,
       gameBuild,
       installing,
+      installedPacks,
     );
-    if (!packState.installed) continue;
 
     const primaryPart = installedById.get(packState.installedPartIds[0]);
     if (!primaryPart) continue;
 
-    packEntryIds.add(listing.id);
     for (const partId of packState.installedPartIds) {
       coveredByInstalledPack.add(partId);
     }
 
     entries.push({
       id: listing.id,
+      openId: listing.id,
       installed: primaryPart,
       listing,
-      matchedByMetadata: false,
+      unknown: false,
       title: listing.title,
       creator: listing.creator,
       picture: resolvePictureUrl(listing.screenshots[0]),
@@ -469,12 +572,14 @@ export function buildInstalledModEntries({
       isPack: true,
       installedPartIds: packState.installedPartIds,
       updatablePartIds: packState.updatablePartIds,
+      missingRequiredPartIds: packState.missingRequiredPartIds,
       updateWaiting: packState.updateWaiting,
       recommendedVersion: packState.updateWaiting
         ? packState.version || "pack-update"
         : null,
       marked: packState.marked,
       needsNewerGame: packState.needsNewerGame,
+      pulledUnsafe: false,
       favourite: favourites.has(listing.id),
       scanned: packState.scanned,
       enabled: packState.enabled,
@@ -483,70 +588,90 @@ export function buildInstalledModEntries({
     });
   }
 
-  for (const installed of mods) {
-    if (coveredByInstalledPack.has(installed.id) || packEntryIds.has(installed.id)) {
+  for (const item of mods) {
+    if (item.listingId !== null && coveredByInstalledPack.has(item.listingId)) continue;
+
+    if (item.listingId === null) {
+      // Not recognised by its hash (or still being hashed): the file's own name, nothing from
+      // the catalogue, never an update or a mark.
+      const unknown = isUnknownMod(item);
+      entries.push({
+        id: item.id,
+        openId: localOpenId(item.id),
+        installed: item,
+        listing: null,
+        unknown,
+        title: item.displayName.trim() || item.id,
+        creator: unknown ? UNKNOWN_MOD_CREATOR : item.author.trim(),
+        picture: "",
+        version: item.version.trim(),
+        kind: "mod",
+        isPack: false,
+        installedPartIds: [],
+        updatablePartIds: [],
+        missingRequiredPartIds: [],
+        updateWaiting: false,
+        recommendedVersion: null,
+        marked: false,
+        needsNewerGame: false,
+        pulledUnsafe: false,
+        favourite: favourites.has(item.id),
+        scanned: item.scanned,
+        enabled: item.enabled,
+        installingPercent: installing[item.id] ? installing[item.id].percent : null,
+        duplicate: duplicateSet.has(item.id),
+      });
       continue;
     }
 
-    const exactListing = listingById.get(installed.id) ?? null;
-    const fallbackListing = exactListing
-      ? null
-      : findMetadataFallbackListing(installed, listings);
-    const matchedByMetadata = exactListing === null && fallbackListing !== null;
-    const displayListing = exactListing ?? fallbackListing;
-    const availability = exactListing
-      ? resolveListingAvailability(exactListing, gameBuild, listings)
+    const listing = listingById.get(item.listingId) ?? null;
+    const availability = listing
+      ? resolveListingAvailability(listing, gameBuild, listings)
       : null;
 
-    const title = exactListing?.title ?? (installed.displayName.trim() || installed.id);
-    const creator =
-      exactListing?.creator ??
-      (installed.author.trim() || fallbackListing?.creator || "Local mod");
-    const picture = displayListing ? resolvePictureUrl(displayListing.screenshots[0]) : "";
     const version =
-      installed.version.trim() ||
+      item.version.trim() ||
       availability?.recommendedVersion?.version ||
       availability?.latestVersion?.version ||
       "";
-    const kind: ListingKind = displayListing?.kind ?? "mod";
+    const kind: ListingKind = listing?.kind ?? "mod";
 
     const updateStatus = resolveInstalledUpdate(
-      installed.version,
-      exactListing,
+      item.version,
+      listing,
       gameBuild,
       listings,
       availability ?? undefined,
     );
-    const marks = resolveInstalledVersionMarks(
-      installed.version,
-      exactListing,
-      gameBuild,
-    );
+    const marks = resolveInstalledVersionMarks(item.version, listing, gameBuild);
 
-    const activeInstall = installing[installed.id];
+    const activeInstall = installing[item.id];
 
     entries.push({
-      id: installed.id,
-      installed,
-      listing: exactListing,
-      matchedByMetadata,
-      title,
-      creator,
-      picture,
+      id: item.id,
+      openId: item.id,
+      installed: item,
+      listing,
+      unknown: false,
+      title: listing?.title ?? (item.displayName.trim() || item.id),
+      creator: listing?.creator ?? (item.author.trim() || UNKNOWN_MOD_CREATOR),
+      picture: listing ? resolvePictureUrl(listing.screenshots[0]) : "",
       version,
       kind,
       isPack: false,
       installedPartIds: [],
       updatablePartIds: [],
+      missingRequiredPartIds: [],
       updateWaiting: updateStatus.updateWaiting,
       recommendedVersion: updateStatus.recommendedVersion,
       marked: marks.marked,
       needsNewerGame: marks.needsNewerGame,
-      favourite: favourites.has(installed.id),
-      scanned: installed.scanned,
-      enabled: installed.enabled,
+      pulledUnsafe: item.pulled === "unsafe",
+      favourite: favourites.has(item.id),
+      scanned: item.scanned,
+      enabled: item.enabled,
       installingPercent: activeInstall ? activeInstall.percent : null,
-      duplicate: duplicateSet.has(installed.id),
+      duplicate: duplicateSet.has(item.id),
     });
   }
 
@@ -562,6 +687,7 @@ export function buildInstalledModEntries({
 
   return entries;
 }
+
 
 /** Case-insensitive search across title, creator, mod ID, and version. */
 export function filterInstalledMods(
@@ -598,43 +724,38 @@ function modFileDescription(mod: InstalledModInfo): string {
 
 /**
  * True when the text shown for a local mod comes from its own file rather than from the
- * store: no catalogue listing matched it, and the file has a description. The page then
- * labels it "From the mod file".
+ * store: the file has a description. The page then labels it "From the mod file".
  */
-export function usesModFileDescription(
-  mod: InstalledModInfo,
-  matchedListing?: CatalogueListing | null,
-): boolean {
-  return !matchedListing && modFileDescription(mod).length > 0;
+export function usesModFileDescription(mod: InstalledModInfo): boolean {
+  return modFileDescription(mod).length > 0;
 }
 
 /**
- * Synthesizes a read-only `CatalogueListing` for a local mod not found in the catalogue,
- * so opening it from My Mods still opens a full Mod Page (Rule 6, F5).
+ * Synthesizes a read-only `CatalogueListing` for a mod Redline does not know, so opening it from
+ * My Mods still opens a full Mod Page (Rule 6, F5). It carries only what the file says about
+ * itself, never anything from the catalogue, whatever id the file wears.
  */
-export function createLocalListingFallback(
-  mod: InstalledModInfo,
-  matchedListing?: CatalogueListing | null,
-): CatalogueListing {
+export function createLocalListingFallback(mod: InstalledModInfo): CatalogueListing {
   const title = mod.displayName.trim() || mod.id;
-  const creator = mod.author.trim() || matchedListing?.creator || "Local mod";
   const version = mod.version.trim();
 
   return {
     id: mod.id,
-    kind: matchedListing?.kind ?? "mod",
-    category: matchedListing?.category ?? (mod.slot.trim() || "mod"),
+    kind: "mod",
+    category: mod.slot.trim() || "mod",
     title,
-    creator,
+    // Until its hash is known nothing wrong is said about the file: no "unknown" yet.
+    creator: mod.hashPending ? mod.author.trim() || "Checking the file" : UNKNOWN_MOD_CREATOR,
     description:
-      matchedListing?.description ??
-      (modFileDescription(mod) ||
-        "Installed locally on this PC. Not listed in the catalogue."),
-    coOwners: matchedListing?.coOwners ?? [],
-    screenshots: matchedListing?.screenshots ?? [],
+      modFileDescription(mod) ||
+      (mod.hashPending
+        ? "Redline is still checking this file."
+        : "Redline doesn't know this file: it matches no mod in the mods list."),
+    coOwners: [],
+    screenshots: [],
     parts: [],
     addons: [],
-    donationLink: matchedListing?.donationLink ?? null,
+    donationLink: null,
     brokenForBuilds: [],
     versions: version
       ? [
@@ -654,6 +775,7 @@ export function createLocalListingFallback(
       : [],
   };
 }
+
 
 export interface DetectedOverlayEntry {
   listingId: string;

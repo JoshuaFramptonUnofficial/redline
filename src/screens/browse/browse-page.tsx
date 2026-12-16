@@ -1,10 +1,7 @@
 import { useMemo, useState } from "react";
 import { CloudOff, LayoutGrid, LayoutList, RefreshCw, Search } from "lucide-react";
-import type {
-  CatalogueStatus,
-  InstallProgressEvent,
-  InstalledModInfo,
-} from "@/bridge/types";
+import type { CatalogueStatus, InstallProgressEvent } from "@/bridge/types";
+import type { InstalledItem } from "@/catalogue/installed-match";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
   Button,
@@ -63,7 +60,10 @@ export interface BrowsePageProps {
   onOpenListing: (listingId: string) => void;
   onRetryCatalogue: () => void;
   downloadCounts?: DownloadCountsMap;
-  installedById?: ReadonlyMap<string, InstalledModInfo>;
+  /** What is on this PC, recognised by file hash and keyed by listing id. */
+  installedById?: ReadonlyMap<string, InstalledItem>;
+  /** Packs installed through Redline (their tiles show as installed). */
+  installedPacks?: readonly string[];
   installing?: Readonly<Record<string, InstallProgressEvent>>;
   gameRunning?: boolean;
   onToggleMod?: (modId: string, enabled: boolean) => void;
@@ -84,6 +84,7 @@ export function BrowsePage({
   onRetryCatalogue,
   downloadCounts,
   installedById,
+  installedPacks,
   installing,
   gameRunning = false,
   onToggleMod,
@@ -140,6 +141,7 @@ export function BrowsePage({
             installedById,
             gameBuild,
             installing,
+            installedPacks,
           )
         : null;
       const isInstalled = Boolean(packState?.installed);
@@ -160,6 +162,7 @@ export function BrowsePage({
         needsNewerGame: isInstalled
           ? Boolean(packState?.needsNewerGame)
           : availability.needsNewerGame,
+        missingParts: isInstalled && (packState?.missingRequiredPartIds.length ?? 0) > 0,
         installing:
           packState?.installingPercent ?? installing?.[listing.id]?.percent ?? null,
         favourite,
@@ -207,6 +210,7 @@ export function BrowsePage({
       needsNewerGame: installedMarks
         ? installedMarks.needsNewerGame
         : availability.needsNewerGame,
+      pulledUnsafe: installed?.pulled === "unsafe",
       installing: activeInstall ? activeInstall.percent : null,
       favourite,
       // FIRST-BUILD-SPEC F2 & DESIGN-LANGUAGE §4.3: Browse never shows the green Defender shield.

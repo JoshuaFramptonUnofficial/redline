@@ -24,6 +24,7 @@ import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import {
   EmptyState,
+  NoticeBar,
   PictureGallery,
   StatCell,
   type GalleryPicture,
@@ -73,6 +74,8 @@ export interface ModInstalledState {
   gameRunning: boolean;
   marked?: boolean;
   markedLatestVersion?: string | null;
+  /** The installed version was pulled from the list as unsafe; the copy on this PC stays. */
+  pulledUnsafe?: boolean;
 }
 
 export interface ModPageProps {
@@ -113,6 +116,8 @@ export interface ModPageProps {
   autoUpdateMode?: ModAutoUpdateMode;
   onChangeAutoUpdateMode?: (mode: ModAutoUpdateMode) => void;
   localOnly?: boolean;
+  /** An unknown mod's author as its own file writes it (not checked): shown under About. */
+  localAuthor?: string;
   /** The About text is the description the mod file carries, not store text: say so. */
   descriptionFromModFile?: boolean;
   /**
@@ -153,6 +158,7 @@ const MARKED_NOT_WORKING_HOVER =
 const SCANNED_HOVER =
   "Defender found nothing known on this PC; mods are made by players.";
 const PULLED_UNSAFE_HOVER = "Pulled as unsafe; cannot be installed.";
+const PACK_ONLY_HOVER = "This mod comes with its pack. Install the pack to get it.";
 const MARKED_UPDATE_HOVER =
   "Auto-update skipped this version. Install manually below.";
 
@@ -190,6 +196,7 @@ export function ModPage({
   autoUpdateMode = "global",
   onChangeAutoUpdateMode,
   localOnly = false,
+  localAuthor = "",
   descriptionFromModFile = false,
   onOpenVideo,
   videoInApp = false,
@@ -325,6 +332,32 @@ export function ModPage({
       }),
     [listing.dependencies, allListings, installedById],
   );
+
+  // A pack-only mod is installed only with its pack: its page says which packs carry it.
+  const containingPacks = useMemo(
+    () =>
+      listing.packOnly
+        ? allListings.filter(
+            (item) =>
+              item.kind === "pack" && item.parts.some((part) => part.modId === listing.id),
+          )
+        : [],
+    [listing.packOnly, listing.id, allListings],
+  );
+
+  // Required parts of this installed pack that are not on this PC (optional parts never count).
+  const missingRequiredParts = useMemo(() => {
+    if (listing.kind !== "pack" || !installed || !installedById) return [];
+    const seen = new Set<string>();
+    const missing: { modId: string; title: string }[] = [];
+    for (const part of listing.parts) {
+      if (!part.required || seen.has(part.modId) || installedById.has(part.modId)) continue;
+      seen.add(part.modId);
+      const partListing = allListings.find((item) => item.id === part.modId);
+      missing.push({ modId: part.modId, title: partListing?.title ?? part.modId });
+    }
+    return missing;
+  }, [listing.kind, listing.parts, installed, installedById, allListings]);
 
   const hasPatchNotes = useMemo(
     () => sortedVersions.some((version) => version.notes.trim().length > 0),
@@ -504,6 +537,14 @@ export function ModPage({
     onInstall?.(targetVersion, partIds);
   }
 
+  // Installs what is missing and nothing else. The parts already here are not named: the
+  // installer accepts a required part left out of a request when its file is on this PC (any
+  // version it recognises), so an older installed part is not updated by this button.
+  function triggerInstallMissingParts() {
+    if (listing.kind !== "pack" || !onInstallPack) return;
+    onInstallPack(missingRequiredParts.map((part) => part.modId));
+  }
+
   function markPictureFailed(src: string) {
     setFailedPictures((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
   }
@@ -619,7 +660,8 @@ export function ModPage({
         <>
           {queuedReason
             ? renderQueuedPill()
-            : installed.updateWaiting && (
+            : installed.updateWaiting &&
+              !listing.packOnly && (
                 <Button
                   variant="primary"
                   icon={RefreshCw}
@@ -686,6 +728,19 @@ export function ModPage({
 
     if (queuedReason) {
       return renderQueuedPill();
+    }
+
+    // A pack-only mod is never installed on its own, from any button on this page.
+    if (listing.packOnly) {
+      return (
+        <HoverText text={PACK_ONLY_HOVER}>
+          <span>
+            <Button variant="plain" icon={Lock} disabled>
+              Part of a pack
+            </Button>
+          </span>
+        </HoverText>
+      );
     }
 
     if (gameBuild === null) {
@@ -763,6 +818,9 @@ export function ModPage({
     if (installed?.version === version.version) {
       return <span className="text-small text-second">Installed</span>;
     }
+
+    // An older version of a pack-only mod comes back only through its pack.
+    if (listing.packOnly) return null;
 
     if (installing) {
       return (
@@ -1010,48 +1068,71 @@ export function ModPage({
           </div>
         </div>
 
-        {(installError || defenderNotice) && (
+        {(installError ||
+          defenderNotice ||
+          missingRequiredParts.length > 0 ||
+          installed?.pulledUnsafe) && (
           <div className="mt-4 flex flex-col gap-2">
             {installError && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-3"
+              <NoticeBar
+                action={
+                  onRetryInstall
+                    ? {
+                        label: "Retry",
+                        onClick: onRetryInstall,
+                        disabled: Boolean(installing),
+                      }
+                    : undefined
+                }
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5 text-body text-text">
-                  <TriangleAlert
-                    className="size-4 shrink-0 text-amber"
-                    aria-hidden="true"
-                  />
-                  <span>{installError}</span>
-                </div>
-                {onRetryInstall && (
-                  <Button
-                    variant="plain"
-                    onClick={onRetryInstall}
-                    disabled={Boolean(installing)}
-                  >
-                    Retry
-                  </Button>
-                )}
-              </div>
+                {installError}
+              </NoticeBar>
+            )}
+
+            {missingRequiredParts.length > 0 && (
+              <NoticeBar
+                detail={missingRequiredParts.map((part) => part.title).join(", ")}
+                action={
+                  onInstallPack
+                    ? {
+                        label: "Install missing parts",
+                        onClick: triggerInstallMissingParts,
+                        disabled:
+                          Boolean(installing) ||
+                          Boolean(queuedReason) ||
+                          gameBuild === null,
+                      }
+                    : undefined
+                }
+              >
+                Missing parts of this mod
+              </NoticeBar>
+            )}
+
+            {installed?.pulledUnsafe && (
+              <NoticeBar
+                action={
+                  installed.updateWaiting && onUpdate
+                    ? { label: "Update", onClick: onUpdate, disabled: Boolean(installing) }
+                    : undefined
+                }
+              >
+                This version was pulled as unsafe. Update or remove it.
+              </NoticeBar>
             )}
 
             {defenderNotice && (
-              <div
+              <NoticeBar
+                tone="plain"
                 role="status"
-                className="flex items-center justify-between gap-3 rounded-lg border border-line bg-raised px-4 py-2.5"
+                trailing={
+                  onDismissNotice ? (
+                    <IconButton icon={X} label="Dismiss" onClick={onDismissNotice} />
+                  ) : undefined
+                }
               >
-                <span className="min-w-0 flex-1 text-body text-text">
-                  {defenderNotice}
-                </span>
-                {onDismissNotice && (
-                  <IconButton
-                    icon={X}
-                    label="Dismiss"
-                    onClick={onDismissNotice}
-                  />
-                )}
-              </div>
+                {defenderNotice}
+              </NoticeBar>
             )}
           </div>
         )}
@@ -1129,6 +1210,30 @@ export function ModPage({
                 </div>
               )}
 
+              {containingPacks.length > 0 && (
+                <div className="flex flex-col gap-3 border-t border-line pt-4">
+                  <h3 className="text-small text-second">Comes with</h3>
+                  <ul className="flex flex-col gap-2">
+                    {containingPacks.map((pack) => (
+                      <li key={pack.id}>
+                        <button
+                          type="button"
+                          onClick={() => onOpenListing(pack.id)}
+                          className="min-w-0 cursor-pointer truncate text-left text-body text-text underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+                        >
+                          {pack.title}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  {!installed && (
+                    <p className="text-small text-second">
+                      Install the pack to get this mod.
+                    </p>
+                  )}
+                </div>
+              )}
+
               {(localOnly ||
                 listing.coOwners.length > 0 ||
                 listing.license ||
@@ -1142,6 +1247,12 @@ export function ModPage({
                           {listing.id}
                         </dd>
                       </div>
+                      {localAuthor.trim().length > 0 && (
+                        <div className="flex flex-col gap-0.5">
+                          <dt className="text-small text-second">Author (from the file)</dt>
+                          <dd className="text-body text-text select-text">{localAuthor}</dd>
+                        </div>
+                      )}
                       {headerVersion && (
                         <div className="flex flex-col gap-0.5">
                           <dt className="text-small text-second">Version</dt>
@@ -1539,6 +1650,9 @@ export function ModPage({
                         <span className="text-small text-second">
                           {part.required ? "Required" : "Optional"}
                         </span>
+                        {installed && part.required && !partInstalled && (
+                          <span className="text-small text-amber">Missing</span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-3">

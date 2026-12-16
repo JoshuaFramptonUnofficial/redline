@@ -1,0 +1,198 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import type { InstalledModInfo } from "@/bridge/types";
+import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
+import { ModPage, type ModInstalledState, type ModPageProps } from "./mod-page";
+
+const BUILD = 27174492;
+
+function version(overrides: Partial<CatalogueVersion> = {}): CatalogueVersion {
+  return {
+    version: "1.0.0",
+    gameBuild: BUILD,
+    date: "2026-12-01",
+    notes: "",
+    bundleSha256: "a".repeat(64),
+    sizeBytes: 5 * 1024 * 1024 * 1024,
+    fileUrl: "https://files.wotwmods.download/x",
+    fallbackUrl: null,
+    pulled: null,
+    notWorkingOn: [],
+    ...overrides,
+  };
+}
+
+function listing(overrides: Partial<CatalogueListing> = {}): CatalogueListing {
+  return {
+    id: "example.mod",
+    kind: "mod",
+    category: "creature",
+    title: "Example Mod",
+    creator: "Creator",
+    description: "About text.",
+    coOwners: [],
+    screenshots: [],
+    parts: [],
+    addons: [],
+    donationLink: null,
+    brokenForBuilds: [],
+    versions: [version()],
+    ...overrides,
+  };
+}
+
+const skin = listing({ id: "ztmy.skin", title: "Correa Tripod Skin", packOnly: true });
+const horns = listing({ id: "ztmy.horns", title: "Correa Uberpod Horns", packOnly: true });
+const extra = listing({ id: "ztmy.extra", title: "Extra Decals", packOnly: true });
+const pack = listing({
+  id: "ztmy.correa",
+  kind: "pack",
+  title: "Correa Tripod 1906",
+  parts: [
+    { modId: "ztmy.skin", required: true },
+    { modId: "ztmy.horns", required: true },
+    { modId: "ztmy.extra", required: false },
+  ],
+});
+const all = [pack, skin, horns, extra];
+
+function disk(id: string): InstalledModInfo {
+  return {
+    id,
+    displayName: id,
+    version: "1.0.0",
+    author: "",
+    slot: "tripod",
+    enabled: true,
+    scanned: false,
+    sizeBytes: 1,
+    isFolder: false,
+  };
+}
+
+const INSTALLED: ModInstalledState = {
+  version: "1.0.0",
+  on: true,
+  scanned: false,
+  updateWaiting: false,
+  gameRunning: false,
+};
+
+function render(props: Partial<ModPageProps> & { listing: CatalogueListing }): string {
+  const full: ModPageProps = {
+    allListings: all,
+    gameBuild: BUILD,
+    favourite: false,
+    onBack: () => {},
+    onToggleFavourite: () => {},
+    onOpenListing: () => {},
+    ...props,
+  };
+  return renderToStaticMarkup(createElement(ModPage, full));
+}
+
+describe("the mod page of an installed pack", () => {
+  it("warns about a missing required part, names it, and offers to install what is missing", () => {
+    const html = render({
+      listing: pack,
+      installed: INSTALLED,
+      installedById: new Map([["ztmy.skin", disk("ztmy.skin")]]),
+      onInstallPack: vi.fn(),
+    });
+    expect(html).toContain("Missing parts of this mod");
+    expect(html).toContain("Correa Uberpod Horns");
+    expect(html).toContain("Install missing parts");
+    // Only the required part that is missing is named in the notice: not the skin that is
+    // here, and not the optional decals that were never chosen.
+    const notice = html.slice(
+      html.indexOf("Missing parts of this mod"),
+      html.indexOf("Install missing parts"),
+    );
+    expect(notice).toContain("Correa Uberpod Horns");
+    expect(notice).not.toContain("Correa Tripod Skin");
+    expect(notice).not.toContain("Extra Decals");
+  });
+
+  it("says nothing when only an optional part is absent", () => {
+    const html = render({
+      listing: pack,
+      installed: INSTALLED,
+      installedById: new Map([
+        ["ztmy.skin", disk("ztmy.skin")],
+        ["ztmy.horns", disk("ztmy.horns")],
+      ]),
+      onInstallPack: vi.fn(),
+    });
+    expect(html).not.toContain("Missing parts of this mod");
+    expect(html).not.toContain("Install missing parts");
+  });
+
+  it("shows no missing-parts warning on a pack that is not installed", () => {
+    const html = render({
+      listing: pack,
+      installed: null,
+      installedById: new Map(),
+      onInstallPack: vi.fn(),
+    });
+    expect(html).not.toContain("Missing parts of this mod");
+  });
+});
+
+describe("the mod page of a pack-only part", () => {
+  it("offers no Install, says it comes with its pack, and names the pack", () => {
+    const html = render({
+      listing: skin,
+      installed: null,
+      onInstall: vi.fn(),
+      onInstallPack: vi.fn(),
+    });
+    expect(html).toContain("Part of a pack");
+    expect(html).toContain("Comes with");
+    expect(html).toContain("Correa Tripod 1906");
+    expect(html).toContain("Install the pack to get this mod.");
+    expect(html).not.toMatch(/>Install</);
+  });
+
+  it("keeps the part's switch but hides Update", () => {
+    const html = render({
+      listing: skin,
+      installed: { ...INSTALLED, updateWaiting: true },
+      onUpdate: vi.fn(),
+      onToggle: vi.fn(),
+      onInstall: vi.fn(),
+    });
+    expect(html).not.toContain(">Update<");
+    expect(html).toContain('role="switch"');
+  });
+});
+
+describe("a version pulled as unsafe", () => {
+  it("is said plainly on the page of an installed copy", () => {
+    const html = render({
+      listing: listing(),
+      installed: { ...INSTALLED, pulledUnsafe: true },
+    });
+    expect(html).toContain("This version was pulled as unsafe.");
+  });
+});
+
+describe("a mod Redline does not know", () => {
+  it("shows the file's own words and author, never the store's", () => {
+    const local = listing({
+      id: "local.mod",
+      title: "Edited Skin",
+      creator: "Unknown mod",
+      description: "Redline doesn't know this file: it matches no mod in the mods list.",
+    });
+    const html = render({
+      listing: local,
+      localOnly: true,
+      localAuthor: "Somebody",
+      installed: INSTALLED,
+    });
+    expect(html).toContain("Unknown mod");
+    expect(html).toContain("Author (from the file)");
+    expect(html).toContain("Somebody");
+  });
+});

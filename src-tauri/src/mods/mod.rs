@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod defender;
 pub mod detect;
+pub mod hashing;
 pub mod installer;
 pub mod overlays;
 pub mod process;
@@ -31,6 +32,8 @@ use std::sync::atomic::Ordering;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::catalogue::Catalogue;
+use crate::catalogue::ListingKind;
 use crate::catalogue::is_valid_mod_id;
 use crate::game;
 use crate::state;
@@ -68,6 +71,8 @@ pub struct ModsRuntime {
     /// install that follows "Add exception" does not ask Windows for administrator
     /// permission a second time.
     granted_exclusions: Arc<Mutex<HashSet<PathBuf>>>,
+    /// True while a background thread is hashing the files in `Mods\`, so only one runs.
+    hashing: Arc<AtomicBool>,
 }
 
 /// RAII guard that clears an active install entry when the command exits.
@@ -122,6 +127,46 @@ impl ModsRuntime {
         })
     }
 
+    /// Starts hashing, on its own thread, every `.wotwmod` in `Mods\` that has no remembered
+    /// hash yet, unless that is already going on. `on_hashed` runs after each file is saved (the
+    /// interface then reads the mods again). Returns at once; the window never waits for a hash.
+    pub fn start_background_hashing<F>(&self, data_dir: PathBuf, state_dir: PathBuf, on_hashed: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        if self.hashing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let running = Arc::clone(&self.hashing);
+        let spawned = std::thread::Builder::new()
+            .name("redline-file-hashing".to_string())
+            .spawn({
+                let running = Arc::clone(&running);
+                move || {
+                    loop {
+                        let hashed = hashing::hash_pending_files(&data_dir, &state_dir, &on_hashed);
+                        running.store(false, Ordering::Release);
+                        // A file dropped in while the last scan ran gets its turn too, unless
+                        // another thread has already taken over. A pass that hashed nothing
+                        // stops here: what is still pending could not be read, and trying
+                        // again at once would never end.
+                        if hashed == 0 {
+                            break;
+                        }
+                        let saved = state::load_state(&state_dir);
+                        if !hashing::has_pending_files(&data_dir, &saved)
+                            || running.swap(true, Ordering::AcqRel)
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            running.store(false, Ordering::Release);
+        }
+    }
+
     /// Signals an in-flight install for `mod_id` to stop cleanly.
     pub fn cancel_install(&self, mod_id: &str) -> Result<bool, String> {
         let active = self
@@ -160,6 +205,12 @@ pub struct InstalledModInfo {
     pub scanned: bool,
     pub size_bytes: u64,
     pub is_folder: bool,
+    /// SHA-256 of the `.wotwmod` file (lower-case hex), the only way the interface recognises
+    /// a mod. Null for an unpacked folder, and while the hash is still being worked out.
+    pub sha256: Option<String>,
+    /// True while this file's hash is being worked out in the background; the interface shows
+    /// the mod plainly until it arrives (see [`hashing`]).
+    pub hash_pending: bool,
 }
 
 /// One installed standalone Tool unpacked under `%LOCALAPPDATA%\Redline\Tools\<id>\`.
@@ -202,6 +253,8 @@ pub struct InstalledModsSnapshot {
     pub game_running: bool,
     pub profile_error: Option<String>,
     pub duplicate_ids: Vec<String>,
+    /// Packs installed through Redline and not yet forgotten (pack ids, oldest first).
+    pub installed_packs: Vec<String>,
 }
 
 /// Stage reported in [`InstallProgressEvent`].
@@ -402,6 +455,8 @@ pub fn build_installed_snapshot(
             .as_ref()
             .is_some_and(|p| p.is_enabled(&disk_mod.manifest.id));
         let scanned = is_scanned_clean(disk_mod, saved);
+        let sha256 = hashing::recorded_hash(disk_mod, saved);
+        let hash_pending = !disk_mod.is_folder && sha256.is_none();
         mods.push(InstalledModInfo {
             id: disk_mod.manifest.id.clone(),
             display_name,
@@ -413,6 +468,8 @@ pub fn build_installed_snapshot(
             scanned,
             size_bytes: disk_mod.size_bytes,
             is_folder: disk_mod.is_folder,
+            sha256,
+            hash_pending,
         });
     }
 
@@ -455,6 +512,7 @@ pub fn build_installed_snapshot(
         game_running,
         profile_error,
         duplicate_ids,
+        installed_packs: saved.installed_packs.clone(),
     })
 }
 
@@ -635,6 +693,7 @@ pub fn set_mods_enabled_in_dir(
 
 /// Disables `mod_id` in `profile.json`, deletes its `.wotwmod` archive or
 /// unpacked folder from `Mods\`, and clears its scan and restore records from `state.json`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn remove_mod_in_dir(
     data_dir: &Path,
     state_dir: &Path,
@@ -652,6 +711,18 @@ pub fn remove_mods_in_dir(
     state_dir: &Path,
     mod_ids: &[String],
     game_running: bool,
+) -> Result<ModActionResult, String> {
+    remove_mods_forgetting_packs(data_dir, state_dir, mod_ids, game_running, None)
+}
+
+/// Same as [`remove_mods_in_dir`], and when `catalogue` is given also forgets every remembered
+/// pack none of whose parts is left on disk (see [`forget_emptied_packs`]).
+pub fn remove_mods_forgetting_packs(
+    data_dir: &Path,
+    state_dir: &Path,
+    mod_ids: &[String],
+    game_running: bool,
+    catalogue: Option<&Catalogue>,
 ) -> Result<ModActionResult, String> {
     for mod_id in mod_ids {
         if !is_valid_mod_id(mod_id) {
@@ -675,6 +746,11 @@ pub fn remove_mods_in_dir(
 
     let target_ids: BTreeSet<&str> = mod_ids.iter().map(String::as_str).collect();
     let disk_mods = scan_mods_dir(&mods_dir)?;
+    let remaining_ids: BTreeSet<String> = disk_mods
+        .iter()
+        .map(|entry| entry.manifest.id.clone())
+        .filter(|id| !target_ids.contains(id.as_str()))
+        .collect();
     let targets: Vec<_> = disk_mods
         .into_iter()
         .filter(|entry| target_ids.contains(entry.manifest.id.as_str()))
@@ -740,8 +816,21 @@ pub fn remove_mods_in_dir(
         }
     }
 
+    let _state_guard = state::lock_state_writes();
     let mut updated_state = state::load_state(state_dir);
     let mut state_changed = false;
+    for target in &targets {
+        if let Some(key) = hashing::file_key(&target.path)
+            && updated_state.file_hashes.remove(&key).is_some()
+        {
+            state_changed = true;
+        }
+    }
+    if let Some(catalogue) = catalogue
+        && forget_emptied_packs(&mut updated_state, catalogue, &remaining_ids)
+    {
+        state_changed = true;
+    }
     for mod_id in &target_ids {
         if updated_state.scanned_mods.remove(*mod_id).is_some() {
             state_changed = true;
@@ -763,6 +852,34 @@ pub fn remove_mods_in_dir(
 
     let snapshot = build_installed_snapshot(data_dir, &updated_state, false)?;
     Ok(ModActionResult::Ok { snapshot })
+}
+
+/// Forgets every remembered pack that the catalogue lists and none of whose parts is on disk
+/// (`installed_ids` holds the mod ids left in `Mods\`). A pack the catalogue no longer lists
+/// is kept: without its parts there is nothing to judge it by. Returns true when something
+/// was forgotten. Only the file's mod ids are read here, which is safe: this decides what the
+/// launcher remembers, not what a file is.
+pub fn forget_emptied_packs(
+    saved: &mut LauncherState,
+    catalogue: &Catalogue,
+    installed_ids: &BTreeSet<String>,
+) -> bool {
+    let before = saved.installed_packs.len();
+    saved.installed_packs.retain(|pack_id| {
+        let Some(pack) = catalogue
+            .listings
+            .iter()
+            .find(|listing| listing.id == *pack_id && listing.kind == ListingKind::Pack)
+        else {
+            return true;
+        };
+        pack.parts.is_empty()
+            || pack
+                .parts
+                .iter()
+                .any(|part| installed_ids.contains(&part.mod_id))
+    });
+    saved.installed_packs.len() != before
 }
 
 /// Switches an installed overlay on or off (copy in / take out of `<GameFolder>`).

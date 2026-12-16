@@ -12,6 +12,8 @@ use std::fs;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 /// The version of the terms text bundled in this launcher.
 pub const CURRENT_TERMS_VERSION: u32 = 1;
@@ -50,6 +52,17 @@ fn default_start_page() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannedModRecord {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub modified_secs: u64,
+}
+
+/// A `.wotwmod` file's SHA-256 with the size and modified time it was taken at. The file is
+/// hashed again only when its name, size or modified time no longer match, so a 5 GB mod is
+/// read once, not at every start. Kept in [`LauncherState::file_hashes`] by lower-case file name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHashRecord {
     pub sha256: String,
     pub size_bytes: u64,
     pub modified_secs: u64,
@@ -118,6 +131,14 @@ pub struct LauncherState {
     pub defender_scan_enabled: bool,
     #[serde(default)]
     pub scanned_mods: BTreeMap<String, ScannedModRecord>,
+    /// SHA-256 of each `.wotwmod` file in `Mods\`, by lower-case file name. The interface
+    /// recognises a mod only by this hash.
+    #[serde(default)]
+    pub file_hashes: BTreeMap<String, FileHashRecord>,
+    /// Packs installed through Redline (pack ids, oldest first). A remembered pack keeps its
+    /// tile in My Mods; it is forgotten when none of its parts is left.
+    #[serde(default)]
+    pub installed_packs: Vec<String>,
     #[serde(default)]
     pub never_install_hashes: Vec<String>,
     #[serde(default)]
@@ -164,6 +185,8 @@ impl Default for LauncherState {
             defender_prompted: false,
             defender_scan_enabled: true,
             scanned_mods: BTreeMap::new(),
+            file_hashes: BTreeMap::new(),
+            installed_packs: Vec::new(),
             never_install_hashes: Vec::new(),
             auto_update_enabled: false,
             auto_update_overrides: BTreeMap::new(),
@@ -184,6 +207,13 @@ impl Default for LauncherState {
 }
 
 impl LauncherState {
+    /// Remembers that `pack_id` was installed through Redline (deduplicated, kept in order).
+    pub fn remember_pack(&mut self, pack_id: &str) {
+        if !self.installed_packs.iter().any(|id| id == pack_id) {
+            self.installed_packs.push(pack_id.to_string());
+        }
+    }
+
     /// Prepends a server-assigned bug report ID to `my_report_ids`, deduplicating
     /// and capping the list at [`MAX_TRACKED_REPORT_IDS`] (100).
     pub fn record_my_report_id(&mut self, report_id: &str) {
@@ -219,6 +249,16 @@ impl LauncherState {
         self.flagged_report_ids.insert(0, trimmed.to_string());
         self.flagged_report_ids.truncate(MAX_INTERACTION_REPORT_IDS);
     }
+}
+
+static STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held around a load, change and save of `state.json` that must not interleave with another
+/// one in this process (the background file hashing and an install both write the file).
+pub fn lock_state_writes() -> MutexGuard<'static, ()> {
+    STATE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Reads `state.json` from `dir`, returning [`LauncherState::default`] if the
@@ -355,6 +395,16 @@ mod tests {
                 modified_secs: 1_797_200_000,
             },
         );
+        let mut file_hashes = BTreeMap::new();
+        file_hashes.insert(
+            "legacy05.module3-active-26369083.wotwmod".to_string(),
+            FileHashRecord {
+                sha256: "08ebc3d1b97383d48f9d09f5b0d74517fbf3bb45b3c1483dafbef0f6bcd7b93e"
+                    .to_string(),
+                size_bytes: 5 * 1024 * 1024 * 1024,
+                modified_secs: 1_797_200_000,
+            },
+        );
         let mut auto_update_overrides = BTreeMap::new();
         auto_update_overrides.insert("legacy05.module3-active-26369083".to_string(), true);
         auto_update_overrides.insert("community.sound-pack".to_string(), false);
@@ -377,6 +427,8 @@ mod tests {
             defender_prompted: true,
             defender_scan_enabled: false,
             scanned_mods,
+            file_hashes,
+            installed_packs: vec!["community.big-pack".to_string()],
             never_install_hashes: vec![
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             ],
@@ -419,6 +471,25 @@ mod tests {
         };
         save_state(dir.path(), &saved).expect("save_state should succeed");
         assert!(load_state(dir.path()).video_in_app);
+    }
+
+    #[test]
+    fn an_old_state_file_has_no_file_hashes_and_no_remembered_packs() {
+        let dir = TempDir::new("no-hashes");
+        let old_json = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1 }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+        let loaded = load_state(dir.path());
+        assert!(loaded.file_hashes.is_empty());
+        assert!(loaded.installed_packs.is_empty());
+    }
+
+    #[test]
+    fn remembering_a_pack_twice_keeps_one_entry_in_order() {
+        let mut state = LauncherState::default();
+        state.remember_pack("a.pack");
+        state.remember_pack("b.pack");
+        state.remember_pack("a.pack");
+        assert_eq!(state.installed_packs, vec!["a.pack", "b.pack"]);
     }
 
     #[test]

@@ -321,6 +321,62 @@ export const DEFAULT_BROWSE_FILTERS: BrowseFilters = {
 
 export type DownloadCountsMap = Record<string, { total: number; recent7d: number }>;
 
+/** One listing's download numbers as the API gives them (`byVersion` is optional). */
+export interface DownloadNumbers {
+  total: number;
+  recent7d: number;
+  byVersion?: Record<string, number>;
+}
+
+/**
+ * The numbers shown and sorted by for one listing. The launcher reports a download for each part
+ * a pack installs, under the part's own id, so a pack's numbers are the SUM over its parts plus
+ * the pack's own (if the API has any). A part listed twice counts once. A pack's by-version
+ * breakdown is left out: its parts' version numbers are not the pack's. Undefined when there are
+ * no numbers at all.
+ */
+export function resolveDownloadNumbers(
+  listing: CatalogueListing,
+  allListings: readonly CatalogueListing[],
+  counts: Readonly<Record<string, DownloadNumbers>>,
+): DownloadNumbers | undefined {
+  const own = counts[listing.id];
+  if (listing.kind !== "pack") return own;
+
+  const known = new Set(allListings.map((item) => item.id));
+  const seen = new Set<string>([listing.id]);
+  let total = own?.total ?? 0;
+  let recent7d = own?.recent7d ?? 0;
+  let any = own !== undefined;
+  for (const part of listing.parts) {
+    if (seen.has(part.modId) || !known.has(part.modId)) continue;
+    seen.add(part.modId);
+    const partCounts = counts[part.modId];
+    if (!partCounts) continue;
+    any = true;
+    total += partCounts.total;
+    recent7d += partCounts.recent7d;
+  }
+  return any ? { total, recent7d } : undefined;
+}
+
+/**
+ * `counts` with every pack's entry replaced by its summed numbers (see `resolveDownloadNumbers`),
+ * so a sort by downloads or by recent downloads treats a pack as the sum of what it installs.
+ */
+export function withPackDownloadTotals(
+  allListings: readonly CatalogueListing[],
+  counts: Readonly<Record<string, DownloadNumbers>>,
+): DownloadCountsMap {
+  const summed: Record<string, DownloadNumbers> = { ...counts };
+  for (const listing of allListings) {
+    if (listing.kind !== "pack") continue;
+    const numbers = resolveDownloadNumbers(listing, allListings, counts);
+    if (numbers) summed[listing.id] = numbers;
+  }
+  return summed;
+}
+
 export interface ResolvedBrowseListing {
   listing: CatalogueListing;
   availability: ListingAvailability;
@@ -379,8 +435,10 @@ function matchesSearch(listing: CatalogueListing, query: string): boolean {
 
 /**
  * Filters and sorts catalogue listings for Browse.
- * Always hides `brokenForBuilds` listings and always pins favourites to the top
- * while preserving the chosen sort order within favourites and non-favourites.
+ * Always hides `brokenForBuilds` listings and pack-only parts (a pack's own mods are reached
+ * through the pack's page), and always pins favourites to the top while preserving the chosen
+ * sort order within favourites and non-favourites. A pack sorts by the summed downloads of its
+ * parts.
  */
 export function filterAndSortListings(
   listings: readonly CatalogueListing[],
@@ -388,10 +446,11 @@ export function filterAndSortListings(
   options: FilterListingsOptions,
 ): ResolvedBrowseListing[] {
   const query = filters.search.trim().toLowerCase();
-  const counts = options.downloadCounts ?? {};
+  const counts = withPackDownloadTotals(listings, options.downloadCounts ?? {});
 
   const resolved: ResolvedBrowseListing[] = [];
   for (const listing of listings) {
+    if (listing.packOnly) continue;
     const availability = resolveListingAvailability(listing, options.gameBuild, listings);
     if (availability.hiddenForBuild) continue;
     if (filters.worksOnMyGame && !availability.worksOnGame) continue;

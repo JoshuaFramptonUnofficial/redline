@@ -757,6 +757,7 @@ mod tests {
             screenshots: Vec::new(),
             parts: Vec::new(),
             dependencies: Vec::new(),
+            pack_only: false,
             addons: Vec::new(),
             donation_link: None,
             license: None,

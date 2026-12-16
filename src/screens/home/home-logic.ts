@@ -5,6 +5,7 @@ import {
   isCatalogueExpiredForDownloads,
   resolveListingAvailability,
   sortVersionsNewestFirst,
+  withPackDownloadTotals,
   type DownloadCountsMap,
   type OfflineHoverTextOptions,
   type ResolvedBrowseListing,
@@ -93,8 +94,9 @@ function compareTitleAsc(a: CatalogueListing, b: CatalogueListing): number {
 
 /**
  * Selects up to `limit` (default 4) community trending listings for Home.
- * Always hides `brokenForBuilds`, `needsNewerGame`, and `marked` listings, and
- * deliberately does NOT reorder by favourites (shows community trending).
+ * Always hides `brokenForBuilds`, `needsNewerGame`, and `marked` listings and pack-only parts,
+ * and deliberately does NOT reorder by favourites (shows community trending). A pack is ranked
+ * by the summed downloads of its parts.
  */
 export function selectHomeTrending(
   listings: readonly CatalogueListing[],
@@ -103,11 +105,12 @@ export function selectHomeTrending(
   const cap = Math.max(0, Math.floor(options.limit ?? 4));
   if (cap === 0 || listings.length === 0) return [];
 
-  const counts = options.downloadCounts ?? {};
+  const counts = withPackDownloadTotals(listings, options.downloadCounts ?? {});
   const favourites = options.favourites;
 
   const eligible: ResolvedBrowseListing[] = [];
   for (const listing of listings) {
+    if (listing.packOnly) continue;
     const availability = resolveListingAvailability(
       listing,
       options.gameBuild,

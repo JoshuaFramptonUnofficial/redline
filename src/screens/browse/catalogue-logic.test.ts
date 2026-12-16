@@ -14,8 +14,10 @@ import {
   isCatalogueExpiredForDownloads,
   isCatalogueStale,
   isVersionDownloadableOnBuild,
+  resolveDownloadNumbers,
   resolveListingAvailability,
   sortVersionsNewestFirst,
+  withPackDownloadTotals,
   type BrowseFilters,
   type BrowseSort,
   type DownloadCountsMap,
@@ -540,7 +542,8 @@ describe("filterAndSortListings", () => {
         filtersWith({ sort }),
         { gameBuild: CURRENT_BUILD, favourites, downloadCounts: counts },
       );
-      expect(results).toHaveLength(13);
+      // 13 listings less the two pack-only parts of the Martian Horns pack.
+      expect(results).toHaveLength(11);
       // Both favourites are always pinned at indices 0 and 1.
       expect(results[0].favourite).toBe(true);
       expect(results[1].favourite).toBe(true);
@@ -589,7 +592,8 @@ describe("filterAndSortListings", () => {
 
     // Updated sorts by latest version date desc within each group.
     // gravelmaw (2026-11-24) was updated more recently than sandspire.watchtower (2026-10-18).
-    // Among non-favourites, martian.horns.variants (2026-12-11) has the newest update.
+    // Among non-favourites, the newest update is martian.horns.variants (2026-12-11), but it is
+    // pack-only and not listed, so the next one comes third.
     const updated = filterAndSortListings(
       fixtureCatalogue.listings,
       filtersWith({ sort: "updated" }),
@@ -598,7 +602,7 @@ describe("filterAndSortListings", () => {
     expect(updated.slice(0, 3).map((item) => item.listing.id)).toEqual([
       "gravelmaw",
       "sandspire.watchtower",
-      "martian.horns.variants",
+      "echoveil.radio",
     ]);
   });
 
@@ -610,5 +614,103 @@ describe("filterAndSortListings", () => {
     expect(hasActiveFilters(filtersWith({ favouritesOnly: true }))).toBe(true);
     expect(hasActiveFilters(filtersWith({ kinds: ["creature"] }))).toBe(true);
     expect(hasActiveFilters(filtersWith({ search: "tripod" }))).toBe(true);
+  });
+});
+
+describe("pack-only listings in Browse", () => {
+  const all = (filters: Partial<BrowseFilters> = {}) =>
+    filterAndSortListings(fixtureCatalogue.listings, filtersWith(filters), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+    }).map((item) => item.listing.id);
+
+  it("never lists a pack's own parts, whatever the filters, but lists the pack and a part that stands alone", () => {
+    for (const filters of [{}, { worksOnMyGame: false }, { search: "martian" }, { kinds: ["creature"] }]) {
+      const ids = all(filters);
+      expect(ids).not.toContain("martian.horns.rig");
+      expect(ids).not.toContain("martian.horns.variants");
+    }
+    expect(all({ search: "martian" }).sort()).toEqual(["martian.horns.core", "martian.horns.pack"]);
+    // Favouriting a hidden part does not bring it back.
+    const favouritesOnly = filterAndSortListings(
+      fixtureCatalogue.listings,
+      filtersWith({ favouritesOnly: true }),
+      { gameBuild: CURRENT_BUILD, favourites: new Set(["martian.horns.rig"]) },
+    );
+    expect(favouritesOnly).toEqual([]);
+  });
+
+  it("keeps the part's own record whole: availability and the pack's own check still read it", () => {
+    const rig = listingById("martian.horns.rig");
+    expect(rig.packOnly).toBe(true);
+    expect(resolveListingAvailability(rig, CURRENT_BUILD, fixtureCatalogue.listings).worksOnGame).toBe(
+      true,
+    );
+    const pack = listingById("martian.horns.pack");
+    expect(
+      resolveListingAvailability(pack, CURRENT_BUILD, fixtureCatalogue.listings).worksOnGame,
+    ).toBe(true);
+  });
+});
+
+describe("a pack's download numbers are the sum of its parts'", () => {
+  const part = (id: string) => makeListing({ id, title: id, packOnly: true });
+  const pack = makeListing({
+    id: "the.pack",
+    kind: "pack",
+    title: "The Pack",
+    parts: [
+      { modId: "part.a", required: true },
+      { modId: "part.b", required: false },
+      // The same part twice and a part the catalogue does not list count at most once / not at all.
+      { modId: "part.a", required: false },
+      { modId: "part.ghost", required: false },
+    ],
+  });
+  const listings = [pack, part("part.a"), part("part.b"), makeListing({ id: "solo", title: "Solo" })];
+  const counts = {
+    "part.a": { total: 100, recent7d: 10, byVersion: { "1.0.0": 100 } },
+    "part.b": { total: 40, recent7d: 5 },
+    "part.ghost": { total: 9999, recent7d: 999 },
+    solo: { total: 120, recent7d: 1 },
+  };
+
+  it("adds the parts, and the pack's own count when it has one", () => {
+    expect(resolveDownloadNumbers(pack, listings, counts)).toEqual({ total: 140, recent7d: 15 });
+    expect(
+      resolveDownloadNumbers(pack, listings, {
+        ...counts,
+        "the.pack": { total: 7, recent7d: 2, byVersion: { "2.0.0": 7 } },
+      }),
+    ).toEqual({ total: 147, recent7d: 17 });
+    // A plain mod keeps its own numbers, byVersion included.
+    expect(resolveDownloadNumbers(listings[1], listings, counts)).toBe(counts["part.a"]);
+    expect(resolveDownloadNumbers(listings[3], listings, counts)).toBe(counts.solo);
+  });
+
+  it("is nothing at all when there are no numbers for the pack or any part", () => {
+    expect(resolveDownloadNumbers(pack, listings, { solo: counts.solo })).toBeUndefined();
+  });
+
+  it("makes Downloads and Popular treat the pack as that sum", () => {
+    const totals = withPackDownloadTotals(listings, counts);
+    expect(totals["the.pack"]).toEqual({ total: 140, recent7d: 15 });
+    expect(totals.solo).toBe(counts.solo);
+
+    const byDownloads = filterAndSortListings(listings, filtersWith({ sort: "downloads" }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    }).map((item) => item.listing.id);
+    // 140 for the pack beats 120 for the solo mod; the pack's parts are not listed.
+    expect(byDownloads).toEqual(["the.pack", "solo"]);
+
+    const byPopular = filterAndSortListings(listings, filtersWith({ sort: "popular" }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    }).map((item) => item.listing.id);
+    // 15 recent for the pack against 1 for the solo mod.
+    expect(byPopular).toEqual(["the.pack", "solo"]);
   });
 });

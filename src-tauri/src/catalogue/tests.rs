@@ -720,3 +720,38 @@ fn the_video_id_and_thumbnail_rules_stand_alone() {
         "{FILES_PICS}/../x.webp"
     )));
 }
+
+fn payload_with_pack_only(pack_only_json: &str) -> String {
+    overlay_payload_with_signature("").replacen(
+        r#""parts":[],"addons""#,
+        &format!(r#""parts":[]{pack_only_json},"addons""#),
+        1,
+    )
+}
+
+#[test]
+fn a_pack_only_listing_keeps_its_flag_and_an_ordinary_one_has_none() {
+    let signing = SigningKey::from_bytes(&[1u8; 32]);
+    let trusted = trusted_key_for(&signing);
+
+    let flagged = payload_with_pack_only(r#","packOnly":true"#);
+    assert!(flagged.contains("packOnly"));
+    let envelope = signed_envelope(&signing, &flagged, "dev");
+    let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+    assert!(catalogue.listings[0].pack_only);
+    // It reaches the interface: the key is written back, not dropped.
+    let payload_value: serde_json::Value = serde_json::from_str(&flagged).unwrap();
+    assert_eq!(serde_json::to_value(&catalogue).unwrap(), payload_value);
+
+    // Without the key, or written false, a listing is not pack-only and no key is written back.
+    for plain in [
+        overlay_payload_with_signature(""),
+        payload_with_pack_only(r#","packOnly":false"#),
+    ] {
+        let envelope = signed_envelope(&signing, &plain, "dev");
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        assert!(!catalogue.listings[0].pack_only);
+        let written = serde_json::to_value(&catalogue).unwrap();
+        assert!(written["listings"][0].get("packOnly").is_none());
+    }
+}

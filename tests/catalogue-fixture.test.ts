@@ -68,6 +68,7 @@ describe("the test catalogue", () => {
       "startFile",
       "modId",
       "required",
+      "packOnly",
       "body",
     ];
     for (const field of fields) {
@@ -89,6 +90,16 @@ describe("the test catalogue", () => {
     expect(pack?.parts.some((part) => !part.required)).toBe(true);
     for (const part of pack?.parts ?? []) {
       expect(listings.some((listing) => listing.id === part.modId)).toBe(true);
+    }
+    // Some of the pack's parts are pack-only and one stays installable on its own; the key is
+    // left out (never false) on every other listing.
+    const partListings = (pack?.parts ?? []).map((part) =>
+      listings.find((listing) => listing.id === part.modId),
+    );
+    expect(partListings.some((listing) => listing?.packOnly === true)).toBe(true);
+    expect(partListings.some((listing) => listing?.packOnly === undefined)).toBe(true);
+    for (const listing of listings) {
+      expect(listing.packOnly === undefined || listing.packOnly === true).toBe(true);
     }
 
     const tools = listings.filter((listing) => listing.kind === "tool");

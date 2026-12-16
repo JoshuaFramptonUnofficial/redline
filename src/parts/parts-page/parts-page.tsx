@@ -11,7 +11,14 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { EmptyState, PageHeader, ScanFileRow, SectionTitle, StatCell } from "@/parts/blocks";
+import {
+  EmptyState,
+  NoticeBar,
+  PageHeader,
+  ScanFileRow,
+  SectionTitle,
+  StatCell,
+} from "@/parts/blocks";
 import {
   Badge,
   Button,
@@ -81,6 +88,11 @@ const TILE_SAMPLES: { caption: string; state: TileState }[] = [
   { caption: "Off, scanned", state: { ...INSTALLED_OFF, scanned: true } },
   { caption: "Update waiting", state: { ...INSTALLED_OFF, on: true, update: true, scanned: true } },
   { caption: "Marked", state: { ...INSTALLED_OFF, on: true, marked: true } },
+  {
+    caption: "Missing parts",
+    state: { ...INSTALLED_OFF, on: true, kind: "pack", missingParts: true },
+  },
+  { caption: "Pulled as unsafe", state: { ...INSTALLED_OFF, on: true, pulledUnsafe: true } },
   { caption: "Needs newer game", state: { ...INSTALLED_OFF, installed: false, needsNewerGame: true } },
   { caption: "Installing", state: { ...INSTALLED_OFF, installed: false, installing: 40 } },
   { caption: "Favourite", state: { ...INSTALLED_OFF, on: true, favourite: true } },
@@ -101,6 +113,10 @@ const ROW_SAMPLES: { caption: string; state: TileState }[] = [
   { caption: "Off", state: INSTALLED_OFF },
   { caption: "Update waiting", state: { ...INSTALLED_OFF, on: true, update: true } },
   { caption: "Marked", state: { ...INSTALLED_OFF, on: true, marked: true } },
+  {
+    caption: "Missing parts",
+    state: { ...INSTALLED_OFF, on: true, kind: "pack", missingParts: true },
+  },
   { caption: "Needs newer game", state: { ...INSTALLED_OFF, installed: false, needsNewerGame: true } },
 ];
 
@@ -562,6 +578,17 @@ export function PartsPage({ demo, onDemoChange, className }: PartsPageProps) {
             <StatCell icon={Download} value="12.4k" unit="Downloads" />
             <StatCell icon={MessageSquare} value={3} unit="Open reports" />
             <StatCell icon={RefreshCw} value="2 Dec" unit="Updated" />
+          </Box>
+          <Box className="flex max-w-[720px] flex-col gap-2">
+            <NoticeBar
+              detail="Correa Tripod Skin, Correa Uberpod Horns"
+              action={{ label: "Install missing parts", onClick: () => {} }}
+            >
+              Missing parts of this mod
+            </NoticeBar>
+            <NoticeBar tone="plain" role="status">
+              Windows Defender couldn&apos;t scan this file.
+            </NoticeBar>
           </Box>
           <Box className="max-w-[720px]">
             <ScanFileRow

@@ -150,6 +150,16 @@ export const tauriBridge: Bridge = {
       invoke<OverlayActionResult>("adopt_detected_overlay", { listingId }),
     addDefenderException: (target) =>
       invoke<DefenderExceptionResult>("add_defender_exception", { target }),
+    onModsHashed(listener) {
+      let disposed = false;
+      const pending = listen<null>("redline://mods-hashed", () => {
+        if (!disposed) listener();
+      });
+      return () => {
+        disposed = true;
+        void pending.then((unlisten) => unlisten());
+      };
+    },
     onInstallProgress(listener) {
       let disposed = false;
       const pending = listen<InstallProgressEvent>("redline://install-progress", (event) => {

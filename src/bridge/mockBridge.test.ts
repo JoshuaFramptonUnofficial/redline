@@ -247,6 +247,65 @@ describe("createMockBridge", () => {
     });
   });
 
+  it("refuses a pack-only part on its own, installs it through its pack, remembers the pack and the hash", async () => {
+    const base = samplePayload();
+    const version = (id: string, sha: string) => ({
+      version: "1.0.0",
+      gameBuild: 27174492,
+      date: "2026-12-01",
+      notes: "Initial.",
+      bundleSha256: sha,
+      sizeBytes: 5 * 1024 * 1024 * 1024,
+      fileUrl: `https://files.wotwmods.download/mods/${id}/1.0.0/${id}-1.0.0.wotwmod`,
+      fallbackUrl: null,
+      pulled: null,
+      notWorkingOn: [],
+    });
+    const payload = {
+      ...base,
+      listings: [
+        {
+          ...base.listings[0],
+          id: "pack-part",
+          title: "Pack Part",
+          packOnly: true,
+          versions: [version("pack-part", "B".repeat(64))],
+        },
+        {
+          ...base.listings[0],
+          id: "the-pack",
+          kind: "pack",
+          title: "The Pack",
+          parts: [{ modId: "pack-part", required: true }],
+          versions: [version("the-pack", "c".repeat(64))],
+        },
+      ],
+    };
+    const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+
+    const alone = await bridge.mods.install("pack-part");
+    expect(alone.outcome).toBe("failed");
+    expect((await bridge.mods.list()).mods).toEqual([]);
+
+    const viaPack = await bridge.mods.installPack("the-pack", ["pack-part"]);
+    expect(viaPack.outcome).toBe("installed");
+    const afterInstall = await bridge.mods.list();
+    // The mock knows the file at once, as Rust does for a file it installed itself: the lower-case
+    // hash of the file it verified, and nothing waiting.
+    expect(afterInstall.mods[0]).toMatchObject({
+      id: "pack-part",
+      sha256: "b".repeat(64),
+      hashPending: false,
+      sizeBytes: 5 * 1024 * 1024 * 1024,
+    });
+    expect(afterInstall.installedPacks).toEqual(["the-pack"]);
+
+    // Removing the last part forgets the pack.
+    await bridge.mods.remove("pack-part");
+    expect((await bridge.mods.list()).installedPacks).toEqual([]);
+    expect(typeof bridge.mods.onModsHashed(() => {})).toBe("function");
+  });
+
   it("supports reports board, draft attachments, scrubbed log, me-too, flag, and support in memory", async () => {
     const bridge = createMockBridge(async () => ({ payload: samplePayload(), signature: "ed25519:abc" }));
 

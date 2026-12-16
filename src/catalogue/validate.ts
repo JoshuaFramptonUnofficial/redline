@@ -74,6 +74,10 @@ function asListing(value: unknown, path: string): void {
   asArray(listing.parts, `${path}.parts`).forEach((item, index) =>
     asPart(item, `${path}.parts[${index}]`),
   );
+  // Optional: absence means "not pack-only", so an older catalogue still loads.
+  if (listing.packOnly !== undefined && typeof listing.packOnly !== "boolean") {
+    fail(`${path}.packOnly`, "a boolean");
+  }
   if (listing.dependencies !== undefined) {
     asArray(listing.dependencies, `${path}.dependencies`).forEach((item, index) =>
       asDependency(item, `${path}.dependencies[${index}]`),

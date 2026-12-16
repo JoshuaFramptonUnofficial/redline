@@ -85,6 +85,12 @@ export interface CatalogueListing {
   coOwners: string[];
   screenshots: string[];
   parts: CataloguePart[];
+  /**
+   * True for a mod that is one part of a pack: Browse and Trending do not list it and it is
+   * installed only by installing its pack. Omitted (not false) when it is not. Its page, deep
+   * links, availability and dependency checks still work on it.
+   */
+  packOnly?: boolean;
   /** Optional required/recommended listing dependencies (empty/omitted when none). */
   dependencies?: CatalogueDependency[];
   /** Always empty for now; its items are not defined yet. */

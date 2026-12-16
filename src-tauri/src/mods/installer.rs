@@ -36,11 +36,13 @@ use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
 use super::defender::DefenderAction;
 use super::defender::DefenderExclusionResult;
 use super::defender::DefenderOutcome;
+use super::hashing;
 use super::is_scanned_clean;
 use super::overlays::install_overlay_from_verified_zip;
 use super::profile::apply_set_enabled;
 use super::profile::read_profile;
 use super::profile::write_profile;
+use super::scanner::DiskMod;
 use super::scanner::ensure_not_reparse_point;
 use super::scanner::mods_dir_for;
 use super::scanner::profile_path_for;
@@ -48,8 +50,10 @@ use super::scanner::read_manifest_from_archive;
 use super::scanner::scan_mods_dir;
 use super::tools::install_tool_from_verified_zip;
 
-/// Hard upper limit on any single `.wotwmod` download (2 GiB).
-pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hard upper limit on any single `.wotwmod` download (5 GiB). The download is streamed to
+/// disk and hashed as it arrives, so the size never has to fit in memory; every size here is
+/// a `u64`.
+pub const MAX_DOWNLOAD_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Maximum age of a catalogue accepted for starting a new download (30 days).
 pub const MAX_CATALOGUE_AGE_SECS: u64 = 30 * 24 * 60 * 60;
@@ -76,6 +80,7 @@ pub const STALE_CATALOGUE_MESSAGE: &str =
     "The mods list is out of date. Refresh it before installing.";
 pub const PULLED_VERSION_MESSAGE: &str = "This version has been pulled and can't be installed.";
 pub const BLOCKED_HASH_MESSAGE: &str = "This file is blocked and can't be installed.";
+pub const PACK_ONLY_MESSAGE: &str = "This is part of a pack. Install the pack to get it.";
 pub const NO_GAME_BUILD_MESSAGE: &str = "Set up your game folder before installing mods.";
 /// Shown when the player declines Windows's UAC prompt for "Add exception" (PLAN-11 Q2).
 pub const UAC_CANCELLED_MESSAGE: &str =
@@ -589,6 +594,8 @@ where
 }
 
 /// Runs the complete mod install pipeline with cancellation and low-disk-space control (F10).
+/// A mod that belongs to a pack (`packOnly`) is refused here: it is installed only through its
+/// pack ([`install_pack_into_dirs_with_options`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn install_mod_into_dirs_with_options<F, G>(
     data_dir: &Path,
@@ -604,7 +611,51 @@ pub async fn install_mod_into_dirs_with_options<F, G>(
     cancel_flag: Option<&AtomicBool>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_mod_core(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        mod_id,
+        requested_version,
+        scan_enabled,
+        ignore_low_space,
+        host_policy,
+        cancel_flag,
+        is_game_running,
+        defender_scanner,
+        on_progress,
+        false,
+    )
+    .await
+}
+
+/// The mod install pipeline. `via_pack` is true only when a pack install asks for one of its
+/// own parts; without it a `packOnly` listing is refused.
+#[allow(clippy::too_many_arguments)]
+async fn install_mod_core<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    mod_id: &str,
+    requested_version: Option<&str>,
+    scan_enabled: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    cancel_flag: Option<&AtomicBool>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
     mut on_progress: F,
+    via_pack: bool,
 ) -> InstallPipelineOutcome
 where
     F: FnMut(InstallProgressEvent),
@@ -632,6 +683,9 @@ where
         return InstallPipelineOutcome::Failed(
             "Only single mod packages can be installed here.".to_string(),
         );
+    }
+    if listing.pack_only && !via_pack {
+        return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
     }
 
     let saved = state::load_state(state_dir);
@@ -941,7 +995,17 @@ where
         })
         .unwrap_or((downloaded_bytes, 0));
 
+    let state_guard = state::lock_state_writes();
     let mut updated_state = state::load_state(state_dir);
+    // The hash verified during the download is the file's hash: remember it, so the interface
+    // knows this file at once and it is never read again.
+    hashing::remember_file_hash(
+        &mut updated_state,
+        &target_path,
+        &actual_sha256,
+        final_size,
+        final_modified_secs,
+    );
     if is_update
         && let Some(prev_sha) = previous_archive_sha
         && !prev_sha.eq_ignore_ascii_case(&actual_sha256)
@@ -954,7 +1018,7 @@ where
         updated_state.scanned_mods.insert(
             listing.id.clone(),
             ScannedModRecord {
-                sha256: actual_sha256,
+                sha256: actual_sha256.clone(),
                 size_bytes: final_size,
                 modified_secs: final_modified_secs,
             },
@@ -970,6 +1034,7 @@ where
         updated_state.keep_enabled_after_update.remove(&listing.id);
     }
     let _ = state::save_state(state_dir, &updated_state);
+    drop(state_guard);
 
     if is_update && updated_state.cache_auto_clean {
         let _ = clean_package_cache(data_dir, &updated_state, true, is_game_running());
@@ -1108,10 +1173,31 @@ where
 
     for required_part in pack.parts.iter().filter(|part| part.required) {
         let in_request = unique_part_ids.contains(&required_part.mod_id.as_str());
-        let already_installed = disk_mods
+        if in_request {
+            continue;
+        }
+        // A required part left out of the request must already be on disk: the file with that
+        // id, recognised by its hash (an id alone proves nothing).
+        let part_listing = catalogue
+            .listings
             .iter()
-            .any(|entry| entry.manifest.id == required_part.mod_id);
-        if !in_request && !already_installed {
+            .find(|entry| entry.id == required_part.mod_id);
+        let mut already_installed = false;
+        if let Some(part_listing) = part_listing {
+            for entry in disk_mods
+                .iter()
+                .filter(|entry| entry.manifest.id == required_part.mod_id)
+            {
+                if disk_version_by_hash(state_dir, entry, part_listing)
+                    .await
+                    .is_some()
+                {
+                    already_installed = true;
+                    break;
+                }
+            }
+        }
+        if !already_installed {
             return InstallPipelineOutcome::Failed(
                 "Every required part of this pack must be included.".to_string(),
             );
@@ -1138,9 +1224,23 @@ where
                 Err(reason) => return InstallPipelineOutcome::Failed(reason),
             };
 
-        if let Some(installed) = disk_mods.iter().find(|entry| {
-            entry.manifest.id == *part_id && entry.manifest.version == target_version.version
-        }) {
+        // A part is up to date only when the file on disk IS the version about to be
+        // installed: its hash equals the catalogue's. Anything else with that id (an older
+        // version, an edited or faked file) is replaced.
+        let mut up_to_date: Option<&DiskMod> = None;
+        for entry in disk_mods
+            .iter()
+            .filter(|entry| entry.manifest.id == *part_id)
+        {
+            if disk_version_by_hash(state_dir, entry, part_listing)
+                .await
+                .is_some_and(|found| found.version == target_version.version)
+            {
+                up_to_date = Some(entry);
+                break;
+            }
+        }
+        if let Some(installed) = up_to_date {
             all_scanned &= is_scanned_clean(installed, &saved);
         } else {
             needed_parts.push((*part_id, target_version.version.clone()));
@@ -1153,6 +1253,7 @@ where
             stage: InstallStage::Installing,
             percent: 100,
         });
+        remember_installed_pack(state_dir, pack_id);
         return InstallPipelineOutcome::Installed {
             scanned: all_scanned,
             defender_notice: None,
@@ -1167,7 +1268,7 @@ where
             return InstallPipelineOutcome::Cancelled;
         }
 
-        let outcome = install_mod_into_dirs_with_options(
+        let outcome = install_mod_core(
             data_dir,
             state_dir,
             catalogue,
@@ -1197,6 +1298,7 @@ where
                     percent: pack_percent,
                 });
             },
+            true,
         )
         .await;
 
@@ -1236,10 +1338,61 @@ where
         }
     }
 
+    remember_installed_pack(state_dir, pack_id);
     InstallPipelineOutcome::Installed {
         scanned: all_scanned,
         defender_notice: first_defender_notice,
     }
+}
+
+/// Remembers that `pack_id` was installed through Redline, so its tile stays in My Mods.
+fn remember_installed_pack(state_dir: &Path, pack_id: &str) {
+    let _guard = state::lock_state_writes();
+    let mut saved = state::load_state(state_dir);
+    if saved.installed_packs.iter().any(|id| id == pack_id) {
+        return;
+    }
+    saved.remember_pack(pack_id);
+    let _ = state::save_state(state_dir, &saved);
+}
+
+/// The catalogue version of `listing` whose file hash equals the file on disk, or `None` when
+/// the file matches none of them. The hash is the remembered one when its size and modified
+/// time still match, and is otherwise worked out (off the async threads) and remembered.
+async fn disk_version_by_hash<'a>(
+    state_dir: &Path,
+    entry: &DiskMod,
+    listing: &'a Listing,
+) -> Option<&'a Version> {
+    if entry.is_folder {
+        return None;
+    }
+    let saved = state::load_state(state_dir);
+    let hash = match hashing::recorded_hash(entry, &saved) {
+        Some(hash) => hash,
+        None => {
+            let path = entry.path.clone();
+            let hash = tokio::task::spawn_blocking(move || sha256_file_lower(&path))
+                .await
+                .ok()?
+                .ok()?;
+            let _guard = state::lock_state_writes();
+            let mut latest = state::load_state(state_dir);
+            hashing::remember_file_hash(
+                &mut latest,
+                &entry.path,
+                &hash,
+                entry.size_bytes,
+                entry.modified_secs,
+            );
+            let _ = state::save_state(state_dir, &latest);
+            hash
+        }
+    };
+    listing
+        .versions
+        .iter()
+        .find(|version| version.bundle_sha256.eq_ignore_ascii_case(&hash))
 }
 
 fn restore_moved_aside(moved: &[(PathBuf, PathBuf, bool)]) {
@@ -1467,6 +1620,9 @@ where
             "Only standalone tools can be installed here.".to_string(),
         );
     }
+    if listing.pack_only {
+        return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
+    }
 
     let saved = state::load_state(state_dir);
     let version = match select_version_for_tool_or_overlay(
@@ -1688,6 +1844,9 @@ where
         return InstallPipelineOutcome::Failed(
             "Only game-folder overlays can be installed here.".to_string(),
         );
+    }
+    if listing.pack_only {
+        return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
     }
 
     let saved = state::load_state(state_dir);
