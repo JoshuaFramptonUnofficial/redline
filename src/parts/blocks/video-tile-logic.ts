@@ -2,7 +2,7 @@
 // without a screen. Nothing here loads anything: it decides what a press does and builds the
 // one frame address Redline ever uses.
 
-/** What a press on the tile does: the default opens the browser, the experimental way frames. */
+/** What a press on the tile does: the browser way opens the player's browser, the inline way frames the video. */
 export type VideoTileMode = "browser" | "inline";
 
 export type VideoTileState =
@@ -64,11 +64,11 @@ export function videoCaption(mode: VideoTileMode, state: VideoTileState): string
   if (mode === "browser") return "Opens YouTube";
   switch (state.kind) {
     case "idle":
-      return "Experimental: the video loads from YouTube when you press play.";
+      return "The video loads from YouTube when you press play.";
     case "loading":
       return "Loading from YouTube…";
     case "playing":
-      return "Experimental. If it will not play, use Open in browser.";
+      return "If it will not play, use Open in browser.";
     case "failed":
       return state.message;
   }

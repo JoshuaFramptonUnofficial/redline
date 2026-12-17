@@ -52,7 +52,7 @@ describe("what a press does", () => {
     expect(pressAction("browser", { kind: "failed", message: "x" })).toBe("openBrowser");
   });
 
-  it("loads the frame only from idle or failed in the experimental mode", () => {
+  it("loads the frame only from idle or failed in the inline mode", () => {
     expect(pressAction("inline", { kind: "idle" })).toBe("loadFrame");
     expect(pressAction("inline", { kind: "failed", message: "x" })).toBe("loadFrame");
     expect(pressAction("inline", { kind: "loading" })).toBe("none");
@@ -61,7 +61,8 @@ describe("what a press does", () => {
 
   it("says what the tile does", () => {
     expect(videoCaption("browser", { kind: "idle" })).toBe("Opens YouTube");
-    expect(videoCaption("inline", { kind: "idle" })).toMatch(/Experimental/);
+    expect(videoCaption("inline", { kind: "idle" })).toMatch(/loads from YouTube when you press play/);
+    expect(videoCaption("inline", { kind: "idle" })).not.toMatch(/Experimental/i);
     expect(videoCaption("inline", { kind: "playing", src: "x" })).toMatch(/Open in browser/);
   });
 });
@@ -131,6 +132,7 @@ describe("a press through the mock bridge", () => {
 
   it("with the switch off, the press opens the browser and nothing is framed", async () => {
     const { bridge: b, opened } = bridge();
+    await b.settings.set(OFF);
     expect((await b.settings.get()).videoInApp).toBe(false);
     expect(pressAction("browser", { kind: "idle" })).toBe("openBrowser");
     await b.video.open("has.video");
@@ -142,9 +144,13 @@ describe("a press through the mock bridge", () => {
     });
   });
 
+  it("the switch is on to begin with", async () => {
+    const { bridge: b } = bridge();
+    expect((await b.settings.get()).videoInApp).toBe(true);
+  });
+
   it("with the switch on, the first press frames the video and the browser button still opens it", async () => {
     const { bridge: b, opened } = bridge();
-    await b.settings.set({ ...OFF, videoInApp: true });
     expect(pressAction("inline", { kind: "idle" })).toBe("loadFrame");
     const next = await startFrame(() => b.video.embedId("has.video"));
     expect(next).toEqual({

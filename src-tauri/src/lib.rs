@@ -1612,7 +1612,7 @@ fn open_listing_video(listing_id: String, app: tauri::AppHandle) -> Result<(), S
     res
 }
 
-/// The 11-character video id of a listing for the experimental in-Redline player. Refused
+/// The 11-character video id of a listing for the in-Redline player. Refused
 /// while the setting is off, so nothing can ask for a frame address unless the player chose it.
 #[tauri::command]
 fn get_listing_video_id(listing_id: String, app: tauri::AppHandle) -> Result<String, String> {

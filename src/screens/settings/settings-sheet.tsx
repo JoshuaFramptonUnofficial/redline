@@ -172,13 +172,13 @@ export function SettingsSheet({
           </Row>
           <Row
             divided
-            title="Play videos in Redline (experimental)"
-            detail="After you press play, a video plays inside Redline, loaded from YouTube (youtube-nocookie.com). Off by default: a video then opens in your browser."
+            title="Play videos in Redline"
+            detail="Watch a mod's video inside Redline instead of opening your browser. Nothing loads from YouTube until you press play."
           >
             <Switch
               checked={settings.videoInApp}
               onChange={(videoInApp) => onChangeSettings({ ...settings, videoInApp })}
-              label="Play videos in Redline (experimental)"
+              label="Play videos in Redline"
             />
           </Row>
           <Row divided title="Language" detail="English. More languages later." />

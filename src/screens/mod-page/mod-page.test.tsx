@@ -42,9 +42,21 @@ function listing(overrides: Partial<CatalogueListing> = {}): CatalogueListing {
   };
 }
 
-const skin = listing({ id: "ztmy.skin", title: "Correa Tripod Skin", packOnly: true });
-const horns = listing({ id: "ztmy.horns", title: "Correa Uberpod Horns", packOnly: true });
-const extra = listing({ id: "ztmy.extra", title: "Extra Decals", packOnly: true });
+const skin = listing({
+  id: "ztmy.skin",
+  title: "Correa Tripod Skin",
+  packOnly: true,
+});
+const horns = listing({
+  id: "ztmy.horns",
+  title: "Correa Uberpod Horns",
+  packOnly: true,
+});
+const extra = listing({
+  id: "ztmy.extra",
+  title: "Extra Decals",
+  packOnly: true,
+});
 const pack = listing({
   id: "ztmy.correa",
   kind: "pack",
@@ -79,7 +91,9 @@ const INSTALLED: ModInstalledState = {
   gameRunning: false,
 };
 
-function render(props: Partial<ModPageProps> & { listing: CatalogueListing }): string {
+function render(
+  props: Partial<ModPageProps> & { listing: CatalogueListing },
+): string {
   const full: ModPageProps = {
     allListings: all,
     gameBuild: BUILD,
@@ -139,6 +153,68 @@ describe("the mod page of an installed pack", () => {
   });
 });
 
+describe("Enable all and Disable all on a pack's page", () => {
+  const parts = new Map([
+    ["ztmy.skin", disk("ztmy.skin")],
+    ["ztmy.horns", disk("ztmy.horns")],
+  ]);
+  /** The opening tag of the button with this label, to read its `disabled` attribute. */
+  function buttonTag(html: string, label: string): string {
+    const at = html.indexOf(`>${label}</span>`);
+    expect(at).toBeGreaterThan(-1);
+    const start = html.lastIndexOf("<button", at);
+    return html.slice(start, html.indexOf(">", start) + 1);
+  }
+  const isDisabled = (tag: string) => tag.includes(' disabled=""');
+  const act = { onEnableAllPack: vi.fn(), onDisableAllPack: vi.fn() };
+
+  it("are both live while the parts are partly on, even with only some parts installed", () => {
+    const partly = render({
+      listing: pack,
+      installed: { ...INSTALLED, on: false, anyOn: true },
+      installedById: new Map([["ztmy.skin", disk("ztmy.skin")]]),
+      ...act,
+    });
+    expect(isDisabled(buttonTag(partly, "Enable all"))).toBe(false);
+    expect(isDisabled(buttonTag(partly, "Disable all"))).toBe(false);
+    // The missing-parts notice sits next to them.
+    expect(partly).toContain("Missing parts of this mod");
+  });
+
+  it("dims Enable all when every installed part is already on", () => {
+    const html = render({
+      listing: pack,
+      installed: { ...INSTALLED, on: true, anyOn: true },
+      installedById: parts,
+      ...act,
+    });
+    expect(isDisabled(buttonTag(html, "Enable all"))).toBe(true);
+    expect(isDisabled(buttonTag(html, "Disable all"))).toBe(false);
+  });
+
+  it("dims Disable all when no installed part is on", () => {
+    const html = render({
+      listing: pack,
+      installed: { ...INSTALLED, on: false, anyOn: false },
+      installedById: parts,
+      ...act,
+    });
+    expect(isDisabled(buttonTag(html, "Enable all"))).toBe(false);
+    expect(isDisabled(buttonTag(html, "Disable all"))).toBe(true);
+  });
+
+  it("are not on a pack with nothing installed", () => {
+    const html = render({
+      listing: pack,
+      installed: null,
+      installedById: new Map(),
+      ...act,
+    });
+    expect(html).not.toContain("Enable all");
+    expect(html).not.toContain("Disable all");
+  });
+});
+
 describe("the mod page of a pack-only part", () => {
   it("offers no Install, says it comes with its pack, and names the pack", () => {
     const html = render({
@@ -183,7 +259,8 @@ describe("a mod Redline does not know", () => {
       id: "local.mod",
       title: "Edited Skin",
       creator: "Unknown mod",
-      description: "Redline doesn't know this file: it matches no mod in the mods list.",
+      description:
+        "Redline doesn't know this file: it matches no mod in the mods list.",
     });
     const html = render({
       listing: local,

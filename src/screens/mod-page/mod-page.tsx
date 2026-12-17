@@ -68,7 +68,10 @@ export type ModQueuedReason = "offline" | "staleCatalogue";
 
 export interface ModInstalledState {
   version: string;
+  /** Switched on: for a pack, every part that is on this PC is on. */
   on: boolean;
+  /** A pack only: at least one part that is on this PC is on (the Disable all button's test). */
+  anyOn?: boolean;
   scanned: boolean;
   updateWaiting: boolean;
   gameRunning: boolean;
@@ -125,9 +128,9 @@ export interface ModPageProps {
    * video tile is not shown.
    */
   onOpenVideo?: () => void;
-  /** The experimental setting "Play videos in Redline": a press frames the video instead. */
+  /** The setting "Play videos in Redline": a press frames the video instead of opening the browser. */
   videoInApp?: boolean;
-  /** Gives the checked 11-character id for the experimental frame. */
+  /** Gives the checked 11-character id for the frame. */
   loadVideoEmbedId?: () => Promise<string>;
 }
 
@@ -674,17 +677,18 @@ export function ModPage({
 
           {listing.kind === "pack" ? (
             <>
+              {/* Each acts on the parts that are on this PC; one with nothing to do is dimmed. */}
               <Button
                 variant="plain"
                 onClick={enableAllHandler}
-                disabled={!enableAllHandler}
+                disabled={!enableAllHandler || installed.on}
               >
                 Enable all
               </Button>
               <Button
                 variant="plain"
                 onClick={disableAllHandler}
-                disabled={!disableAllHandler}
+                disabled={!disableAllHandler || !(installed.anyOn ?? installed.on)}
               >
                 Disable all
               </Button>

@@ -118,7 +118,7 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   glassEnabled: true,
   cacheAutoClean: false,
   crashReports: false,
-  videoInApp: false,
+  videoInApp: true,
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -137,7 +137,7 @@ type QueuedModAction =
   | { type: "installPack"; packId: string; partIds: string[]; scanWithDefender: boolean }
   | { type: "remove"; modId: string }
   | { type: "removeMany"; modIds: string[] }
-  | { type: "setManyEnabled"; modIds: string[]; enabled: boolean }
+  | { type: "setManyEnabled"; modIds: string[]; enabled: boolean; listingId?: string }
   | { type: "chain"; chain: InstallChain; choice: DefenderChoice; modScan: boolean };
 
 // A chain is a tool, an overlay, or any listing that needs other listings installed first.
@@ -272,6 +272,9 @@ export default function App() {
 
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
+  // Why a switch on or off was refused (the game's profile could not be changed), by listing id.
+  // Kept apart from installErrors because Retry there means "install again".
+  const [switchErrors, setSwitchErrors] = useState<Record<string, string>>({});
   const [defenderNotices, setDefenderNotices] = useState<Record<string, string>>({});
   const [lastInstallAttempt, setLastInstallAttempt] = useState<
     Record<string, { target: PendingInstallTarget; scanWithDefender: boolean }>
@@ -966,19 +969,37 @@ export default function App() {
     [],
   );
 
+  // `listingId` is the pack (or mod) the switch was asked on: a refusal is shown on its page and
+  // tile as an error line instead of leaving the buttons looking dead.
   const executeSetManyEnabled = useCallback(
-    async (modIds: string[], enabled: boolean) => {
+    async (modIds: string[], enabled: boolean, listingId?: string) => {
+      const showError = (reason: string | null) => {
+        if (!listingId) return;
+        setSwitchErrors((prev) => {
+          if (reason === null) {
+            if (!(listingId in prev)) return prev;
+            const next = { ...prev };
+            delete next[listingId];
+            return next;
+          }
+          return { ...prev, [listingId]: reason };
+        });
+      };
       try {
         const before = displacementRef.current.items;
         const result = await bridge.mods.setManyEnabled(modIds, enabled);
         setModsSnapshot(result.snapshot);
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
-          setGameOpenPrompt({ type: "setManyEnabled", modIds, enabled });
-        } else if (enabled) {
-          await switchOffDisplacedParts(before, result, modIds);
+          setGameOpenPrompt({ type: "setManyEnabled", modIds, enabled, listingId });
+        } else if (result.outcome === "error") {
+          showError(result.reason);
+        } else {
+          showError(null);
+          if (enabled) await switchOffDisplacedParts(before, result, modIds);
         }
-      } catch {
+      } catch (error) {
+        showError(typeof error === "string" ? error : "Could not switch those mods.");
         void refreshMods();
       }
     },
@@ -1037,7 +1058,7 @@ export default function App() {
           void executeRemoveMany(action.modIds);
           break;
         case "setManyEnabled":
-          void executeSetManyEnabled(action.modIds, action.enabled);
+          void executeSetManyEnabled(action.modIds, action.enabled, action.listingId);
           break;
         case "chain":
           void runChain(action.chain, action.choice, action.modScan);
@@ -1804,14 +1825,14 @@ export default function App() {
             title: "Disable part?",
             affectedPackTitles: affected.map((item) => item.title),
             onProceed: () => {
-              void executeSetManyEnabled(packState.installedPartIds, false);
+              void executeSetManyEnabled(packState.installedPartIds, false, pack.id);
             },
           });
           return;
         }
       }
 
-      void executeSetManyEnabled(packState.installedPartIds, enabled);
+      void executeSetManyEnabled(packState.installedPartIds, enabled, pack.id);
     },
     [
       allListings,
@@ -1834,9 +1855,15 @@ export default function App() {
       setModsSnapshot(result.snapshot);
       if (result.outcome === "conflict" || result.outcome === "error") {
         const reason = result.reason;
-        setInstallErrors((prev) => ({ ...prev, [id]: reason }));
-      } else if (enabled && !isOverlay) {
-        await switchOffDisplacedParts(before, result, [id]);
+        setSwitchErrors((prev) => ({ ...prev, [id]: reason }));
+      } else {
+        setSwitchErrors((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        if (enabled && !isOverlay) await switchOffDisplacedParts(before, result, [id]);
       }
       return result;
     },
@@ -2515,6 +2542,7 @@ export default function App() {
       return {
         version: packState.version,
         on: packState.enabled,
+        anyOn: packState.anyEnabled,
         scanned: packState.scanned,
         updateWaiting: packState.updateWaiting,
         gameRunning: Boolean(modsSnapshot?.gameRunning),
@@ -2745,7 +2773,7 @@ export default function App() {
         installed={openInstalledState}
         installedById={installedById}
         installing={installingMap[openListing.id] ?? null}
-        installError={installErrors[openListing.id] ?? null}
+        installError={installErrors[openListing.id] ?? switchErrors[openListing.id] ?? null}
         defenderNotice={defenderNotices[openListing.id] ?? null}
         queuedReason={queuedDownloads[openListing.id]?.reason ?? null}
         onCancelQueued={() => handleCancelQueued(openListing.id)}
@@ -2767,7 +2795,7 @@ export default function App() {
             : (selectedPartIds) => handleRequestInstallPack(openListing.id, selectedPartIds)
         }
         onRetryInstall={
-          openListingIsLocalOnly
+          openListingIsLocalOnly || !installErrors[openListing.id]
             ? undefined
             : () => {
                 const previous = lastInstallAttempt[openListing.id];

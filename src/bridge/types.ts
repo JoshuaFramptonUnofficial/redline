@@ -674,9 +674,9 @@ export interface LauncherSettings {
   /** Opt-in crash reports. */
   crashReports: boolean;
   /**
-   * Experimental, off by default: a listing's video plays inside Redline (a frame from
-   * youtube-nocookie.com, loaded only after the player presses play) instead of opening the
-   * browser. An older settings file without it reads as off.
+   * On by default: a listing's video plays inside Redline (a frame from youtube-nocookie.com,
+   * loaded only after the player presses play) instead of opening the browser. A settings file
+   * without it reads as on; an explicit choice is kept.
    */
   videoInApp: boolean;
 }
@@ -758,7 +758,7 @@ export interface Bridge {
   readonly setup: SetupBridge;
   /** Start page, frosted glass, cache auto-clean and crash reports (F12). */
   readonly settings: SettingsBridge;
-  /** A listing's YouTube video: open in the browser, or the id for the experimental player. */
+  /** A listing's YouTube video: open in the browser, or the id for the in-Redline player. */
   readonly video: VideoBridge;
   /** PackageCache gauge and safe clean-up (F10). */
   readonly cache: CacheBridge;
@@ -776,7 +776,7 @@ export interface VideoBridge {
   /** The default way: opens the video in the player's own browser. */
   open(listingId: string): Promise<void>;
   /**
-   * The checked 11-character id for the experimental in-Redline player. Refused while
+   * The checked 11-character id for the in-Redline player. Refused while
    * `videoInApp` is off. The interface checks the pattern again before it builds the frame.
    */
   embedId(listingId: string): Promise<string>;

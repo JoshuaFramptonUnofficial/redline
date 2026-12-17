@@ -81,7 +81,7 @@ describe("the gallery with a video", () => {
 });
 
 describe("the video tile before anything is pressed", () => {
-  it("in the experimental mode shows the note and the browser button, and frames nothing", () => {
+  it("in the inline mode shows the note and the browser button, and frames nothing", () => {
     const html = renderToStaticMarkup(
       createElement(VideoTile, {
         title: "T",
@@ -91,13 +91,14 @@ describe("the video tile before anything is pressed", () => {
         loadEmbedId: async () => "dQw4w9WgXcQ",
       }),
     );
-    expect(html).toContain("Experimental");
+    expect(html).toContain("loads from YouTube when you press play");
+    expect(html).not.toContain("Experimental");
     expect(html).toContain("Open in browser");
     expect(html).not.toContain("<iframe");
     expect(html).not.toContain("youtube");
   });
 
-  it("falls back to the default way when the experimental mode has no way to ask for the id", () => {
+  it("falls back to the browser way when the inline mode has no way to ask for the id", () => {
     const html = renderToStaticMarkup(
       createElement(VideoTile, { title: "T", thumbnail: "", mode: "inline", onOpenBrowser: () => {} }),
     );

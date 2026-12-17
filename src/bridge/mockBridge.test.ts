@@ -621,9 +621,9 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       videoInApp: false,
     } as const;
 
-    it("starts with the in-Redline player off", async () => {
+    it("starts with the in-Redline player on", async () => {
       const { bridge } = bridgeWithVideo();
-      expect((await bridge.settings.get()).videoInApp).toBe(false);
+      expect((await bridge.settings.get()).videoInApp).toBe(true);
     });
 
     it("opens a listing's video by its id alone, and refuses an unknown listing or no video", async () => {
@@ -637,13 +637,13 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
 
     it("hands out the frame id only while the setting is on", async () => {
       const { bridge, opened } = bridgeWithVideo();
+      expect(await bridge.video.embedId("has-video")).toBe("dQw4w9WgXcQ");
+      await bridge.settings.set(SETTINGS_OFF);
       await expect(bridge.video.embedId("has-video")).rejects.toThrow(/turned off/);
       await bridge.settings.set({ ...SETTINGS_OFF, videoInApp: true });
       expect(await bridge.video.embedId("has-video")).toBe("dQw4w9WgXcQ");
       await expect(bridge.video.embedId("no-video")).rejects.toThrow(/no video/);
       expect(opened).toEqual([]);
-      await bridge.settings.set(SETTINGS_OFF);
-      await expect(bridge.video.embedId("has-video")).rejects.toThrow(/turned off/);
     });
   });
 });

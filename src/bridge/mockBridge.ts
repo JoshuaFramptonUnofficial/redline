@@ -671,7 +671,7 @@ function createMockSettings(): SettingsBridge {
     glassEnabled: true,
     cacheAutoClean: false,
     crashReports: false,
-    videoInApp: false,
+    videoInApp: true,
   };
   return {
     async get() {

@@ -161,8 +161,9 @@ pub struct LauncherState {
     pub glass_enabled: bool,
     #[serde(default)]
     pub cache_auto_clean: bool,
-    /// Experimental: play a listing's video inside Redline instead of in the browser.
-    #[serde(default)]
+    /// Play a listing's video inside Redline instead of in the browser. On unless the file says
+    /// otherwise: a state file that never held the field reads as on.
+    #[serde(default = "default_true")]
     pub video_in_app: bool,
     #[serde(default)]
     pub previous_mod_hashes: BTreeMap<String, String>,
@@ -198,7 +199,7 @@ impl Default for LauncherState {
             start_page: default_start_page(),
             glass_enabled: true,
             cache_auto_clean: false,
-            video_in_app: false,
+            video_in_app: true,
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -455,21 +456,31 @@ mod tests {
     }
 
     #[test]
-    fn the_video_setting_is_off_in_an_old_state_file_and_survives_a_round_trip() {
+    fn the_video_setting_is_on_unless_a_state_file_says_off_and_survives_a_round_trip() {
         let dir = TempDir::new("video-in-app");
+        // A file written before the setting existed has no field: that reads as on.
         let old_json =
             r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "glassEnabled": false }"#;
         fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
         let loaded = load_state(dir.path());
-        assert!(!loaded.video_in_app);
+        assert!(loaded.video_in_app);
         assert!(!loaded.glass_enabled);
-        assert!(!LauncherState::default().video_in_app);
+        assert!(LauncherState::default().video_in_app);
 
-        let saved = LauncherState {
-            video_in_app: true,
+        // An explicit choice is kept, either way, through a save and a load.
+        let off = LauncherState {
+            video_in_app: false,
             ..loaded
         };
-        save_state(dir.path(), &saved).expect("save_state should succeed");
+        save_state(dir.path(), &off).expect("save_state should succeed");
+        assert!(!load_state(dir.path()).video_in_app);
+        let explicit_off =
+            r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "videoInApp": false }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), explicit_off).expect("write state");
+        assert!(!load_state(dir.path()).video_in_app);
+        let explicit_on =
+            r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "videoInApp": true }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), explicit_on).expect("write state");
         assert!(load_state(dir.path()).video_in_app);
     }
 

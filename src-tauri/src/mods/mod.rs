@@ -358,6 +358,10 @@ pub enum OverlayActionResult {
     },
 }
 
+fn default_video_in_app() -> bool {
+    true
+}
+
 /// Persisted F12 launcher settings stored in `state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,8 +370,8 @@ pub struct LauncherSettings {
     pub glass_enabled: bool,
     pub crash_reports: bool,
     pub cache_auto_clean: bool,
-    /// Experimental: play videos inside Redline. Absent in an older file means off.
-    #[serde(default)]
+    /// Play videos inside Redline. Absent means on.
+    #[serde(default = "default_video_in_app")]
     pub video_in_app: bool,
 }
 

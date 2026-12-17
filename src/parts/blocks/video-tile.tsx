@@ -19,8 +19,8 @@ export interface VideoTileProps {
   /** A picture address already resolved for display; empty for the plain dark tile. */
   thumbnail: string;
   /**
-   * "browser" is the default: a press opens the player's browser. "inline" is the experimental
-   * way: a press loads a frame, and "Open in browser" stays beside it.
+   * "browser": a press opens the player's browser. "inline": a press loads a frame (nothing is
+   * loaded from YouTube before it), and "Open in browser" stays beside it.
    */
   mode: VideoTileMode;
   onOpenBrowser: () => void;
@@ -66,7 +66,7 @@ export function VideoTile({
     };
   }, []);
 
-  // Without a way to ask for the id the experimental player cannot start: behave as the default.
+  // Without a way to ask for the id the experimental player cannot start: behave as the browser way.
   const effectiveMode: VideoTileMode = mode === "inline" && loadEmbedId ? "inline" : "browser";
   const showPicture = thumbnail.length > 0 && !thumbFailed;
   const name = title && title.length > 0 ? title : "Video";
