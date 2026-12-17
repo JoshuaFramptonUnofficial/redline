@@ -1,7 +1,6 @@
-# Makes small JPEG copies of Project 05 Revive's pictures for the parts page
-# (docs/PLAN-02-THE-PARTS.md, D15). The parts page is the one place that shows a
-# mod before the catalogue exists, and it shows that one because its pictures
-# are the project's own. The site's folder is only read.
+# Makes small JPEG copies of Project 05 Revive's pictures for the Browse screen's
+# developer-build pictures (src/screens/browse/dev-pictures.ts). Its pictures are the
+# project's own. The site's folder is only read.
 #
 #   powershell -File scripts/make-site-pictures.ps1
 #   powershell -File scripts/make-site-pictures.ps1 -Source <folder> -Width 960

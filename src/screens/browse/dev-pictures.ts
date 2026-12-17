@@ -6,13 +6,13 @@ import { APPROVED_IMAGE_ORIGIN, isApprovedImageUrl } from "./catalogue-logic";
 const DEV_PICTURES: Record<string, string> = import.meta.env.DEV
   ? {
       [`${APPROVED_IMAGE_ORIGIN}/pics/legacy05.module3-active-26369083/1.webp`]:
-        "/src/parts/parts-page/pictures/05-revive-11.jpg",
+        "/src/screens/browse/dev-pictures/05-revive-11.jpg",
       [`${APPROVED_IMAGE_ORIGIN}/pics/legacy05.module3-active-26369083/2.webp`]:
-        "/src/parts/parts-page/pictures/05-revive-12.jpg",
+        "/src/screens/browse/dev-pictures/05-revive-12.jpg",
       [`${APPROVED_IMAGE_ORIGIN}/pics/legacy05.module3-active-26369083/3.webp`]:
-        "/src/parts/parts-page/pictures/05-revive-13.jpg",
+        "/src/screens/browse/dev-pictures/05-revive-13.jpg",
       [`${APPROVED_IMAGE_ORIGIN}/pics/legacy05.module3-active-26369083/4.webp`]:
-        "/src/parts/parts-page/pictures/05-revive-14.jpg",
+        "/src/screens/browse/dev-pictures/05-revive-14.jpg",
     }
   : {};
 

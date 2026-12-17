@@ -25,14 +25,13 @@ npm run check       # type-check, lint and tests for the interface; format, lint
 
 - **The look is one file**, `src/index.css`: every colour, size and speed as a named value. A part holds none of its own, so a new look is a new set of values there.
 - **Screens are made of parts**, in `src/parts/`: the window frame, the tile, the controls and a few blocks. Only the parts use the component kit in `src/components/ui/`, and only the bridge in `src/bridge/` talks to the Rust side; tests fail if a file elsewhere breaks either rule.
-- **The parts page** shows every part in every state. It is in developer builds only, and it is the only page until the real screens exist.
 - **The window has no bar of its own**; the title bar draws the three buttons. Windows' own bar is a fallback: set `WINDOWS_BAR` to `true` in `src-tauri/src/window.rs`.
 
 ## Pictures
 
 - `scripts/make-icon.ps1` draws the first icon's picture; `npm run tauri icon src-tauri/app-icon.png` then makes every size from it.
 - `scripts/make-backdrop.ps1` draws the backdrop behind the pages. It is small and already dark on purpose: a live blur the size of the window would be redrawn on every frame of a resize.
-- `scripts/make-site-pictures.ps1` makes the small copies of Project 05 Revive's pictures that the parts page shows.
+- `scripts/make-site-pictures.ps1` makes the small copies of Project 05 Revive's pictures that developer builds show in Browse (`src/screens/browse/dev-pictures/`).
 
 ## The test catalogue
 

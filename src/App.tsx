@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Home, LayoutGrid, MessageSquare, SlidersHorizontal } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Compass, Home, LayoutGrid, MessageSquare } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
@@ -32,8 +32,6 @@ import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import { useUiScale } from "@/lib/use-ui-scale";
 import type { FrameNotice, PageEntry } from "@/parts/frame";
-import type { FrameDemo } from "@/parts/parts-page";
-import { NOTICE_SAMPLES } from "@/parts/parts-page/notice-samples";
 import {
   BrowsePage,
   formatCatalogueAge,
@@ -89,25 +87,6 @@ import {
 } from "@/screens/reports";
 import { SettingsSheet } from "@/screens/settings";
 import { SupportFormPage } from "@/screens/support";
-
-// The parts page shows every part in every state (docs/archive/PLAN-02-THE-PARTS.md, D8).
-// It is a developer's page, so a release build carries neither it nor its pictures.
-const PartsPage = import.meta.env.DEV
-  ? lazy(() => import("@/parts/parts-page").then((module) => ({ default: module.PartsPage })))
-  : null;
-const PushedPage = import.meta.env.DEV
-  ? lazy(() => import("@/parts/parts-page").then((module) => ({ default: module.PushedExample })))
-  : null;
-
-const START_DEMO: FrameDemo = {
-  notice: "none",
-  offline: false,
-  playReady: true,
-  playRunning: false,
-  playWarning: false,
-  glass: true,
-  pushed: false,
-};
 
 const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
   autoUpdateEnabled: false,
@@ -214,7 +193,6 @@ export default function App() {
   const [activePage, setActivePage] = useState<string>("home");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [rechecking, setRechecking] = useState(false);
-  const [demo, setDemo] = useState<FrameDemo>(START_DEMO);
   const [catalogueStatus, setCatalogueStatus] = useState<CatalogueStatus | null>(null);
   const [downloadCounts, setDownloadCounts] = useState<DownloadCountsRecord>({});
   const [refreshingCatalogue, setRefreshingCatalogue] = useState(false);
@@ -495,7 +473,6 @@ export default function App() {
   // Periodically refresh the signed catalogue in the background (~1 minute) and when the
   // window regains focus so new notices, news posts, and listing updates show up live.
   useEffect(() => {
-    if (activePage === "parts") return;
     let cancelled = false;
     let lastCheckedAt = Date.now();
 
@@ -1790,9 +1767,6 @@ export default function App() {
       { id: "browse", name: "Browse", icon: Compass },
       { id: "reports", name: "Reports", icon: MessageSquare },
     ];
-    if (import.meta.env.DEV) {
-      base.push({ id: "parts", name: "Parts", icon: SlidersHorizontal });
-    }
     return base;
   }, [waitingUpdateCount]);
 
@@ -2518,33 +2492,31 @@ export default function App() {
   }
   const readyGame = snapshot.game;
 
-  const isParts = activePage === "parts" && PartsPage !== null;
   // A page for a mod Redline does not know is asked for as `local:<id>`: the id inside a file
   // may be any listing's id, so it must not open that listing's page. Once the file's hash is
   // known and matches a listing, the same name simply means the listing.
   const localModId = openListingId ? parseLocalOpenId(openListingId) : null;
   const unknownOpenMod =
-    !isParts && localModId !== null
+    localModId !== null
       ? (installedItems.find((item) => item.id === localModId && item.listingId === null) ?? null)
       : null;
   const resolvedOpenId = localModId ?? openListingId;
   const matchedCatalogueListing =
-    !isParts && resolvedOpenId && !unknownOpenMod && loadedCatalogue
+    resolvedOpenId && !unknownOpenMod && loadedCatalogue
       ? (loadedCatalogue.listings.find((item) => item.id === resolvedOpenId) ?? null)
       : null;
-  const matchedLocalMod = isParts
-    ? null
-    : (unknownOpenMod ??
-      (resolvedOpenId && !matchedCatalogueListing
-        ? (installedById.get(resolvedOpenId) ?? null)
-        : null));
+  const matchedLocalMod =
+    unknownOpenMod ??
+    (resolvedOpenId && !matchedCatalogueListing
+      ? (installedById.get(resolvedOpenId) ?? null)
+      : null);
   const openListing =
     matchedCatalogueListing ??
     (matchedLocalMod ? createLocalListingFallback(matchedLocalMod) : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
   const openNewsPost =
-    !isParts && openNewsId && loadedCatalogue
+    openNewsId && loadedCatalogue
       ? (loadedCatalogue.news.find((post) => post.id === openNewsId) ?? null)
       : null;
 
@@ -2630,14 +2602,8 @@ export default function App() {
   const requiredUpdate =
     launcherUpdate?.state === "available" && launcherUpdate.required ? launcherUpdate : null;
 
-  // The parts page shows one sample notice; the real window shows the whole list.
-  const notice =
-    isParts && demo.notice !== "none"
-      ? { level: demo.notice, message: NOTICE_SAMPLES[demo.notice] }
-      : null;
-
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
-  const playReady = isParts ? demo.playReady : readyGame.source === "steam";
+  const playReady = readyGame.source === "steam";
 
   // Pre-blurred dimmed backdrop for Mod pages and News posts (matching Mod pages).
   const modBackdrop =
@@ -2672,7 +2638,7 @@ export default function App() {
   }
 
   function handlePlay() {
-    if (isParts || !playReady) return;
+    if (!playReady) return;
     setStopGameFailed(false);
     void bridge.mods
       .launchGame()
@@ -2685,10 +2651,6 @@ export default function App() {
   }
 
   function handleStopGame() {
-    if (isParts) {
-      setDemo((current) => ({ ...current, playRunning: false }));
-      return;
-    }
     if (stoppingGame) return;
     setStoppingGame(true);
     setStopGameFailed(false);
@@ -2709,12 +2671,7 @@ export default function App() {
   }
 
   const pushedContent =
-    isParts && demo.pushed && PushedPage ? (
-      // Its own boundary: a page that is still loading must not blank the window.
-      <Suspense fallback={null}>
-        <PushedPage onBack={() => setDemo((current) => ({ ...current, pushed: false }))} />
-      </Suspense>
-    ) : supportOpen ? (
+    supportOpen ? (
       <SupportFormPage
         queuedRequests={queuedSupport}
         flushingOutbox={flushingOutbox}
@@ -2890,29 +2847,24 @@ export default function App() {
           setSettingsOpen(true);
           void refreshCache();
         }}
-        notice={notice}
-        notices={isParts ? undefined : frameNotices}
+        notices={frameNotices}
         onDismissNotice={handleDismissNotice}
-        offline={isParts ? demo.offline : isOfflineIndicator}
-        offlineText={isParts ? undefined : offlineHoverText}
+        offline={isOfflineIndicator}
+        offlineText={offlineHoverText}
         play={{
           ready: playReady,
-          running: isParts ? demo.playRunning : Boolean(modsSnapshot?.gameRunning),
-          stopping: isParts ? false : stoppingGame,
-          stopFailed: isParts ? false : stopGameFailed,
-          warning: isParts ? demo.playWarning : playWarning,
+          running: Boolean(modsSnapshot?.gameRunning),
+          stopping: stoppingGame,
+          stopFailed: stopGameFailed,
+          warning: playWarning,
           onPlay: handlePlay,
           onStop: handleStopGame,
         }}
-        glass={isParts ? demo.glass : settings.glassEnabled}
+        glass={settings.glassEnabled}
         backdrop={modBackdrop}
         pushed={pushedContent}
       >
-        {isParts && PartsPage ? (
-          <Suspense fallback={null}>
-            <PartsPage demo={demo} onDemoChange={setDemo} />
-          </Suspense>
-        ) : activePage === "home" ? (
+        {activePage === "home" ? (
           <HomePage
             catalogueStatus={catalogueStatus}
             installedEntries={installedEntries}
