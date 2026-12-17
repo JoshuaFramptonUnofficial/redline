@@ -525,6 +525,39 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     expect([empty.tools, empty.overlays]).toEqual([[], []]);
   });
 
+  it("records the ZIP hash of an installed overlay and a fingerprint, not a ZIP hash, for a linked one", async () => {
+    const payload = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-13T12:00:00Z",
+      number: 1,
+      status: [],
+      news: [],
+      builds: [],
+      listings: [
+        listing("an-overlay", "overlay", { bundleSha256: "c".repeat(64) }),
+        listing("with-signature", "overlay", { signaturePaths: ["version.dll"] }),
+      ],
+    };
+    const bridge = createMockBridge(async () => ({ payload, signature: "ed25519:abc" }));
+    await bridge.mods.installOverlay("an-overlay", null, "scan", false);
+    await bridge.mods.adoptDetectedOverlay("with-signature");
+    const overlays = (await bridge.mods.list()).overlays;
+    expect(overlays.find((item) => item.id === "an-overlay")?.sha256).toBe("c".repeat(64));
+    const linked = overlays.find((item) => item.id === "with-signature");
+    expect(linked?.version).toBe("unknown");
+    expect(linked?.sha256).not.toBe("c".repeat(64));
+  });
+
+  it("answers the changed-files check for an installed overlay only, and accepts the automatic flag", async () => {
+    const bridge = bridgeWithExtras();
+    await expect(bridge.mods.overlayModifiedFiles("an-overlay")).rejects.toBeTruthy();
+    const auto = await bridge.mods.installOverlay("an-overlay", null, "scan", false, false, true);
+    expect(auto.outcome).toBe("installed");
+    expect(await bridge.mods.overlayModifiedFiles("an-overlay")).toEqual([]);
+    const removed = await bridge.mods.removeOverlay("an-overlay");
+    expect(removed).toMatchObject({ outcome: "ok", keptFiles: [] });
+  });
+
   it("finds a signed overlay in the game folder, links it, then no longer reports it", async () => {
     const payload = {
       schemaVersion: 1,

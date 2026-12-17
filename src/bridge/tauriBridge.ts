@@ -129,17 +129,20 @@ export const tauriBridge: Bridge = {
     openTool: (toolId) => invoke<void>("open_tool", { toolId }),
     openToolFolder: (toolId) => invoke<void>("open_tool_folder", { toolId }),
     removeTool: (toolId) => invoke<ModActionResult>("remove_tool", { toolId }),
-    installOverlay: (overlayId, version, defenderChoice, enableAfter, ignoreLowSpace) =>
+    installOverlay: (overlayId, version, defenderChoice, enableAfter, ignoreLowSpace, automatic) =>
       invoke<InstallModResult>("install_overlay", {
         overlayId,
         version,
         defenderChoice,
         enableAfter,
         ignoreLowSpace: ignoreLowSpace ?? null,
+        automatic: automatic ?? null,
       }),
     setOverlayEnabled: (overlayId, enabled) =>
       invoke<OverlayActionResult>("set_overlay_enabled", { overlayId, enabled }),
-    removeOverlay: (overlayId) => invoke<ModActionResult>("remove_overlay", { overlayId }),
+    removeOverlay: (overlayId) => invoke<OverlayActionResult>("remove_overlay", { overlayId }),
+    overlayModifiedFiles: (overlayId) =>
+      invoke<string[]>("overlay_modified_files", { overlayId }),
     openOverlayFolder: () => invoke<void>("open_overlay_folder"),
     // Nothing found, or no way to look, is the same quiet answer: the section just stays hidden.
     detectGameFolderOverlays: () =>

@@ -38,7 +38,8 @@ use super::defender::DefenderExclusionResult;
 use super::defender::DefenderOutcome;
 use super::hashing;
 use super::is_scanned_clean;
-use super::overlays::install_overlay_from_verified_zip;
+use super::overlays::OverlayKeptFile;
+use super::overlays::install_overlay_update;
 use super::profile::apply_set_enabled;
 use super::profile::read_profile;
 use super::profile::write_profile;
@@ -123,6 +124,16 @@ pub enum InstallPipelineOutcome {
         uac_cancelled: bool,
     },
     Failed(String),
+}
+
+/// What an overlay install or update adds to [`InstallPipelineOutcome`].
+#[derive(Debug, Default)]
+pub struct OverlayInstallExtras {
+    /// Files the player had changed and what happened to each.
+    pub kept_files: Vec<OverlayKeptFile>,
+    /// An automatic update was left for the player: a changed file would have been moved aside.
+    /// Nothing was changed.
+    pub waiting_for_player: bool,
 }
 
 /// Type alias for an injectable Defender scanner function.
@@ -1792,6 +1803,11 @@ where
 /// Downloads, verifies, applies the player's Defender choice (Scan anyway or
 /// elevated Add exception on `<GameFolder>`), and unpacks a manifest-tracked
 /// game-folder overlay into `%LOCALAPPDATA%\Redline\Overlays\<id>\` (PLAN-11 D6).
+///
+/// `automatic` is the background update: it never asks (a scan, or no scan when the overlay
+/// was installed with an exception, and never the administrator prompt), never runs while the
+/// game runs, and leaves the update for the player when a file they changed would be moved
+/// aside (`extras.waiting_for_player`). `extras` also carries the player's files that were kept.
 #[allow(clippy::too_many_arguments)]
 pub async fn install_overlay_into_dirs<F, G>(
     overlays_root: &Path,
@@ -1810,6 +1826,8 @@ pub async fn install_overlay_into_dirs<F, G>(
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
     defender_excluder: DefenderExcluderFn,
+    automatic: bool,
+    extras: &mut OverlayInstallExtras,
     mut on_progress: F,
 ) -> InstallPipelineOutcome
 where
@@ -1821,6 +1839,9 @@ where
     }
     if !is_valid_mod_id(overlay_id) {
         return InstallPipelineOutcome::Failed("Invalid overlay id.".to_string());
+    }
+    if automatic && is_game_running() {
+        return InstallPipelineOutcome::GameRunning;
     }
     if !is_catalogue_within_30_days(&catalogue.generated_at, now_unix_secs) {
         return InstallPipelineOutcome::Failed(STALE_CATALOGUE_MESSAGE.to_string());
@@ -1857,6 +1878,18 @@ where
     if (was_enabled || enable_after) && is_game_running() {
         return InstallPipelineOutcome::GameRunning;
     }
+    // A background update asks nothing: it scans, unless the overlay was installed with an
+    // exception on the game folder, which is still there.
+    let already_excluded = automatic
+        && saved
+            .installed_overlays
+            .get(overlay_id)
+            .is_some_and(|rec| rec.excluded_defender);
+    let defender_action = if automatic {
+        DefenderAction::ScanAnyway
+    } else {
+        defender_action
+    };
 
     let version = match select_version_for_tool_or_overlay(
         listing,
@@ -1909,33 +1942,37 @@ where
         }
     }
 
-    let excluded_defender = match defender_action {
-        DefenderAction::AddException => {
-            let target_dir = game_folder.to_path_buf();
-            let excluder = Arc::clone(&defender_excluder);
-            let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
-                Ok(outcome) => outcome,
-                Err(_) => DefenderExclusionResult::Failed {
-                    reason: "Could not start the Windows Defender exclusion step.".to_string(),
-                },
-            };
-            match res {
-                DefenderExclusionResult::Added => true,
-                DefenderExclusionResult::Cancelled => {
-                    return InstallPipelineOutcome::DefenderCancelled {
-                        reason: UAC_CANCELLED_MESSAGE.to_string(),
-                        uac_cancelled: true,
-                    };
-                }
-                DefenderExclusionResult::Failed { reason } => {
-                    return InstallPipelineOutcome::DefenderCancelled {
-                        reason,
-                        uac_cancelled: false,
-                    };
+    let excluded_defender = if already_excluded {
+        true
+    } else {
+        match defender_action {
+            DefenderAction::AddException => {
+                let target_dir = game_folder.to_path_buf();
+                let excluder = Arc::clone(&defender_excluder);
+                let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => DefenderExclusionResult::Failed {
+                        reason: "Could not start the Windows Defender exclusion step.".to_string(),
+                    },
+                };
+                match res {
+                    DefenderExclusionResult::Added => true,
+                    DefenderExclusionResult::Cancelled => {
+                        return InstallPipelineOutcome::DefenderCancelled {
+                            reason: UAC_CANCELLED_MESSAGE.to_string(),
+                            uac_cancelled: true,
+                        };
+                    }
+                    DefenderExclusionResult::Failed { reason } => {
+                        return InstallPipelineOutcome::DefenderCancelled {
+                            reason,
+                            uac_cancelled: false,
+                        };
+                    }
                 }
             }
+            DefenderAction::ScanAnyway => false,
         }
-        DefenderAction::ScanAnyway => false,
     };
 
     let nonce = next_nonce();
@@ -1960,6 +1997,7 @@ where
     };
 
     let (scanned, defender_notice) = match defender_action {
+        _ if already_excluded => (false, None),
         DefenderAction::ScanAnyway => {
             on_progress(InstallProgressEvent {
                 mod_id: overlay_id.to_string(),
@@ -2010,7 +2048,7 @@ where
     let running_now = is_game_running();
 
     let extract_result = tokio::task::spawn_blocking(move || {
-        install_overlay_from_verified_zip(
+        install_overlay_update(
             &overlays_root_owned,
             Some(&game_folder_owned),
             &state_dir_owned,
@@ -2024,15 +2062,22 @@ where
             excluded_defender,
             enable_after,
             running_now,
+            automatic,
         )
     })
     .await;
 
     match extract_result {
-        Ok(Ok(_record)) => InstallPipelineOutcome::Installed {
-            scanned,
-            defender_notice,
-        },
+        Ok(Ok(report)) => {
+            extras.kept_files = report.kept;
+            if report.waiting_for_player {
+                extras.waiting_for_player = true;
+            }
+            InstallPipelineOutcome::Installed {
+                scanned,
+                defender_notice,
+            }
+        }
         Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
         Err(_) => InstallPipelineOutcome::Failed("Could not unpack overlay archive.".to_string()),
     }

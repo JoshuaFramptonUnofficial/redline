@@ -93,6 +93,7 @@ describe("mergeInstalledItems", () => {
       {
         id: "reshade",
         version: "6.9.0",
+        sha256: "b".repeat(64),
         sizeBytes: 20,
         enabled: false,
         scanned: false,
@@ -112,6 +113,11 @@ describe("mergeInstalledItems", () => {
     const lookup = presenceFrom(new Map(merged.map((item) => [item.id, item] as const)));
     expect(lookup("reshade")).toEqual({ installed: true, enabled: false });
     expect(lookup("nope")).toEqual({ installed: false, enabled: false });
+  });
+
+  it("carries an overlay's ZIP hash on its item, for the update check", () => {
+    const merged = mergeInstalledItems(snapshot, [reshade]);
+    expect(merged.find((item) => item.id === "reshade")?.sha256).toBe("b".repeat(64));
   });
 
   it("is empty before the first snapshot", () => {

@@ -7,11 +7,13 @@ export {
   filterInstalledMods,
   findAffectedInstalledPacks,
   findPartsToSwitchOffWithDisplaced,
+  hasAutoUpdateMenu,
   hasEnabledMarkedMod,
   isPackInstalled,
   LOCAL_MOD_PICTURE,
   localOpenId,
   parseLocalOpenId,
+  pickOverlayAutoUpdates,
   resolveAutoUpdate,
   resolveInstalledUpdate,
   resolveInstalledVersionMarks,
@@ -25,6 +27,8 @@ export {
   type InstalledModEntry,
   type InstalledUpdateStatus,
   type InstalledVersionMarks,
+  type InstalledVersionRef,
+  type OverlayAutoUpdatePick,
   type PackInstalledState,
 } from "./my-mods-logic";
 export { MyModsPage, type MyModsPageProps, type MyModsSnapshot } from "./my-mods-page";

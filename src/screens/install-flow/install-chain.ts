@@ -168,6 +168,8 @@ export function mergeInstalledItems(
       enabled: overlay.enabled,
       scanned: overlay.scanned,
       sizeBytes: overlay.sizeBytes,
+      // The hash of the ZIP it was installed from: updates compare it with the catalogue's.
+      sha256: overlay.sha256,
       isFolder: true,
       listingId: overlay.id,
       matchedVersion: overlay.version,

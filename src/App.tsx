@@ -50,6 +50,8 @@ import {
   buildInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
+  describeKeptFiles,
+  keptFilesOf,
   linkedItemsById,
   mergeInstalledItems,
   planHasWork,
@@ -68,10 +70,12 @@ import {
   createLocalListingFallback,
   findAffectedInstalledPacks,
   findPartsToSwitchOffWithDisplaced,
+  hasAutoUpdateMenu,
   hasEnabledMarkedMod,
   localOpenId,
   MyModsPage,
   parseLocalOpenId,
+  pickOverlayAutoUpdates,
   resolveAutoUpdate,
   resolveInstalledUpdate,
   resolvePackInstalledState,
@@ -168,6 +172,16 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
   const next = { ...record };
   delete next[key];
   return next;
+}
+
+/** Adds a sentence to a listing's notice, after what is already there (one notice per page). */
+function withNotice(
+  notices: Record<string, string>,
+  key: string,
+  text: string | null,
+): Record<string, string> {
+  if (!text) return notices;
+  return { ...notices, [key]: notices[key] ? `${notices[key]} ${text}` : text };
 }
 
 function needsFirstRun(snapshot: SetupSnapshot): boolean {
@@ -591,6 +605,7 @@ export default function App() {
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
+          result.outcome === "waitingForPlayer" ||
           result.outcome === "defenderCancelled"
         ) {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
@@ -678,6 +693,7 @@ export default function App() {
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
+          result.outcome === "waitingForPlayer" ||
           result.outcome === "defenderCancelled"
         ) {
           setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
@@ -718,6 +734,45 @@ export default function App() {
           }
           return next;
         });
+      }
+    },
+    [refreshCache],
+  );
+
+  // The background update of an overlay: the same install as the Update button, but it never asks
+  // (Rust scans, or trusts the exception the overlay was installed with) and it gives way to a file
+  // the player changed: the answer is `waitingForPlayer` and the page keeps its Update button.
+  const executeAutoOverlayUpdate = useCallback(
+    async (overlayId: string, version: string): Promise<void> => {
+      setInstallErrors((prev) => withoutKey(prev, overlayId));
+      setInstallingMap((prev) => ({
+        ...prev,
+        [overlayId]: { modId: overlayId, stage: "downloading", percent: 0 },
+      }));
+      try {
+        const result = await bridge.mods.installOverlay(
+          overlayId,
+          version,
+          "scan",
+          false,
+          false,
+          true,
+        );
+        setModsSnapshot(result.snapshot);
+        if (result.outcome === "installed") {
+          setDefenderNotices((prev) =>
+            withNotice(prev, overlayId, describeKeptFiles(keptFilesOf(result))),
+          );
+          void refreshCache();
+        } else if (result.outcome === "failed" || result.outcome === "conflict") {
+          setInstallErrors((prev) => ({ ...prev, [overlayId]: result.reason }));
+        }
+        // Waiting for the player, the game running, a stopped download or low disk space: nothing
+        // is shown and nothing is asked. The update stays on offer.
+      } catch {
+        // Same: the Update button is still there.
+      } finally {
+        setInstallingMap((prev) => withoutKey(prev, overlayId));
       }
     },
     [refreshCache],
@@ -811,9 +866,13 @@ export default function App() {
             const enabled = await bridge.mods.setEnabled(step.listingId, true);
             setModsSnapshot(enabled.snapshot);
           }
+          if (step.listingId === mainId) {
+            const keptNotice = describeKeptFiles(keptFilesOf(result));
+            setDefenderNotices((prev) => withNotice(prev, mainId, keptNotice));
+          }
           if (result.defenderNotice && step.listingId === mainId) {
             const notice = result.defenderNotice;
-            setDefenderNotices((prev) => ({ ...prev, [mainId]: notice }));
+            setDefenderNotices((prev) => withNotice(prev, mainId, notice));
           }
           remaining.shift();
         }
@@ -897,10 +956,10 @@ export default function App() {
         return next;
       });
       setDefenderNotices((prev) => {
-        if (!(modId in prev)) return prev;
-        const next = { ...prev };
-        delete next[modId];
-        return next;
+        const cleared = withoutKey(prev, modId);
+        return extraKind === "overlay"
+          ? withNotice(cleared, modId, describeKeptFiles(keptFilesOf(result)))
+          : cleared;
       });
       if (
         isLocalOnly &&
@@ -1375,7 +1434,7 @@ export default function App() {
       }
 
       const updateStatus = resolveInstalledUpdate(
-        item.version,
+        item,
         listing,
         readyGameBuild,
         allListings,
@@ -1416,6 +1475,22 @@ export default function App() {
     for (const [packId, partIds] of viaPack) {
       void executeInstallPack(packId, partIds, defenderPref.enabled);
     }
+
+    // Overlays follow the same setting, with their own rules (see `pickOverlayAutoUpdates`): never
+    // while the game runs or starts, never a tool, never one Redline only linked.
+    for (const pick of pickOverlayAutoUpdates({
+      items: installedItems,
+      listings: allListings,
+      prefs: updatePrefs,
+      gameBuild: readyGameBuild,
+      gameRunning: modsSnapshot.gameRunning,
+      launching: launchPolling,
+      installing: installingMap,
+      attempted: autoUpdatedAttemptedRef.current,
+    })) {
+      autoUpdatedAttemptedRef.current.add(pick.attemptKey);
+      void executeAutoOverlayUpdate(pick.listingId, pick.version);
+    }
   }, [
     modsSnapshot,
     installedItems,
@@ -1429,8 +1504,10 @@ export default function App() {
     updatePrefs,
     installingMap,
     defenderPref.enabled,
+    launchPolling,
     executeInstall,
     executeInstallPack,
+    executeAutoOverlayUpdate,
   ]);
 
   useEffect(() => {
@@ -1851,6 +1928,11 @@ export default function App() {
           return next;
         });
         if (enabled && !isOverlay) await switchOffDisplacedParts(before, result, [id]);
+        // Switching an overlay off saves the player's changed files for the next switch-on.
+        const keptNotice = isOverlay && !enabled ? describeKeptFiles(keptFilesOf(result)) : null;
+        if (keptNotice) {
+          setDefenderNotices((prev) => withNotice(withoutKey(prev, id), id, keptNotice));
+        }
       }
       return result;
     },
@@ -2556,7 +2638,7 @@ export default function App() {
     const updateStatus = openListingIsLocalOnly
       ? { updateWaiting: false, recommendedVersion: null }
       : resolveInstalledUpdate(
-          diskMod.version,
+          diskMod,
           openListing,
           readyGame.build,
           allListings,
@@ -2594,7 +2676,7 @@ export default function App() {
     if (openListing.kind === "pack") return "pack-update";
     const diskMod = installedById.get(openListing.id);
     if (!diskMod) return null;
-    return resolveInstalledUpdate(diskMod.version, openListing, readyGame.build, allListings)
+    return resolveInstalledUpdate(diskMod, openListing, readyGame.build, allListings)
       .recommendedVersion;
   })();
 
@@ -2825,12 +2907,12 @@ export default function App() {
         videoInApp={settings.videoInApp}
         loadVideoEmbedId={() => bridge.video.embedId(openListing.id)}
         autoUpdateMode={
-          openListingIsLocalOnly || (openListing.kind !== "mod" && openListing.kind !== "pack")
+          openListingIsLocalOnly || !hasAutoUpdateMenu(openListing.kind)
             ? undefined
             : resolveAutoUpdateMode(updatePrefs, openListing.id)
         }
         onChangeAutoUpdateMode={
-          openListingIsLocalOnly || (openListing.kind !== "mod" && openListing.kind !== "pack")
+          openListingIsLocalOnly || !hasAutoUpdateMenu(openListing.kind)
             ? undefined
             : (mode) => handleChangeModAutoUpdateMode(openListing.id, mode)
         }

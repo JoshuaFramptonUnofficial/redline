@@ -635,6 +635,7 @@ pub fn adopt_detected_overlay(
             rel_path: rel.clone(),
             sha256,
             size_bytes,
+            original_sha256: None,
         });
     }
 

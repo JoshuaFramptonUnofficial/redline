@@ -190,7 +190,7 @@ export function BrowsePage({
     const activeInstall = installing?.[listing.id];
     const updateStatus = installed
       ? resolveInstalledUpdate(
-          installed.version,
+          installed,
           listing,
           gameBuild,
           allListings,

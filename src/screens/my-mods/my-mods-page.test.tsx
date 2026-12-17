@@ -100,6 +100,7 @@ describe("My Mods: found in your game folder", () => {
           {
             id: "slythixx.melonloader",
             version: "unknown",
+            sha256: "0".repeat(64),
             sizeBytes: 1,
             enabled: true,
             scanned: false,

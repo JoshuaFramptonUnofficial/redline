@@ -232,7 +232,7 @@ export function SettingsSheet({
         <Group title="Updates">
           <Row
             title="Auto-update mods"
-            detail="Applies while the game is closed. Marked updates are skipped."
+            detail="Mods and overlays update while the game is closed. Marked updates are skipped."
           >
             <Switch
               checked={updatePrefs.autoUpdateEnabled}

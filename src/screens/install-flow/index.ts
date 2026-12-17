@@ -13,3 +13,4 @@ export {
   type ChainStep,
   type InstallChain,
 } from "./install-chain";
+export { describeKeptFiles, keptFilesOf } from "./kept-files";

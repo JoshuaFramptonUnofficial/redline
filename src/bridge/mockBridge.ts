@@ -220,6 +220,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
         overlays.set(listingId, {
           id: listingId,
           version: chosen.version,
+          sha256: chosen.bundleSha256,
           sizeBytes: chosen.sizeBytes,
           enabled: previous ? previous.enabled : enableAfter,
           scanned,
@@ -543,10 +544,16 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       return { outcome: "ok", snapshot: snapshot() };
     },
 
-    async removeOverlay(overlayId: string): Promise<ModActionResult> {
+    async removeOverlay(overlayId: string): Promise<OverlayActionResult> {
       if (gameRunning) return { outcome: "gameRunning", snapshot: snapshot() };
       overlays.delete(overlayId);
-      return { outcome: "ok", snapshot: snapshot() };
+      return { outcome: "ok", snapshot: snapshot(), keptFiles: [] };
+    },
+
+    // The stand-in never has a file the player changed.
+    async overlayModifiedFiles(overlayId: string): Promise<string[]> {
+      if (!overlays.has(overlayId)) throw "That overlay is not installed.";
+      return [];
     },
 
     async openOverlayFolder(): Promise<void> {},
@@ -570,6 +577,8 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       overlays.set(listingId, {
         id: listingId,
         version: "unknown",
+        // A fingerprint of the files, never a ZIP hash (as in Rust).
+        sha256: "0".repeat(64),
         sizeBytes: 0,
         enabled: true,
         scanned: false,

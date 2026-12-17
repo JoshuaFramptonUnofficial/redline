@@ -304,6 +304,8 @@ pub enum InstallModResult {
         snapshot: InstalledModsSnapshot,
         scanned: bool,
         defender_notice: Option<String>,
+        /// Overlays only: the player's own files an update kept or saved aside. Empty otherwise.
+        kept_files: Vec<overlays::OverlayKeptFile>,
     },
     GameRunning {
         snapshot: InstalledModsSnapshot,
@@ -332,6 +334,12 @@ pub enum InstallModResult {
         reason: String,
         snapshot: InstalledModsSnapshot,
     },
+    /// Overlays only, background updates: a file the player changed would have to be moved
+    /// aside, so nothing was changed and the update waits for the player.
+    WaitingForPlayer {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
     Failed {
         reason: String,
         snapshot: InstalledModsSnapshot,
@@ -344,6 +352,9 @@ pub enum InstallModResult {
 pub enum OverlayActionResult {
     Ok {
         snapshot: InstalledModsSnapshot,
+        /// The player's own files that were saved or kept (switch off, remove). Usually empty.
+        #[serde(rename = "keptFiles")]
+        kept_files: Vec<overlays::OverlayKeptFile>,
     },
     GameRunning {
         snapshot: InstalledModsSnapshot,
@@ -952,15 +963,19 @@ pub fn set_overlay_enabled_in_dirs(
 
     let outcome = if enabled {
         overlays::enable_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false)
+            .map(|outcome| (outcome, Vec::new()))
     } else {
-        overlays::disable_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false)
+        overlays::disable_overlay_reporting(overlays_root, game_dir, state_dir, overlay_id, false)
     };
 
     let refreshed = state::load_state(state_dir);
     let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
     match outcome {
-        Ok(overlays::OverlayOpOutcome::Done) => Ok(OverlayActionResult::Ok { snapshot }),
-        Ok(overlays::OverlayOpOutcome::GameRunning) => {
+        Ok((overlays::OverlayOpOutcome::Done, kept_files)) => Ok(OverlayActionResult::Ok {
+            snapshot,
+            kept_files,
+        }),
+        Ok((overlays::OverlayOpOutcome::GameRunning, _)) => {
             Ok(OverlayActionResult::GameRunning { snapshot })
         }
         Err(reason) if overlays::is_overlay_conflict_error(&reason) => {
@@ -1008,7 +1023,10 @@ pub fn adopt_detected_overlay_in_dirs(
     let refreshed = state::load_state(state_dir);
     let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
     match outcome {
-        Ok(overlays::OverlayOpOutcome::Done) => Ok(OverlayActionResult::Ok { snapshot }),
+        Ok(overlays::OverlayOpOutcome::Done) => Ok(OverlayActionResult::Ok {
+            snapshot,
+            kept_files: Vec::new(),
+        }),
         Ok(overlays::OverlayOpOutcome::GameRunning) => {
             Ok(OverlayActionResult::GameRunning { snapshot })
         }
@@ -1020,34 +1038,38 @@ pub fn adopt_detected_overlay_in_dirs(
 }
 
 /// Removes an overlay: takes its files out of `<GameFolder>` (restoring any backups and
-/// pruning folders it created), then deletes its storage folder and state record.
+/// pruning folders it created), then deletes its storage folder and state record. A file the
+/// player changed is kept in `Overlays\_kept\<id>` and listed in the result.
 pub fn remove_overlay_in_dirs(
     data_dir: &Path,
     overlays_root: &Path,
     state_dir: &Path,
     overlay_id: &str,
     game_running: bool,
-) -> Result<ModActionResult, String> {
+) -> Result<OverlayActionResult, String> {
     if !is_valid_mod_id(overlay_id) {
         return Err("Invalid overlay id.".to_string());
     }
     let saved = state::load_state(state_dir);
     if game_running {
         let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
-        return Ok(ModActionResult::GameRunning { snapshot });
+        return Ok(OverlayActionResult::GameRunning { snapshot });
     }
     let game_dir = saved.game_folder.as_deref().map(Path::new);
     let outcome =
-        overlays::remove_overlay_in_dirs(overlays_root, game_dir, state_dir, overlay_id, false);
+        overlays::remove_overlay_reporting(overlays_root, game_dir, state_dir, overlay_id, false);
 
     let refreshed = state::load_state(state_dir);
     let snapshot = build_installed_snapshot(data_dir, &refreshed, false)?;
     match outcome {
-        Ok(overlays::OverlayOpOutcome::Done) => Ok(ModActionResult::Ok { snapshot }),
-        Ok(overlays::OverlayOpOutcome::GameRunning) => {
-            Ok(ModActionResult::GameRunning { snapshot })
+        Ok((overlays::OverlayOpOutcome::Done, kept_files)) => Ok(OverlayActionResult::Ok {
+            snapshot,
+            kept_files,
+        }),
+        Ok((overlays::OverlayOpOutcome::GameRunning, _)) => {
+            Ok(OverlayActionResult::GameRunning { snapshot })
         }
-        Err(reason) => Ok(ModActionResult::Error { reason, snapshot }),
+        Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
     }
 }
 

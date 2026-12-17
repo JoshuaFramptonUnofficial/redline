@@ -16,11 +16,14 @@ import {
   filterInstalledMods,
   findAffectedInstalledPacks,
   findPartsToSwitchOffWithDisplaced,
+  hasAutoUpdateMenu,
   hasEnabledMarkedMod,
+  isAdoptedOverlayVersion,
   isPackInstalled,
   LOCAL_MOD_PICTURE,
   localOpenId,
   parseLocalOpenId,
+  pickOverlayAutoUpdates,
   resolveAutoUpdate,
   resolveInstalledUpdate,
   resolvePackInstalledState,
@@ -1342,5 +1345,184 @@ describe("findPartsToSwitchOffWithDisplaced", () => {
     expect(
       findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["b.skin"], listings }),
     ).toEqual([]);
+  });
+});
+
+describe("resolveInstalledUpdate for overlays", () => {
+  const HASH_A = "a".repeat(64);
+  const HASH_B = "b".repeat(64);
+  const overlay = (...versions: Partial<CatalogueVersion>[]) =>
+    makeListing({
+      id: "crow.reshade",
+      kind: "overlay",
+      versions: versions.map((version) => makeVersion(version)),
+    });
+
+  it("offers an update when the version string is the same but the file hash differs", () => {
+    const listing = overlay({ version: "1.3.0", bundleSha256: HASH_B });
+    const status = resolveInstalledUpdate({ version: "1.3.0", sha256: HASH_A }, listing, 27181);
+    expect(status).toEqual({ updateWaiting: true, recommendedVersion: "1.3.0" });
+  });
+
+  it("offers nothing when version and hash both match, whatever the letter case", () => {
+    const listing = overlay({ version: "1.3.0", bundleSha256: HASH_A.toUpperCase() });
+    expect(
+      resolveInstalledUpdate({ version: "1.3.0", sha256: HASH_A }, listing, 27181).updateWaiting,
+    ).toBe(false);
+  });
+
+  it("compares by version alone when the installed copy has no usable ZIP hash", () => {
+    const listing = overlay({ version: "1.3.0", bundleSha256: HASH_B });
+    for (const sha256 of [undefined, null, "", "not-a-hash"]) {
+      expect(
+        resolveInstalledUpdate({ version: "1.3.0", sha256 }, listing, 27181).updateWaiting,
+      ).toBe(false);
+    }
+    // A string alone is a version alone, as for a mod.
+    expect(resolveInstalledUpdate("1.3.0", listing, 27181).updateWaiting).toBe(false);
+    expect(resolveInstalledUpdate("1.2.0", listing, 27181).updateWaiting).toBe(true);
+  });
+
+  it("still updates by version when the version is newer, hash or no hash", () => {
+    const listing = overlay(
+      { version: "1.3.0", date: "2026-12-01" },
+      { version: "1.4.0", date: "2026-12-05", bundleSha256: HASH_B },
+    );
+    const status = resolveInstalledUpdate({ version: "1.3.0", sha256: HASH_A }, listing, 27181);
+    expect(status).toEqual({ updateWaiting: true, recommendedVersion: "1.4.0" });
+  });
+
+  it("never offers an update to a linked overlay, whatever hashes the catalogue lists", () => {
+    const listing = overlay({ version: "1.3.0", bundleSha256: HASH_B });
+    for (const version of ["unknown", "Unknown", " unknown "]) {
+      expect(isAdoptedOverlayVersion(version)).toBe(true);
+      expect(
+        resolveInstalledUpdate({ version, sha256: HASH_A }, listing, 27181).updateWaiting,
+      ).toBe(false);
+      expect(resolveInstalledUpdate(version, listing, 27181).updateWaiting).toBe(false);
+    }
+    expect(isAdoptedOverlayVersion("1.3.0")).toBe(false);
+  });
+
+  it("does not compare hashes for a mod", () => {
+    const listing = makeListing({ versions: [makeVersion({ version: "1.0.0", bundleSha256: HASH_B })] });
+    expect(
+      resolveInstalledUpdate({ version: "1.0.0", sha256: HASH_A }, listing, 27181).updateWaiting,
+    ).toBe(false);
+  });
+});
+
+describe("pickOverlayAutoUpdates", () => {
+  const HASH_OLD = "a".repeat(64);
+  const HASH_NEW = "b".repeat(64);
+  const on = { autoUpdateEnabled: true, perModOverrides: {} };
+  const off = { autoUpdateEnabled: false, perModOverrides: {} };
+
+  const overlayListing = (overrides: Partial<CatalogueListing> = {}) =>
+    makeListing({
+      id: "crow.reshade",
+      kind: "overlay",
+      versions: [
+        makeVersion({ version: "1.0.0", date: "2026-12-01", bundleSha256: HASH_OLD }),
+        makeVersion({ version: "2.0.0", date: "2026-12-05" }),
+      ],
+      ...overrides,
+    });
+  const overlayItem = (overrides: Partial<InstalledItem> = {}) =>
+    makeInstalled({
+      id: "crow.reshade",
+      slot: "overlay",
+      isFolder: true,
+      version: "1.0.0",
+      sha256: HASH_OLD,
+      enabled: true,
+      ...overrides,
+    });
+  const pick = (
+    overrides: Partial<Parameters<typeof pickOverlayAutoUpdates>[0]> = {},
+  ): ReturnType<typeof pickOverlayAutoUpdates> =>
+    pickOverlayAutoUpdates({
+      items: [overlayItem()],
+      listings: [overlayListing()],
+      prefs: on,
+      gameBuild: 27181,
+      gameRunning: false,
+      launching: false,
+      installing: {},
+      attempted: new Set(),
+      ...overrides,
+    });
+
+  it("picks an overlay with a newer version when auto-update is on", () => {
+    const picks = pick();
+    expect(picks).toHaveLength(1);
+    expect(picks[0]).toMatchObject({ listingId: "crow.reshade", version: "2.0.0" });
+  });
+
+  it("follows the global setting and the page's own choice, as mods do", () => {
+    expect(pick({ prefs: off })).toEqual([]);
+    expect(pick({ prefs: { autoUpdateEnabled: false, perModOverrides: { "crow.reshade": true } } })).toHaveLength(1);
+    expect(pick({ prefs: { autoUpdateEnabled: true, perModOverrides: { "crow.reshade": false } } })).toEqual([]);
+  });
+
+  it("picks the same version with a new file hash", () => {
+    const listing = overlayListing({
+      versions: [makeVersion({ version: "1.0.0", bundleSha256: HASH_NEW })],
+    });
+    const picks = pick({ listings: [listing] });
+    expect(picks).toHaveLength(1);
+    expect(picks[0].version).toBe("1.0.0");
+  });
+
+  it("never runs while the game runs or is being launched, or without a game build", () => {
+    expect(pick({ gameRunning: true })).toEqual([]);
+    expect(pick({ launching: true })).toEqual([]);
+    expect(pick({ gameBuild: null })).toEqual([]);
+  });
+
+  it("leaves a tool, a mod and a linked overlay alone", () => {
+    const tool = makeListing({ id: "crow.tool", kind: "tool", versions: [makeVersion({ version: "2.0.0" })] });
+    const toolItem = makeInstalled({ id: "crow.tool", slot: "tool", isFolder: true, version: "1.0.0" });
+    const mod = makeListing({ id: "crow.mod", kind: "mod", versions: [makeVersion({ version: "2.0.0" })] });
+    const modItem = makeInstalled({ id: "crow.mod", version: "1.0.0" });
+    expect(pick({ items: [toolItem, modItem], listings: [tool, mod] })).toEqual([]);
+
+    const linked = overlayItem({ version: "unknown", sha256: "0".repeat(64) });
+    expect(pick({ items: [linked] })).toEqual([]);
+  });
+
+  it("skips a pack-only overlay, one that is installing, and one nothing recognised", () => {
+    expect(pick({ listings: [overlayListing({ packOnly: true })] })).toEqual([]);
+    expect(pick({ installing: { "crow.reshade": { stage: "downloading" } } })).toEqual([]);
+    expect(pick({ items: [overlayItem({ listingId: null, matchedVersion: null })] })).toEqual([]);
+  });
+
+  it("does not try again what was already attempted, and tries a newer file again", () => {
+    const first = pick();
+    expect(first).toHaveLength(1);
+    expect(pick({ attempted: new Set([first[0].attemptKey]) })).toEqual([]);
+
+    const newerFile = overlayListing({
+      versions: [makeVersion({ version: "2.0.0", bundleSha256: HASH_NEW })],
+    });
+    const again = pick({ listings: [newerFile], attempted: new Set([first[0].attemptKey]) });
+    expect(again).toHaveLength(1);
+    expect(again[0].attemptKey).not.toBe(first[0].attemptKey);
+  });
+
+  it("does not pick an overlay that is already current", () => {
+    const current = overlayListing({
+      versions: [makeVersion({ version: "1.0.0", bundleSha256: HASH_OLD })],
+    });
+    expect(pick({ listings: [current] })).toEqual([]);
+  });
+});
+
+describe("hasAutoUpdateMenu", () => {
+  it("shows the page's auto-update choice for mods, packs and overlays, not for tools", () => {
+    expect(hasAutoUpdateMenu("mod")).toBe(true);
+    expect(hasAutoUpdateMenu("pack")).toBe(true);
+    expect(hasAutoUpdateMenu("overlay")).toBe(true);
+    expect(hasAutoUpdateMenu("tool")).toBe(false);
   });
 });

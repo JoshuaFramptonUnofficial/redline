@@ -154,6 +154,12 @@ export interface InstalledToolInfo {
 export interface InstalledOverlayInfo {
   id: string;
   version: string;
+  /**
+   * SHA-256 (lower-case hex) of the ZIP Redline installed, the same hash the catalogue lists as
+   * that version's `bundleSha256`. An adopted overlay (version "unknown") holds a fingerprint
+   * of its files instead, which is never a ZIP hash.
+   */
+  sha256: string;
   sizeBytes: number;
   enabled: boolean;
   scanned: boolean;
@@ -197,9 +203,28 @@ export type ModActionResult =
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot };
 
-/** Switching an overlay on can also be refused: another enabled overlay owns one of its files. */
+/**
+ * What Redline did with a file of an overlay that the player had changed: kept where it is (an
+ * update whose new version has the same file), saved aside (an update whose file differs, or
+ * that dropped it), saved into Redline's copy for the next switch-on (switch off), or kept in
+ * the Overlays folder (remove).
+ */
+export type KeptFate = "keptInPlace" | "movedAside" | "savedForLater" | "keptCopy";
+
+/** One changed file of an overlay and its fate. `path` is relative to the game folder. */
+export interface OverlayKeptFile {
+  path: string;
+  fate: KeptFate;
+}
+
+/**
+ * Switching an overlay on can also be refused: another enabled overlay owns one of its files.
+ * Switching off or removing lists the player's changed files that were saved or kept.
+ */
 export type OverlayActionResult =
-  | ModActionResult
+  | { outcome: "ok"; snapshot: InstalledModsSnapshot; keptFiles?: OverlayKeptFile[] }
+  | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
+  | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot }
   | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot };
 
 export type InstallModResult =
@@ -209,6 +234,8 @@ export type InstallModResult =
       scanned: boolean;
       /** Non-null when Defender could not run and the mod was installed without a shield. */
       defenderNotice: string | null;
+      /** Overlays only: the player's changed files an update kept or set aside. */
+      keptFiles?: OverlayKeptFile[];
     }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "cancelled"; snapshot: InstalledModsSnapshot }
@@ -220,6 +247,11 @@ export type InstallModResult =
       snapshot: InstalledModsSnapshot;
     }
   | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot }
+  /**
+   * Automatic overlay updates only: a file the player changed would have to be moved aside, so
+   * nothing was changed and the update waits for the player's own Update.
+   */
+  | { outcome: "waitingForPlayer"; reason: string; snapshot: InstalledModsSnapshot }
   /**
    * The elevated Defender exclusion did not complete, so nothing was downloaded.
    * `uacCancelled` is true when the player declined Windows's administrator prompt.
@@ -318,16 +350,25 @@ export interface ModsBridge {
   openTool(toolId: string): Promise<void>;
   openToolFolder(toolId: string): Promise<void>;
   removeTool(toolId: string): Promise<ModActionResult>;
-  /** Overlays install switched off unless `enableAfter` (used for required dependencies). */
+  /**
+   * Overlays install switched off unless `enableAfter` (used for required dependencies). An
+   * update of an overlay that is on keeps its state, and the result lists the player's changed
+   * files it kept or set aside. `automatic` is the background update: it never asks, never runs
+   * while the game does, and answers `waitingForPlayer` instead of moving a changed file aside.
+   */
   installOverlay(
     overlayId: string,
     version: string | null,
     defenderChoice: DefenderChoice,
     enableAfter: boolean,
     ignoreLowSpace?: boolean,
+    automatic?: boolean,
   ): Promise<InstallModResult>;
   setOverlayEnabled(overlayId: string, enabled: boolean): Promise<OverlayActionResult>;
-  removeOverlay(overlayId: string): Promise<ModActionResult>;
+  /** The player's changed files are kept in the Overlays folder and listed in the result. */
+  removeOverlay(overlayId: string): Promise<OverlayActionResult>;
+  /** Files of an installed overlay the player changed (game-folder paths); changes nothing. */
+  overlayModifiedFiles(overlayId: string): Promise<string[]>;
   openOverlayFolder(): Promise<void>;
   /** Looks (read only) for catalogue overlays dropped into the game folder by hand. */
   detectGameFolderOverlays(): Promise<GameFolderDetection>;

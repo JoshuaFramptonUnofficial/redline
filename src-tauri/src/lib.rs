@@ -808,6 +808,7 @@ async fn install_mod(
                 snapshot,
                 scanned,
                 defender_notice,
+                kept_files: Vec::new(),
             })
         }
         mods::installer::InstallPipelineOutcome::GameRunning => {
@@ -963,6 +964,7 @@ async fn install_pack(
                 snapshot,
                 scanned,
                 defender_notice,
+                kept_files: Vec::new(),
             })
         }
         mods::installer::InstallPipelineOutcome::GameRunning => {
@@ -1788,6 +1790,7 @@ fn map_extra_install_outcome(
                 snapshot,
                 scanned,
                 defender_notice,
+                kept_files: Vec::new(),
             }
         }
         Outcome::GameRunning => {
@@ -1996,12 +1999,14 @@ async fn remove_tool(
 /// Defender choice (`"scan"` or `"exception"`, F14). A clash with another enabled overlay
 /// answers `conflict`; the overlay stays installed but off.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn install_overlay(
     overlay_id: String,
     version: Option<String>,
     defender_choice: mods::defender::DefenderAction,
     enable_after: bool,
     ignore_low_space: Option<bool>,
+    automatic: Option<bool>,
     app: tauri::AppHandle,
     mods_runtime: tauri::State<'_, mods::ModsRuntime>,
 ) -> Result<mods::InstallModResult, String> {
@@ -2012,7 +2017,10 @@ async fn install_overlay(
     let data_dir = mods::resolve_default_data_dir()?;
     let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
     let saved = state::load_state(&dir);
-    let action = if saved.installed_overlays.contains_key(&overlay_id) {
+    let automatic = automatic.unwrap_or(false);
+    let action = if automatic {
+        "auto_update_overlay"
+    } else if saved.installed_overlays.contains_key(&overlay_id) {
         "update_overlay"
     } else {
         "install_overlay"
@@ -2038,6 +2046,7 @@ async fn install_overlay(
     let excluder = mods_runtime.defender_excluder();
     let emit_app = app.clone();
 
+    let mut extras = mods::installer::OverlayInstallExtras::default();
     let outcome = mods::installer::install_overlay_into_dirs(
         &overlays_root,
         game_folder.as_deref(),
@@ -2055,6 +2064,8 @@ async fn install_overlay(
         mods::process::is_game_running,
         scanner,
         excluder,
+        automatic,
+        &mut extras,
         move |event| {
             let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
         },
@@ -2067,14 +2078,55 @@ async fn install_overlay(
         &refreshed_state,
         mods::process::is_game_running(),
     )?;
-    Ok(map_extra_install_outcome(
-        &dir,
-        action,
-        "overlay",
-        &overlay_id,
-        outcome,
-        snapshot,
-    ))
+    if extras.waiting_for_player {
+        logging::log_event(
+            &dir,
+            action,
+            &[("overlay", &overlay_id), ("outcome", "waiting_for_player")],
+        );
+        return Ok(mods::InstallModResult::WaitingForPlayer {
+            reason: "You changed a file of this overlay, so the update waits for you.".to_string(),
+            snapshot,
+        });
+    }
+    let result = map_extra_install_outcome(&dir, action, "overlay", &overlay_id, outcome, snapshot);
+    Ok(match result {
+        mods::InstallModResult::Installed {
+            snapshot,
+            scanned,
+            defender_notice,
+            ..
+        } => mods::InstallModResult::Installed {
+            snapshot,
+            scanned,
+            defender_notice,
+            kept_files: extras.kept_files,
+        },
+        other => other,
+    })
+}
+
+/// The managed files of an installed overlay that the player changed (read only). Rust reads
+/// the game folder itself; the interface passes only the id.
+#[tauri::command]
+async fn overlay_modified_files(
+    overlay_id: String,
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    if !catalogue::is_valid_mod_id(&overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let saved = state::load_state(&dir);
+    let Some(folder) = saved.game_folder.as_deref().map(PathBuf::from) else {
+        return Err("Set up your game folder first.".to_string());
+    };
+    tokio::task::spawn_blocking(move || {
+        mods::overlays::overlay_modified_files(&overlays_root, &folder, &dir, &overlay_id)
+    })
+    .await
+    .map_err(|error| format!("Could not check the overlay: {error}"))?
 }
 
 /// Switches an installed overlay on (copies its files into `<GameFolder>`, backing up any
@@ -2144,7 +2196,7 @@ async fn set_overlay_enabled(
 async fn remove_overlay(
     overlay_id: String,
     app: tauri::AppHandle,
-) -> Result<mods::ModActionResult, String> {
+) -> Result<mods::OverlayActionResult, String> {
     if !catalogue::is_valid_mod_id(&overlay_id) {
         return Err("Invalid overlay id.".to_string());
     }
@@ -2166,17 +2218,18 @@ async fn remove_overlay(
     .await
     .map_err(|error| format!("Could not remove the overlay: {error}"))??;
     match &res {
-        mods::ModActionResult::Ok { .. } => logging::log_event(
+        mods::OverlayActionResult::Ok { .. } => logging::log_event(
             &dir,
             "remove_overlay",
             &[("overlay", &overlay_id), ("outcome", "ok")],
         ),
-        mods::ModActionResult::GameRunning { .. } => logging::log_event(
+        mods::OverlayActionResult::GameRunning { .. } => logging::log_event(
             &dir,
             "remove_overlay",
             &[("overlay", &overlay_id), ("outcome", "game_running")],
         ),
-        mods::ModActionResult::Error { reason, .. } => {
+        mods::OverlayActionResult::Conflict { reason, .. }
+        | mods::OverlayActionResult::Error { reason, .. } => {
             logging::log_error(&dir, "remove_overlay", &[("overlay", &overlay_id)], reason);
         }
     }
@@ -2472,6 +2525,7 @@ pub fn run() {
         install_overlay,
         set_overlay_enabled,
         remove_overlay,
+        overlay_modified_files,
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
@@ -2542,6 +2596,7 @@ pub fn run() {
         install_overlay,
         set_overlay_enabled,
         remove_overlay,
+        overlay_modified_files,
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,

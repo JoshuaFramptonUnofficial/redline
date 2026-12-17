@@ -1530,6 +1530,7 @@ fn bridge_types_serialize_matching_typescript_contract() {
         snapshot: snapshot.clone(),
         scanned: false,
         defender_notice: Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()),
+        kept_files: Vec::new(),
     })
     .expect("serialize InstallModResult::Installed");
     assert_eq!(installed_json["outcome"], "installed");
@@ -2795,12 +2796,15 @@ fn overlay_actions_report_conflict_game_running_and_unknown_overlay() {
     let blocked =
         super::remove_overlay_in_dirs(&data_dir, &overlays_root, &state_dir, "other.b", true)
             .expect("remove while running");
-    assert!(matches!(blocked, ModActionResult::GameRunning { .. }));
+    assert!(matches!(
+        blocked,
+        super::OverlayActionResult::GameRunning { .. }
+    ));
     let removed =
         super::remove_overlay_in_dirs(&data_dir, &overlays_root, &state_dir, "other.b", false)
             .expect("remove b");
     match removed {
-        ModActionResult::Ok { snapshot } => {
+        super::OverlayActionResult::Ok { snapshot, .. } => {
             assert!(!snapshot.overlays.iter().any(|o| o.id == "other.b"));
         }
         other => panic!("expected Ok, got {other:?}"),

@@ -77,16 +77,60 @@ export interface InstalledUpdateStatus {
 }
 
 /**
+ * What an update check needs to know about the installed copy: its version string and, for an
+ * overlay, the SHA-256 of the ZIP it was installed from. A plain string is a version alone.
+ */
+export type InstalledVersionRef = string | { version: string; sha256?: string | null };
+
+/** The version an overlay takes when it was linked, not installed, so no file is known. */
+export const ADOPTED_OVERLAY_VERSION = "unknown";
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** True for an overlay Redline linked from the game folder: nothing to compare it with. */
+export function isAdoptedOverlayVersion(version: string): boolean {
+  return version.trim().toLowerCase() === ADOPTED_OVERLAY_VERSION;
+}
+
+/**
+ * Overlay update rules, applied to the version the catalogue recommends. An overlay is updated
+ * by its file as well as its version string: the same version with a different file hash is an
+ * update. A linked overlay ("unknown") has nothing comparable and is never offered an update.
+ * An overlay installed before Redline recorded the ZIP hash is compared by version alone.
+ * Returns null when the version strings differ and the ordinary version rules decide.
+ */
+function resolveOverlayHashUpdate(
+  installedVersion: string,
+  installedSha256: string | null | undefined,
+  recommended: CatalogueVersion,
+): InstalledUpdateStatus | null {
+  if (isAdoptedOverlayVersion(installedVersion)) {
+    return { updateWaiting: false, recommendedVersion: recommended.version };
+  }
+  if (installedVersion !== recommended.version) return null;
+  const installedHash = installedSha256?.trim().toLowerCase() ?? "";
+  const catalogueHash = recommended.bundleSha256.trim().toLowerCase();
+  const comparable = SHA256_HEX.test(installedHash) && SHA256_HEX.test(catalogueHash);
+  return {
+    updateWaiting: comparable && installedHash !== catalogueHash,
+    recommendedVersion: recommended.version,
+  };
+}
+
+/**
  * Checks whether a compatible, non-pulled, unmarked catalogue version is waiting
- * as an update for an installed mod version.
+ * as an update for an installed mod version. An overlay is also compared by its file hash
+ * (see `resolveOverlayHashUpdate`), which needs the installed copy given as an object.
  */
 export function resolveInstalledUpdate(
-  installedVersion: string,
+  installed: InstalledVersionRef,
   listing: CatalogueListing | null,
   gameBuild: number | null,
   allListings?: readonly CatalogueListing[],
   precomputedAvailability?: ListingAvailability,
 ): InstalledUpdateStatus {
+  const installedVersion = typeof installed === "string" ? installed : installed.version;
+  const installedSha256 = typeof installed === "string" ? null : installed.sha256;
   if (!listing) {
     return { updateWaiting: false, recommendedVersion: null };
   }
@@ -101,6 +145,11 @@ export function resolveInstalledUpdate(
 
   const recommended = availability.recommendedVersion;
   const trimmedInstalled = installedVersion.trim();
+
+  if (listing.kind === "overlay" && trimmedInstalled) {
+    const byHash = resolveOverlayHashUpdate(trimmedInstalled, installedSha256, recommended);
+    if (byHash) return byHash;
+  }
 
   if (!trimmedInstalled) {
     return { updateWaiting: true, recommendedVersion: recommended.version };
@@ -369,7 +418,7 @@ export function resolvePackInstalledState(
     const partListing = listingById.get(partId) ?? null;
 
     const updateStatus = resolveInstalledUpdate(
-      partMod.version,
+      partMod,
       partListing,
       gameBuild,
       allListings,
@@ -693,7 +742,7 @@ export function buildInstalledModEntries({
     const kind: ListingKind = listing?.kind ?? "mod";
 
     const updateStatus = resolveInstalledUpdate(
-      item.version,
+      item,
       listing,
       gameBuild,
       listings,
@@ -760,6 +809,63 @@ export function filterInstalledMods(
       entry.id.toLowerCase().includes(query) ||
       entry.version.toLowerCase().includes(query),
   );
+}
+
+/** Mods, packs and overlays have the auto-update choice on their page; a tool does not. */
+export function hasAutoUpdateMenu(kind: ListingKind): boolean {
+  return kind === "mod" || kind === "pack" || kind === "overlay";
+}
+
+/** An overlay update the background loop may start. */
+export interface OverlayAutoUpdatePick {
+  listingId: string;
+  /** The version to install. */
+  version: string;
+  /** What the loop remembers so a failed or waiting update is not tried again this session. */
+  attemptKey: string;
+}
+
+/**
+ * The overlays the background loop may update now. Overlays follow the same auto-update setting
+ * as mods (the listing's own choice, else the global one) with these differences: nothing runs
+ * while the game runs or is being launched, a linked overlay ("unknown") is never picked, a
+ * pack-only listing is never picked on its own, and a tool is never an overlay. The update
+ * must be waiting by version or by file hash (`resolveInstalledUpdate`). Whether a file the
+ * player changed stops the update is decided by Rust once the new ZIP is unpacked (the answer
+ * is `waitingForPlayer`), so the attempt is remembered either way.
+ */
+export function pickOverlayAutoUpdates(input: {
+  items: readonly InstalledItem[];
+  listings: readonly CatalogueListing[];
+  prefs: Pick<UpdatePreferences, "autoUpdateEnabled" | "perModOverrides">;
+  gameBuild: number | null;
+  gameRunning: boolean;
+  launching: boolean;
+  installing: Readonly<Record<string, unknown>>;
+  attempted: ReadonlySet<string>;
+}): OverlayAutoUpdatePick[] {
+  const { items, listings, prefs, gameBuild, gameRunning, launching, installing, attempted } =
+    input;
+  if (gameRunning || launching || gameBuild === null) return [];
+
+  const listingById = new Map(listings.map((listing) => [listing.id, listing] as const));
+  const picks: OverlayAutoUpdatePick[] = [];
+  for (const item of items) {
+    if (item.slot !== "overlay" || item.listingId === null || installing[item.id]) continue;
+    if (isAdoptedOverlayVersion(item.version)) continue;
+    const listing = listingById.get(item.listingId);
+    if (!listing || listing.kind !== "overlay" || listing.packOnly) continue;
+    if (!resolveAutoUpdate(prefs, listing.id)) continue;
+
+    const status = resolveInstalledUpdate(item, listing, gameBuild, listings);
+    if (!status.updateWaiting || !status.recommendedVersion) continue;
+
+    const target = listing.versions.find((entry) => entry.version === status.recommendedVersion);
+    const attemptKey = `${listing.id}@${status.recommendedVersion}#${target?.bundleSha256 ?? ""}`;
+    if (attempted.has(attemptKey)) continue;
+    picks.push({ listingId: listing.id, version: status.recommendedVersion, attemptKey });
+  }
+  return picks;
 }
 
 /** Counts installed mods that have a compatible catalogue update waiting. */
