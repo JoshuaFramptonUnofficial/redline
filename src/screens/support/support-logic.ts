@@ -71,3 +71,8 @@ export function validateSupportForm(draft: SupportFormDraft): SupportFormErrors 
 export function hasSupportFormErrors(errors: SupportFormErrors): boolean {
   return Object.keys(errors).length > 0;
 }
+
+/** True when the support form holds anything the player typed, so leaving would lose it. */
+export function hasUnsavedSupportText(fields: { description: string; contact: string }): boolean {
+  return fields.description.trim() !== "" || fields.contact.trim() !== "";
+}

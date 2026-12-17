@@ -9,6 +9,7 @@ export {
   SUPPORT_MANUAL_REPLY_NOTE,
   SUPPORT_TOPICS,
   hasSupportFormErrors,
+  hasUnsavedSupportText,
   isSupportTopic,
   supportTopicLabel,
   validateSupportForm,

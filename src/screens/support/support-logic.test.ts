@@ -5,6 +5,7 @@ import {
   SUPPORT_MANUAL_REPLY_NOTE,
   SUPPORT_TOPICS,
   hasSupportFormErrors,
+  hasUnsavedSupportText,
   isSupportTopic,
   supportTopicLabel,
   validateSupportForm,
@@ -78,5 +79,14 @@ describe("validateSupportForm", () => {
     expect(errors.topic).toBeUndefined();
     expect(errors.description).toBeDefined();
     expect(errors.contact).toBeDefined();
+  });
+});
+
+describe("hasUnsavedSupportText", () => {
+  it("is true only when something was typed", () => {
+    expect(hasUnsavedSupportText({ description: "", contact: "" })).toBe(false);
+    expect(hasUnsavedSupportText({ description: "  ", contact: "\n" })).toBe(false);
+    expect(hasUnsavedSupportText({ description: "Help", contact: "" })).toBe(true);
+    expect(hasUnsavedSupportText({ description: "", contact: "me@example.org" })).toBe(true);
   });
 });

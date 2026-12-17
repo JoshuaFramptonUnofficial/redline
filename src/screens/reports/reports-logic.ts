@@ -529,3 +529,20 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   }
 }
+
+/** True when the report form holds anything the player typed or attached, so leaving would lose it. */
+export function hasUnsavedReportText(fields: {
+  title: string;
+  description: string;
+  steps: string;
+  reporterDiscord: string;
+  attachmentCount: number;
+}): boolean {
+  return (
+    fields.title.trim() !== "" ||
+    fields.description.trim() !== "" ||
+    fields.steps.trim() !== "" ||
+    fields.reporterDiscord.trim() !== "" ||
+    fields.attachmentCount > 0
+  );
+}

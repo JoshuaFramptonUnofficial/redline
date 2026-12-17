@@ -813,6 +813,22 @@ export interface Bridge {
   readonly updater: UpdaterBridge;
   /** The window the interface is shown in. */
   readonly window: WindowBridge;
+  /** The `wotwmods://mod/<id>` link: it only ever asks for one mod's page. */
+  readonly deepLink: DeepLinkBridge;
+}
+
+/**
+ * The `wotwmods://mod/<id>` link ("Open in Redline" on the website). Rust checks the link and
+ * passes on only an id of the right shape; whether that id is in the signed catalogue, and may
+ * be shown, is for the interface to decide. A link never installs, switches, removes or downloads
+ * anything, never opens a web address and never carries a path or a token.
+ */
+export interface DeepLinkBridge {
+  /**
+   * Calls `listener` with the id from each link, also with the one Redline was started by (a cold
+   * start), which is held until the first listener is there. Returns what stops the calls.
+   */
+  onOpenMod(listener: (modId: string) => void): () => void;
 }
 
 /**

@@ -516,3 +516,57 @@ export function hasActiveFilters(filters: BrowseFilters): boolean {
     filters.search.trim().length > 0
   );
 }
+
+/** What the app knows of its catalogue when a `wotwmods://mod/<id>` link arrives. */
+export type DeepLinkCatalogue =
+  | { state: "loading" }
+  | { state: "failed" }
+  | { state: "ready"; listings: readonly CatalogueListing[] };
+
+export interface DeepLinkContext {
+  catalogue: DeepLinkCatalogue;
+  /** The game build Browse filters by; a listing broken on it is not shown in Browse. */
+  gameBuild: number | null;
+  /** True while first-run or the change-folder flow owns the window: the link waits for it. */
+  setupInProgress: boolean;
+  /** True while a form holding typed text or a question to the player is open: the link never discards it. */
+  needsFinishing: boolean;
+}
+
+/** What the app does with a link. A `wait` is asked again when the context changes. */
+export type DeepLinkOutcome =
+  | { action: "wait" }
+  | { action: "open"; listingId: string }
+  | { action: "notice"; message: string };
+
+export const DEEP_LINK_UNKNOWN_NOTICE = "That mod isn't in Redline's list.";
+export const DEEP_LINK_FINISH_NOTICE = "Finish or close this first.";
+export const DEEP_LINK_OFFLINE_NOTICE = "Redline's list isn't available right now.";
+
+/**
+ * Decides what a `wotwmods://mod/<id>` link does. It only ever opens a mod's page: the answer
+ * is a listing id taken from the catalogue (never the link's own text), a wait, or a plain notice.
+ * A part that is only offered inside a pack, and a listing hidden for the player's game build,
+ * are not shown in Browse, so a link does not show them either.
+ */
+export function resolveDeepLink(modId: string, context: DeepLinkContext): DeepLinkOutcome {
+  if (context.catalogue.state === "loading" || context.setupInProgress) {
+    return { action: "wait" };
+  }
+  if (context.needsFinishing) {
+    return { action: "notice", message: DEEP_LINK_FINISH_NOTICE };
+  }
+  if (context.catalogue.state === "failed") {
+    return { action: "notice", message: DEEP_LINK_OFFLINE_NOTICE };
+  }
+  const { listings } = context.catalogue;
+  const listing = listings.find((item) => item.id === modId);
+  if (
+    !listing ||
+    listing.packOnly ||
+    resolveListingAvailability(listing, context.gameBuild, listings).hiddenForBuild
+  ) {
+    return { action: "notice", message: DEEP_LINK_UNKNOWN_NOTICE };
+  }
+  return { action: "open", listingId: listing.id };
+}

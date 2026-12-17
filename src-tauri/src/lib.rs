@@ -5,6 +5,7 @@
 //! command takes an id, never a path or a web address.
 
 pub mod catalogue;
+pub mod deep_link;
 pub mod game;
 pub mod logging;
 pub mod mods;
@@ -2444,17 +2445,57 @@ fn spawn_startup_background_tasks(app: tauri::AppHandle) {
     });
 }
 
+/// Starts listening for `wotwmods://mod/<id>` links (deep_link.rs): the link this launch was
+/// started with (a cold start), and each one a second launch hands over while Redline runs.
+#[cfg(desktop)]
+fn setup_deep_link(app: &tauri::App) {
+    use tauri_plugin_deep_link::DeepLinkExt as _;
+
+    let handle = app.handle().clone();
+    app.deep_link().on_open_url(move |event| {
+        let urls = event.urls();
+        deep_link::handle_urls(&handle, urls.iter().map(|url| url.as_str()));
+    });
+    if let Ok(Some(urls)) = app.deep_link().get_current() {
+        deep_link::handle_urls(app.handle(), urls.iter().map(|url| url.as_str()));
+    }
+
+    // A debug build is not installed, so the link is registered with Windows (for the current
+    // user only, under HKCU\Software\Classes\wotwmods) each time `npm run tauri dev` starts. It
+    // points at the debug exe; docs/WORKING-NOTES.md says how to remove it. A release build never
+    // does this: the installer registers the scheme.
+    #[cfg(all(debug_assertions, windows))]
+    if let Err(error) = app.deep_link().register_all() {
+        eprintln!("[redline] could not register the wotwmods link for this debug build: {error}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // The two plugins behind the wotwmods:// link (deep_link.rs). Single instance must be the
+    // first plugin; with its `deep-link` feature it passes a second launch's link to the deep-link
+    // plugin's handler before this callback runs, so all this does is bring the one window forward.
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            deep_link::bring_to_front(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init());
+
+    let builder = builder
         .manage(SetupRuntime::default())
         .manage(mods::ModsRuntime::default())
         .manage(reports::ReportsRuntime::default())
         .manage(updater::UpdaterRuntime::default())
+        .manage(deep_link::DeepLinkRuntime::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
             }
+            #[cfg(desktop)]
+            setup_deep_link(app);
             window::create(app)?;
             spawn_startup_background_tasks(app.handle().clone());
             Ok(())
@@ -2529,7 +2570,8 @@ pub fn run() {
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
-        add_defender_exception
+        add_defender_exception,
+        deep_link::deep_link_ready
     ]);
 
     #[cfg(not(dev))]
@@ -2600,7 +2642,8 @@ pub fn run() {
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
-        add_defender_exception
+        add_defender_exception,
+        deep_link::deep_link_ready
     ]);
 
     builder

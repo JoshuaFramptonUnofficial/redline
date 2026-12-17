@@ -60,6 +60,7 @@ import {
   resolveDefaultModVersion,
   resolveModTitle,
   totalRedactions,
+  hasUnsavedReportText,
   validateReportForm,
   type ReportFormErrors,
 } from "./reports-logic";
@@ -72,6 +73,8 @@ export interface ReportFormPageProps {
   initialModId: string | null;
   initialSubject?: ReportSubject;
   onBack: () => void;
+  /** Tells the app whether the form holds typed text or attachments, so a link never discards them. */
+  onDirtyChange?: (dirty: boolean) => void;
   onFindSimilar: (
     target: SimilarReportsTarget,
     query: string,
@@ -104,6 +107,7 @@ export function ReportFormPage({
   initialModId,
   initialSubject = "mod",
   onBack,
+  onDirtyChange,
   onFindSimilar,
   onOpenSimilarReport,
   onPickAttachments,
@@ -186,6 +190,18 @@ export function ReportFormPage({
   const [submitting, setSubmitting] = useState(false);
   const [submitNotice, setSubmitNotice] = useState<SubmitNotice | null>(null);
   const [copiedDiscord, setCopiedDiscord] = useState(false);
+
+  const dirty = hasUnsavedReportText({
+    title,
+    description,
+    steps,
+    reporterDiscord,
+    attachmentCount: attachments.length,
+  });
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
 
   const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
   const isLauncher = selectedModId === REDLINE_SUBJECT_ID;

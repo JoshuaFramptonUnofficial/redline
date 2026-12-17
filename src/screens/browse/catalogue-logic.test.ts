@@ -5,6 +5,9 @@ import type { Catalogue, CatalogueListing, CatalogueVersion } from "@/catalogue/
 import { validateCatalogue } from "@/catalogue/validate";
 import {
   APPROVED_IMAGE_ORIGIN,
+  DEEP_LINK_FINISH_NOTICE,
+  DEEP_LINK_OFFLINE_NOTICE,
+  DEEP_LINK_UNKNOWN_NOTICE,
   DEFAULT_BROWSE_FILTERS,
   filterAndSortListings,
   formatCatalogueAge,
@@ -14,12 +17,14 @@ import {
   isCatalogueExpiredForDownloads,
   isCatalogueStale,
   isVersionDownloadableOnBuild,
+  resolveDeepLink,
   resolveDownloadNumbers,
   resolveListingAvailability,
   sortVersionsNewestFirst,
   withPackDownloadTotals,
   type BrowseFilters,
   type BrowseSort,
+  type DeepLinkContext,
   type DownloadCountsMap,
 } from "./catalogue-logic";
 import { resolvePictureUrl, resolvePictureUrls } from "./dev-pictures";
@@ -712,5 +717,109 @@ describe("a pack's download numbers are the sum of its parts'", () => {
     }).map((item) => item.listing.id);
     // 15 recent for the pack against 1 for the solo mod.
     expect(byPopular).toEqual(["the.pack", "solo"]);
+  });
+});
+
+describe("resolveDeepLink: what a wotwmods://mod/<id> link does", () => {
+  const solo = makeListing({ id: "ztmy-s.jeffy-native", title: "Jeffy" });
+  const part = makeListing({ id: "pack.part", title: "Part", packOnly: true });
+  const pack = makeListing({
+    id: "the.pack",
+    kind: "pack",
+    title: "The Pack",
+    parts: [{ modId: "pack.part", required: true }],
+  });
+  const broken = makeListing({ id: "broken.mod", title: "Broken", brokenForBuilds: [CURRENT_BUILD] });
+  const listings = [solo, part, pack, broken];
+
+  function context(patch: Partial<DeepLinkContext> = {}): DeepLinkContext {
+    return {
+      catalogue: { state: "ready", listings },
+      gameBuild: CURRENT_BUILD,
+      setupInProgress: false,
+      needsFinishing: false,
+      ...patch,
+    };
+  }
+
+  it("opens a listing that is in the catalogue and shown in Browse", () => {
+    expect(resolveDeepLink("ztmy-s.jeffy-native", context())).toEqual({
+      action: "open",
+      listingId: "ztmy-s.jeffy-native",
+    });
+    expect(resolveDeepLink("the.pack", context())).toEqual({ action: "open", listingId: "the.pack" });
+  });
+
+  it("opens it also when the game build is not known yet", () => {
+    expect(resolveDeepLink("broken.mod", context({ gameBuild: null }))).toEqual({
+      action: "open",
+      listingId: "broken.mod",
+    });
+  });
+
+  it("gives the plain notice for an id the catalogue does not hold", () => {
+    expect(resolveDeepLink("nobody.nothing", context())).toEqual({
+      action: "notice",
+      message: DEEP_LINK_UNKNOWN_NOTICE,
+    });
+    expect(DEEP_LINK_UNKNOWN_NOTICE).toBe("That mod isn't in Redline's list.");
+  });
+
+  it("never opens a part that is only offered inside a pack", () => {
+    expect(resolveDeepLink("pack.part", context())).toEqual({
+      action: "notice",
+      message: DEEP_LINK_UNKNOWN_NOTICE,
+    });
+  });
+
+  it("does not open a listing that Browse hides for the player's game build", () => {
+    expect(resolveDeepLink("broken.mod", context())).toEqual({
+      action: "notice",
+      message: DEEP_LINK_UNKNOWN_NOTICE,
+    });
+  });
+
+  it("waits while the catalogue is loading, then answers once it has loaded", () => {
+    const loading = context({ catalogue: { state: "loading" } });
+    expect(resolveDeepLink("ztmy-s.jeffy-native", loading)).toEqual({ action: "wait" });
+    // Not even an unknown id is judged before the catalogue is there.
+    expect(resolveDeepLink("nobody.nothing", loading)).toEqual({ action: "wait" });
+    expect(resolveDeepLink("ztmy-s.jeffy-native", context())).toEqual({
+      action: "open",
+      listingId: "ztmy-s.jeffy-native",
+    });
+  });
+
+  it("waits while first-run or the folder change owns the window", () => {
+    expect(resolveDeepLink("ztmy-s.jeffy-native", context({ setupInProgress: true }))).toEqual({
+      action: "wait",
+    });
+  });
+
+  it("says so, plainly, when no catalogue could be loaded at all", () => {
+    expect(resolveDeepLink("ztmy-s.jeffy-native", context({ catalogue: { state: "failed" } }))).toEqual({
+      action: "notice",
+      message: DEEP_LINK_OFFLINE_NOTICE,
+    });
+  });
+
+  it("never discards typed text: with an unsaved form open it only gives the notice", () => {
+    expect(resolveDeepLink("ztmy-s.jeffy-native", context({ needsFinishing: true }))).toEqual({
+      action: "notice",
+      message: DEEP_LINK_FINISH_NOTICE,
+    });
+    expect(DEEP_LINK_FINISH_NOTICE).toBe("Finish or close this first.");
+    // Still waits for the catalogue first: the answer is only given once it can be judged.
+    expect(
+      resolveDeepLink(
+        "ztmy-s.jeffy-native",
+        context({ needsFinishing: true, catalogue: { state: "loading" } }),
+      ),
+    ).toEqual({ action: "wait" });
+  });
+
+  it("returns the catalogue's own id, never the link's text", () => {
+    const outcome = resolveDeepLink("ztmy-s.jeffy-native", context());
+    expect(outcome.action === "open" && outcome.listingId).toBe(solo.id);
   });
 });

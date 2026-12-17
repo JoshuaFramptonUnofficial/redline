@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createMockBridge } from "./mockBridge";
+import { createMockBridge, createMockDeepLinkHub } from "./mockBridge";
 
 // A smallest valid catalogue: every required top-level field and one listing
 // with every required field.
@@ -707,5 +707,50 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       await expect(bridge.video.embedId("no-video")).rejects.toThrow(/no video/);
       expect(opened).toEqual([]);
     });
+  });
+});
+
+describe("the wotwmods:// link on the stand-in bridge", () => {
+  const load = async () => ({ payload: samplePayload(), signature: "ed25519:abc" });
+
+  it("never delivers a link on its own", () => {
+    const bridge = createMockBridge(load);
+    const heard: string[] = [];
+    const stop = bridge.deepLink.onOpenMod((id) => heard.push(id));
+    expect(heard).toEqual([]);
+    expect(typeof stop).toBe("function");
+    stop();
+  });
+
+  it("delivers each link to a listener, once, and stops after the listener is removed", () => {
+    const hub = createMockDeepLinkHub();
+    const bridge = createMockBridge(load, { deepLink: hub });
+    const heard: string[] = [];
+    const stop = bridge.deepLink.onOpenMod((id) => heard.push(id));
+    hub.send("example-core");
+    hub.send("another.mod");
+    expect(heard).toEqual(["example-core", "another.mod"]);
+    stop();
+    hub.send("late.mod");
+    expect(heard).toEqual(["example-core", "another.mod"]);
+  });
+
+  it("holds a link that arrives before anyone listens (a cold start) and gives it over once", () => {
+    const hub = createMockDeepLinkHub();
+    const bridge = createMockBridge(load, { deepLink: hub });
+    hub.send("example-core");
+    hub.send("newest.mod");
+    const first: string[] = [];
+    const stopFirst = bridge.deepLink.onOpenMod((id) => first.push(id));
+    expect(first).toEqual(["newest.mod"]);
+    stopFirst();
+    const second: string[] = [];
+    bridge.deepLink.onOpenMod((id) => second.push(id));
+    expect(second).toEqual([]);
+  });
+
+  it("carries only an id: the bridge offers nothing that takes a path, a token or an address", () => {
+    const bridge = createMockBridge(load);
+    expect(Object.keys(bridge.deepLink)).toEqual(["onOpenMod"]);
   });
 });

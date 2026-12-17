@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window. Only Tauri's core permissions: the interface gets no plugin for files, the network, the shell or the updater, and every Redline action is a command of its own (FIRST-BUILD-SPEC F13). The four window permissions only move, resize and close this window itself, because it has no bar of its own (docs/PLAN-02-THE-PARTS.md, D1).",
+  "description": "The main window. Only Tauri's core permissions: the interface gets no plugin for files, the network, the shell or the updater, and every Redline action is a command of its own (FIRST-BUILD-SPEC F13). The wotwmods:// link uses two plugins (deep-link, single-instance) from Rust alone, so neither has a permission here: the interface cannot register, unregister or read a link itself, it only hears one event with a checked id. The four window permissions only move, resize and close this window itself, because it has no bar of its own (docs/PLAN-02-THE-PARTS.md, D1).",
   "windows": ["main"],
   "permissions": [
     "core:default",

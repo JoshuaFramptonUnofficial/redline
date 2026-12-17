@@ -28,6 +28,7 @@ export {
   copyTextToClipboard,
   filterReportsForBoard,
   formatBytes,
+  hasUnsavedReportText,
   formatCount,
   formatRedactionSummary,
   formatReportCardSubLabel,

@@ -38,6 +38,7 @@ import {
   formatOfflineHoverText,
   isCatalogueExpiredForDownloads,
   isCatalogueStale,
+  resolveDeepLink,
   resolveDownloadNumbers,
   resolveListingAvailability,
   resolvePictureUrl,
@@ -239,6 +240,13 @@ export default function App() {
     queued?: boolean;
   } | null>(null);
   const [supportOpen, setSupportOpen] = useState(false);
+  // Whether an open form holds typed text: a `wotwmods://` link never discards it (see below).
+  const [reportFormDirty, setReportFormDirty] = useState(false);
+  const [supportFormDirty, setSupportFormDirty] = useState(false);
+  // The link waiting to be acted on (it waits for the catalogue), and the notice it may leave.
+  const [linkRequest, setLinkRequest] = useState<{ modId: string; seq: number } | null>(null);
+  const [linkNotice, setLinkNotice] = useState<{ id: string; message: string } | null>(null);
+  const linkSeqRef = useRef(0);
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
   const [refreshingMods, setRefreshingMods] = useState(false);
@@ -402,6 +410,24 @@ export default function App() {
   }, [checkLauncherUpdate]);
 
   useEffect(() => bridge.updater.onProgress((percent) => setUpdateProgress(percent)), []);
+
+  // A `wotwmods://mod/<id>` link only asks for one mod's page. Only the id arrives here, already
+  // shaped like a catalogue id; the effect further down decides what it may do.
+  useEffect(
+    () =>
+      bridge.deepLink.onOpenMod((modId) => {
+        linkSeqRef.current += 1;
+        setLinkRequest({ modId, seq: linkSeqRef.current });
+      }),
+    [],
+  );
+
+  // A notice left by a link fades after a while; a newer one replaces it.
+  useEffect(() => {
+    if (!linkNotice) return;
+    const timer = window.setTimeout(() => setLinkNotice(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [linkNotice]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2484,6 +2510,62 @@ export default function App() {
     void bridge.updater.restartToInstall().catch(() => {});
   }, []);
 
+  // Acts on a link once the catalogue is loaded (a cold start by a link must not race the
+  // catalogue fetch; a cached or offline catalogue counts as loaded). It opens the same page
+  // Browse opens, closing whatever else is in front, unless a form holds typed text or a question
+  // is waiting: then it only says so. Nothing here installs, switches or removes anything.
+  useEffect(() => {
+    if (!linkRequest) return;
+    const outcome = resolveDeepLink(linkRequest.modId, {
+      catalogue:
+        catalogueStatus === null
+          ? { state: "loading" }
+          : loadedCatalogue
+            ? { state: "ready", listings: loadedCatalogue.listings }
+            : { state: "failed" },
+      gameBuild: snapshot?.game.status === "ready" ? snapshot.game.build : null,
+      setupInProgress: snapshot === null || needsFirstRun(snapshot),
+      needsFinishing:
+        changingFolder ||
+        reportFormDirty ||
+        supportFormDirty ||
+        defenderPrompt !== null ||
+        saveWarningPrompt !== null ||
+        sharedPartPrompt !== null ||
+        listPrompt !== null ||
+        extrasPrompt !== null ||
+        lowSpacePrompt !== null ||
+        gameOpenPrompt !== null ||
+        confirmAutoUpdateOpen,
+    });
+    if (outcome.action === "wait") return;
+    setLinkRequest(null);
+    if (outcome.action === "open") {
+      setSettingsOpen(false);
+      handleNavigate("browse");
+      setOpenListingId(outcome.listingId);
+    } else {
+      setLinkNotice({ id: `deep-link-${linkRequest.seq}`, message: outcome.message });
+    }
+  }, [
+    linkRequest,
+    catalogueStatus,
+    loadedCatalogue,
+    snapshot,
+    changingFolder,
+    reportFormDirty,
+    supportFormDirty,
+    defenderPrompt,
+    saveWarningPrompt,
+    sharedPartPrompt,
+    listPrompt,
+    extrasPrompt,
+    lowSpacePrompt,
+    gameOpenPrompt,
+    confirmAutoUpdateOpen,
+    handleNavigate,
+  ]);
+
   // Signed catalogue notices and local launcher ones, most severe first, in one list (F12).
   const frameNotices = useMemo<FrameNotice[]>(() => {
     const list: FrameNotice[] = [];
@@ -2521,8 +2603,19 @@ export default function App() {
           : undefined,
       });
     }
+    if (linkNotice) {
+      list.push({ id: linkNotice.id, level: "warning", message: linkNotice.message, dismissible: true });
+    }
     return activeNotices(list, dismissedNoticeIds);
-  }, [loadedCatalogue, cacheStatus, launcherUpdate, dismissedNoticeIds, handleCleanCache, handleRestartToUpdate]);
+  }, [
+    loadedCatalogue,
+    cacheStatus,
+    launcherUpdate,
+    linkNotice,
+    dismissedNoticeIds,
+    handleCleanCache,
+    handleRestartToUpdate,
+  ]);
 
   if (!snapshot) {
     return <SetupFrame />;
@@ -2758,6 +2851,7 @@ export default function App() {
         queuedRequests={queuedSupport}
         flushingOutbox={flushingOutbox}
         onBack={handleCloseSupport}
+        onDirtyChange={setSupportFormDirty}
         onSubmit={handleSubmitSupport}
         onFlushOutbox={handleFlushOutbox}
         onCancelQueued={handleCancelQueuedSubmission}
@@ -2784,6 +2878,7 @@ export default function App() {
         initialModId={reportFormInitialModId}
         initialSubject={reportFormInitialSubject}
         onBack={handleCloseReportForm}
+        onDirtyChange={setReportFormDirty}
         onFindSimilar={handleFindSimilarReports}
         onOpenSimilarReport={handleOpenSimilarReport}
         onPickAttachments={handlePickReportAttachments}

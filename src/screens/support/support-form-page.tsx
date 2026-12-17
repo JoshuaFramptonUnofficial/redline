@@ -29,6 +29,7 @@ import {
   SUPPORT_MANUAL_REPLY_NOTE,
   SUPPORT_TOPICS,
   hasSupportFormErrors,
+  hasUnsavedSupportText,
   isSupportTopic,
   supportTopicLabel,
   validateSupportForm,
@@ -39,6 +40,8 @@ export interface SupportFormPageProps {
   queuedRequests: QueuedSupportRequest[];
   flushingOutbox: boolean;
   onBack: () => void;
+  /** Tells the app whether the form holds typed text, so a link never discards it. */
+  onDirtyChange?: (dirty: boolean) => void;
   onSubmit: (input: SubmitSupportInput) => Promise<SubmitSupportResult>;
   onFlushOutbox: () => Promise<void>;
   onCancelQueued: (queueId: string) => Promise<void>;
@@ -59,6 +62,7 @@ export function SupportFormPage({
   queuedRequests,
   flushingOutbox,
   onBack,
+  onDirtyChange,
   onSubmit,
   onFlushOutbox,
   onCancelQueued,
@@ -71,6 +75,13 @@ export function SupportFormPage({
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<SupportNotice | null>(null);
   const [completed, setCompleted] = useState<CompletedSupport | null>(null);
+
+  // A sent request leaves nothing to lose.
+  const dirty = completed === null && hasUnsavedSupportText({ description, contact });
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {

@@ -1,6 +1,9 @@
 export { BrowsePage, type BrowsePageProps } from "./browse-page";
 export {
   APPROVED_IMAGE_ORIGIN,
+  DEEP_LINK_FINISH_NOTICE,
+  DEEP_LINK_OFFLINE_NOTICE,
+  DEEP_LINK_UNKNOWN_NOTICE,
   DEFAULT_BROWSE_FILTERS,
   filterAndSortListings,
   formatCatalogueAge,
@@ -10,6 +13,7 @@ export {
   isCatalogueExpiredForDownloads,
   isCatalogueStale,
   isVersionDownloadableOnBuild,
+  resolveDeepLink,
   resolveDownloadNumbers,
   resolveListingAvailability,
   sortVersionsNewestFirst,
@@ -17,6 +21,9 @@ export {
   type BrowseFilters,
   type BrowseSort,
   type BrowseViewMode,
+  type DeepLinkCatalogue,
+  type DeepLinkContext,
+  type DeepLinkOutcome,
   type DownloadCountsMap,
   type DownloadNumbers,
   type FilterListingsOptions,

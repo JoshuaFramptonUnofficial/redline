@@ -9,6 +9,7 @@ import type {
   CatalogueStatus,
   CleanCacheResult,
   CloseGameResult,
+  DeepLinkBridge,
   DefenderChoice,
   DefenderPreference,
   DraftAttachment,
@@ -1310,9 +1311,49 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
   return { reports, support };
 }
 
+/**
+ * A stand-in for the `wotwmods://mod/<id>` link, for tests: `send` plays the part of a link that
+ * Rust has checked. Like the real one, a link sent while nobody listens is held for the first
+ * listener (a cold start), and each link reaches the listeners once.
+ */
+export interface MockDeepLinkHub {
+  send(modId: string): void;
+  readonly bridge: DeepLinkBridge;
+}
+
+export function createMockDeepLinkHub(): MockDeepLinkHub {
+  const listeners = new Set<(modId: string) => void>();
+  let held: string | null = null;
+  function send(modId: string): void {
+    if (listeners.size === 0) {
+      held = modId;
+      return;
+    }
+    for (const listener of [...listeners]) listener(modId);
+  }
+  return {
+    send,
+    bridge: {
+      onOpenMod(listener) {
+        listeners.add(listener);
+        if (held !== null) {
+          const waiting = held;
+          held = null;
+          listener(waiting);
+        }
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
+  };
+}
+
 export function createMockBridge(
   load: () => Promise<unknown>,
   options?: {
+    /** Plays the `wotwmods://` link (tests only); without it no link ever arrives. */
+    deepLink?: MockDeepLinkHub;
     seedReports?: readonly BugReport[];
     /** Called with the video id the default way would have opened (tests only). */
     onVideoOpened?: (youtubeId: string) => void;
@@ -1362,6 +1403,7 @@ export function createMockBridge(
     reports,
     support,
     window: createTabWindow(options?.onUiScale),
+    deepLink: options?.deepLink?.bridge ?? { onOpenMod: () => () => {} },
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,
     downloadCounts: async () => ({}),

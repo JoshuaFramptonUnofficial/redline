@@ -174,8 +174,18 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
   });
 
   it("install no plugin the interface could use for files, the network, the shell or the updater", () => {
-    expect(read("src-tauri/Cargo.toml")).not.toMatch(/^tauri-plugin-/m);
-    expect(read("src-tauri/Cargo.lock")).not.toMatch(/^name = "tauri-plugin-/m);
+    // Two official plugins are approved, both for the wotwmods:// link (FIRST-BUILD-SPEC "Deep
+    // link"). Rust alone uses them: no capability names either, so the interface cannot call them.
+    const APPROVED = ["tauri-plugin-deep-link", "tauri-plugin-single-instance"];
+    const declared = [...read("src-tauri/Cargo.toml").matchAll(/^(tauri-plugin-[a-z-]+)\s*=/gm)]
+      .map((match) => match[1])
+      .sort();
+    expect(declared).toEqual(APPROVED);
+    // The lock file also lists each plugin's own helper crates, all named after the two.
+    const locked = [...read("src-tauri/Cargo.lock").matchAll(/^name = "(tauri-plugin-[a-z-]+)"/gm)]
+      .map((match) => match[1])
+      .sort();
+    expect(locked).toEqual(APPROVED);
     const pkg = JSON.parse(read("package.json")) as Record<string, Record<string, string>>;
     const names = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
     for (const name of names) {

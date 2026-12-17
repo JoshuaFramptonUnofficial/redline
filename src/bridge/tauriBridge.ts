@@ -45,6 +45,39 @@ import type {
 // The catalogue's signature is checked on the Rust side, never here; this
 // side only re-checks the shape of what crosses the bridge.
 
+// The link's id reaches the interface two ways: an event while it is listening, and (once) the
+// one that came with the start, which Rust holds until the interface says it is ready. The
+// listeners come and go with the screens, so a link that arrives with none is kept for the next.
+const OPEN_MOD_LINK_EVENT = "redline://open-mod-link";
+const linkListeners = new Set<(modId: string) => void>();
+let heldLink: string | null = null;
+let linkStarted = false;
+
+function deliverLink(modId: string): void {
+  if (linkListeners.size === 0) {
+    heldLink = modId;
+    return;
+  }
+  for (const listener of [...linkListeners]) listener(modId);
+}
+
+function startLinkDelivery(): void {
+  if (linkStarted) return;
+  linkStarted = true;
+  void (async () => {
+    try {
+      // Listen first, then say ready: Rust emits only after that, so no link is lost or doubled.
+      await listen<string>(OPEN_MOD_LINK_EVENT, (event) => {
+        if (typeof event.payload === "string") deliverLink(event.payload);
+      });
+      const waiting = await invoke<string | null>("deep_link_ready");
+      if (typeof waiting === "string") deliverLink(waiting);
+    } catch {
+      linkStarted = false;
+    }
+  })();
+}
+
 // Asked for when it is used, not when this file loads: in a browser there is no window.
 const own = () => getCurrentWindow();
 
@@ -290,5 +323,19 @@ export const tauriBridge: Bridge = {
       };
     },
     setUiScale: (factor) => invoke<void>("set_ui_scale", { factor }),
+  },
+  deepLink: {
+    onOpenMod(listener) {
+      linkListeners.add(listener);
+      startLinkDelivery();
+      if (heldLink !== null) {
+        const waiting = heldLink;
+        heldLink = null;
+        queueMicrotask(() => deliverLink(waiting));
+      }
+      return () => {
+        linkListeners.delete(listener);
+      };
+    },
   },
 };

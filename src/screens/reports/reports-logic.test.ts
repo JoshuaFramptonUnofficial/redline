@@ -9,6 +9,7 @@ import { ReportsBoardPage } from "./reports-board-page";
 import {
   DISCORD_BUG_REPORTS_URL,
   GAME_BUG_REDIRECT_TEXT,
+  hasUnsavedReportText,
   NO_MOD_GAME_BUG_ID,
   REDLINE_SUBJECT_ID,
   REDLINE_SUBJECT_LABEL,
@@ -703,5 +704,22 @@ describe("Redline (launcher) reports: defaults, validation, filtering, and rende
     expect(detailMarkup).toContain("0.1.0");
     expect(detailMarkup).toContain("Admin reply");
     expect(detailMarkup).not.toContain("Build null");
+  });
+});
+
+describe("hasUnsavedReportText", () => {
+  const empty = { title: "", description: "", steps: "", reporterDiscord: "", attachmentCount: 0 };
+
+  it("is false for an untouched form, also with only spaces typed", () => {
+    expect(hasUnsavedReportText(empty)).toBe(false);
+    expect(hasUnsavedReportText({ ...empty, description: "   \n " })).toBe(false);
+  });
+
+  it("is true once any field holds text or a draft attachment is added", () => {
+    expect(hasUnsavedReportText({ ...empty, title: "x" })).toBe(true);
+    expect(hasUnsavedReportText({ ...empty, description: "It crashes" })).toBe(true);
+    expect(hasUnsavedReportText({ ...empty, steps: "1. Start" })).toBe(true);
+    expect(hasUnsavedReportText({ ...empty, reporterDiscord: "me" })).toBe(true);
+    expect(hasUnsavedReportText({ ...empty, attachmentCount: 1 })).toBe(true);
   });
 });
