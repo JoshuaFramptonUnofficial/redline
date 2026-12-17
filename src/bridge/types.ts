@@ -3,6 +3,7 @@
 // cheap to change later.
 
 import type { Catalogue, GameBuild } from "@/catalogue/types";
+import type { UiScaleSetting } from "@/lib/ui-scale";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
@@ -679,6 +680,11 @@ export interface LauncherSettings {
    * without it reads as on; an explicit choice is kept.
    */
   videoInApp: boolean;
+  /**
+   * Interface size: `"auto"` (follows the window's size) or a fixed percentage as text, one of
+   * 90, 100, 110, 125, 150, 175, 200. A settings file without it reads as auto.
+   */
+  uiScale: UiScaleSetting;
 }
 
 export interface SettingsBridge {
@@ -796,4 +802,13 @@ export interface WindowBridge {
   maximized(): Promise<boolean>;
   /** Calls `listener` when the window is maximised or restored. Returns what stops the calls. */
   onMaximizedChange(listener: (maximized: boolean) => void): () => void;
+  /**
+   * The window's size as the page would see it at zoom 1: the physical size divided by the
+   * screen's scale. It does not change with the interface size, unlike `innerWidth`.
+   */
+  size(): Promise<{ width: number; height: number }>;
+  /** Calls `listener` whenever the window is resized. Returns what stops the calls. */
+  onSizeChange(listener: () => void): () => void;
+  /** Zooms the whole interface (the webview) to `factor`; Rust keeps it between 0.75 and 2.5. */
+  setUiScale(factor: number): Promise<void>;
 }

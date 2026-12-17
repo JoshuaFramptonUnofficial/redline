@@ -1,3 +1,4 @@
+import { isUiScaleSetting } from "@/lib/ui-scale";
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
   AttachmentPreviewResult,
@@ -63,14 +64,30 @@ import type {
 
 // In a browser the page sits in a tab, which has its own buttons: there is
 // nothing for the title bar to draw and no window of ours to move.
-const tabWindow: WindowBridge = {
-  drawsButtons: async () => false,
-  minimize: async () => {},
-  toggleMaximize: async () => {},
-  close: async () => {},
-  maximized: async () => false,
-  onMaximizedChange: () => () => {},
-};
+function createTabWindow(onUiScale?: (factor: number) => void): WindowBridge {
+  return {
+    drawsButtons: async () => false,
+    minimize: async () => {},
+    toggleMaximize: async () => {},
+    close: async () => {},
+    maximized: async () => false,
+    onMaximizedChange: () => () => {},
+    // A tab is never zoomed by us, so its own size is the size at zoom 1.
+    size: async () =>
+      typeof window === "undefined"
+        ? { width: 1280, height: 800 }
+        : { width: window.innerWidth, height: window.innerHeight },
+    onSizeChange(listener) {
+      if (typeof window === "undefined") return () => {};
+      window.addEventListener("resize", listener);
+      return () => window.removeEventListener("resize", listener);
+    },
+    // Like Rust, keeps the factor between 0.75 and 2.5; there is no webview to zoom.
+    async setUiScale(factor) {
+      onUiScale?.(Number.isFinite(factor) ? Math.min(2.5, Math.max(0.75, factor)) : 1);
+    },
+  };
+}
 
 function createMockFavourites(): FavouritesBridge {
   let items: string[] = [];
@@ -672,12 +689,17 @@ function createMockSettings(): SettingsBridge {
     cacheAutoClean: false,
     crashReports: false,
     videoInApp: true,
+    uiScale: "auto",
   };
   return {
     async get() {
       return { ...current };
     },
     async set(next) {
+      // Like Rust: only auto or a listed percentage is saved.
+      if (!isUiScaleSetting(next.uiScale)) {
+        throw new Error("Choose Auto or one of the listed interface sizes.");
+      }
       current = { ...next };
       return { ...current };
     },
@@ -1285,6 +1307,8 @@ export function createMockBridge(
     seedReports?: readonly BugReport[];
     /** Called with the video id the default way would have opened (tests only). */
     onVideoOpened?: (youtubeId: string) => void;
+    /** Called with the zoom the window would have been set to (tests only). */
+    onUiScale?: (factor: number) => void;
   },
 ): Bridge {
   const settings = createMockSettings();
@@ -1328,7 +1352,7 @@ export function createMockBridge(
     mods: createMockMods(load),
     reports,
     support,
-    window: tabWindow,
+    window: createTabWindow(options?.onUiScale),
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,
     downloadCounts: async () => ({}),

@@ -3386,3 +3386,25 @@ fn installing_only_the_missing_part_leaves_an_older_installed_part_alone() {
         vec![pack_id.to_string()]
     );
 }
+
+#[test]
+fn settings_without_an_interface_size_read_as_auto_and_odd_sizes_are_refused() {
+    let old = r#"{ "startPage": "home", "glassEnabled": true, "crashReports": false, "cacheAutoClean": false }"#;
+    let settings: super::LauncherSettings = serde_json::from_str(old).expect("old settings parse");
+    assert_eq!(settings.ui_scale, "auto");
+    assert!(super::validate_ui_scale("auto").is_ok());
+    for choice in super::UI_SCALE_CHOICES {
+        assert!(
+            super::validate_ui_scale(choice).is_ok(),
+            "{choice} is a choice"
+        );
+    }
+    for bad in ["", "Auto", "50", "135", "1.5", "300"] {
+        assert!(
+            super::validate_ui_scale(bad).is_err(),
+            "{bad} must be refused"
+        );
+        assert_eq!(super::normalize_ui_scale(bad), "auto");
+    }
+    assert_eq!(super::normalize_ui_scale("175"), "175");
+}

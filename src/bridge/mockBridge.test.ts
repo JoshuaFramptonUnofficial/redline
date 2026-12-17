@@ -582,9 +582,11 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       cacheAutoClean: true,
       crashReports: true,
       videoInApp: true,
+      uiScale: "150",
     });
     expect(await bridge.settings.get()).toEqual(saved);
     expect(saved.videoInApp).toBe(true);
+    expect(saved.uiScale).toBe("150");
 
     const before = await bridge.cache.status();
     expect(before.overThreshold).toBe(true);
@@ -592,6 +594,32 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     expect(cleaned.outcome).toBe("cleaned");
     expect((await bridge.cache.status()).overThreshold).toBe(false);
     expect((await bridge.cache.clean()).outcome).toBe("nothingToClean");
+  });
+
+  describe("interface size", () => {
+    it("starts on auto and refuses a size that is not on the list", async () => {
+      const bridge = bridgeWithExtras();
+      expect((await bridge.settings.get()).uiScale).toBe("auto");
+      const current = await bridge.settings.get();
+      await expect(
+        bridge.settings.set({ ...current, uiScale: "135" as never }),
+      ).rejects.toThrow(/listed interface sizes/);
+      expect((await bridge.settings.get()).uiScale).toBe("auto");
+    });
+
+    it("zooms through the window bridge, keeping the factor between 0.75 and 2.5", async () => {
+      const applied: number[] = [];
+      const bridge = createMockBridge(async () => ({ payload: samplePayload(), signature: "x" }), {
+        onUiScale: (factor) => applied.push(factor),
+      });
+      await bridge.window.setUiScale(1.25);
+      await bridge.window.setUiScale(0.1);
+      await bridge.window.setUiScale(9);
+      expect(applied).toEqual([1.25, 0.75, 2.5]);
+      const size = await bridge.window.size();
+      expect(size.width).toBeGreaterThan(0);
+      expect(typeof bridge.window.onSizeChange(() => {})).toBe("function");
+    });
   });
 
   describe("video", () => {
@@ -619,6 +647,7 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       cacheAutoClean: false,
       crashReports: false,
       videoInApp: false,
+      uiScale: "auto",
     } as const;
 
     it("starts with the in-Redline player on", async () => {

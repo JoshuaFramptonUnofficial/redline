@@ -276,5 +276,16 @@ export const tauriBridge: Bridge = {
         void stopped.then((stop) => stop());
       };
     },
+    async size() {
+      const [inner, scale] = await Promise.all([own().innerSize(), own().scaleFactor()]);
+      return { width: inner.width / scale, height: inner.height / scale };
+    },
+    onSizeChange(listener) {
+      const stopped = own().onResized(() => listener());
+      return () => {
+        void stopped.then((stop) => stop());
+      };
+    },
+    setUiScale: (factor) => invoke<void>("set_ui_scale", { factor }),
   },
 };

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { CacheStatus } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
+import { isUiScaleSetting } from "@/lib/ui-scale";
 import {
   cacheGaugePercent,
   describeLauncherUpdate,
   isStartPage,
   listModOverrides,
+  UI_SCALE_OPTIONS,
 } from "./settings-logic";
 
 const GIB = 1024 ** 3;
@@ -68,5 +70,34 @@ describe("isStartPage", () => {
   it("accepts the three start pages only", () => {
     expect(isStartPage("my-mods")).toBe(true);
     expect(isStartPage("reports")).toBe(false);
+  });
+});
+
+describe("UI_SCALE_OPTIONS", () => {
+  it("lists Auto first, then the seven fixed sizes in order", () => {
+    expect(UI_SCALE_OPTIONS.map((option) => option.id)).toEqual([
+      "auto",
+      "90",
+      "100",
+      "110",
+      "125",
+      "150",
+      "175",
+      "200",
+    ]);
+    expect(UI_SCALE_OPTIONS.map((option) => option.label)).toEqual([
+      "Auto",
+      "90%",
+      "100%",
+      "110%",
+      "125%",
+      "150%",
+      "175%",
+      "200%",
+    ]);
+  });
+
+  it("holds only values the saved settings accept", () => {
+    for (const option of UI_SCALE_OPTIONS) expect(isUiScaleSetting(option.id)).toBe(true);
   });
 });

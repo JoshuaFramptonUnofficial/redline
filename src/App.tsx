@@ -29,6 +29,8 @@ import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 import { Confirm, TickBox } from "@/parts/controls";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
+import type { UiScaleSetting } from "@/lib/ui-scale";
+import { useUiScale } from "@/lib/use-ui-scale";
 import type { FrameNotice, PageEntry } from "@/parts/frame";
 import type { FrameDemo } from "@/parts/parts-page";
 import { NOTICE_SAMPLES } from "@/parts/parts-page/notice-samples";
@@ -119,6 +121,7 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   cacheAutoClean: false,
   crashReports: false,
   videoInApp: true,
+  uiScale: "auto",
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -257,6 +260,15 @@ export default function App() {
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFS);
   const [confirmAutoUpdateOpen, setConfirmAutoUpdateOpen] = useState(false);
   const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS);
+  // Read on its own and first, so the window is not drawn at the wrong size while the rest loads.
+  const [uiScaleSetting, setUiScaleSetting] = useState<UiScaleSetting | null>(null);
+  useUiScale(uiScaleSetting);
+  useEffect(() => {
+    void bridge.settings
+      .get()
+      .then((saved) => setUiScaleSetting((current) => current ?? saved.uiScale))
+      .catch(() => setUiScaleSetting((current) => current ?? "auto"));
+  }, []);
   const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
   const [cleaningCache, setCleaningCache] = useState(false);
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
@@ -443,6 +455,7 @@ export default function App() {
         setUpdatePrefs(nextUpdatePrefs);
         setLauncherVersion(nextLauncherVersion);
         setSettings(nextSettings);
+        setUiScaleSetting(nextSettings.uiScale);
         setActivePage(nextSettings.startPage);
 
         // Measured on its own: on a first start it reads every mod file not yet hashed, which
@@ -2366,15 +2379,23 @@ export default function App() {
 
   const handleChangeSettings = useCallback((next: LauncherSettings) => {
     setSettings(next);
+    setUiScaleSetting(next.uiScale);
     setSnapshot((prev) => (prev ? { ...prev, crashReports: next.crashReports } : prev));
     void bridge.settings
       .set(next)
       .then((saved) => {
         setSettings(saved);
+        setUiScaleSetting(saved.uiScale);
         setSnapshot((prev) => (prev ? { ...prev, crashReports: saved.crashReports } : prev));
       })
       .catch(() => {
-        void bridge.settings.get().then(setSettings).catch(() => {});
+        void bridge.settings
+          .get()
+          .then((saved) => {
+            setSettings(saved);
+            setUiScaleSetting(saved.uiScale);
+          })
+          .catch(() => {});
       });
   }, []);
 

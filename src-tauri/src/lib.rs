@@ -1558,6 +1558,7 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         crash_reports: saved.crash_reports,
         cache_auto_clean: saved.cache_auto_clean,
         video_in_app: saved.video_in_app,
+        ui_scale: mods::normalize_ui_scale(&saved.ui_scale),
     }
 }
 
@@ -1577,6 +1578,7 @@ fn set_launcher_settings(
     app: tauri::AppHandle,
 ) -> Result<mods::LauncherSettings, String> {
     mods::validate_start_page(&settings.start_page)?;
+    mods::validate_ui_scale(&settings.ui_scale)?;
     let dir = state_dir(&app)?;
     let mut saved = state::load_state(&dir);
     saved.start_page = settings.start_page.clone();
@@ -1584,8 +1586,21 @@ fn set_launcher_settings(
     saved.crash_reports = settings.crash_reports;
     saved.cache_auto_clean = settings.cache_auto_clean;
     saved.video_in_app = settings.video_in_app;
+    saved.ui_scale = settings.ui_scale.clone();
     state::save_state(&dir, &saved)?;
     Ok(settings)
+}
+
+/// Zooms the launcher's one webview to `factor` (the interface size). Clamped here to
+/// 0.75..2.5, so the page cannot ask for an unusable size. Does nothing else.
+#[tauri::command]
+fn set_ui_scale(factor: f64, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != window::MAIN_WINDOW {
+        return Err("Only the main window can change the interface size.".to_string());
+    }
+    window
+        .set_zoom(window::clamp_ui_scale(factor))
+        .map_err(|error| format!("Could not change the interface size: {error}"))
 }
 
 /// Opens a listing's video in the player's default browser. Takes only the listing id: Rust
@@ -2442,6 +2457,7 @@ pub fn run() {
         list_queued_support_requests,
         get_launcher_settings,
         set_launcher_settings,
+        set_ui_scale,
         open_listing_video,
         get_listing_video_id,
         get_cache_status,
@@ -2511,6 +2527,7 @@ pub fn run() {
         list_queued_support_requests,
         get_launcher_settings,
         set_launcher_settings,
+        set_ui_scale,
         open_listing_video,
         get_listing_video_id,
         get_cache_status,

@@ -12,7 +12,8 @@ import type {
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { ScanFileRow, SectionTitle } from "@/parts/blocks";
-import { Button, Segmented, Sheet, Switch } from "@/parts/controls";
+import { isUiScaleSetting } from "@/lib/ui-scale";
+import { Button, Segmented, Select, Sheet, Switch } from "@/parts/controls";
 import { GameStatusPage } from "@/screens/game-status";
 import { formatBytes } from "@/screens/mod-page";
 import {
@@ -21,6 +22,7 @@ import {
   isStartPage,
   listModOverrides,
   START_PAGE_OPTIONS,
+  UI_SCALE_OPTIONS,
 } from "./settings-logic";
 
 export interface SettingsSheetProps {
@@ -158,6 +160,22 @@ export function SettingsSheet({
                 if (isStartPage(id)) onChangeSettings({ ...settings, startPage: id });
               }}
             />
+          </Row>
+          <Row
+            divided
+            title="Interface size"
+            detail="Auto makes everything larger as the window grows. Pick a size to keep it fixed."
+          >
+            <div className="w-32">
+              <Select
+                label="Interface size"
+                options={UI_SCALE_OPTIONS}
+                value={settings.uiScale}
+                onChange={(id) => {
+                  if (isUiScaleSetting(id)) onChangeSettings({ ...settings, uiScale: id });
+                }}
+              />
+            </div>
           </Row>
           <Row
             divided

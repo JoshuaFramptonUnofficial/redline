@@ -44,6 +44,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_scale() -> String {
+    "auto".to_string()
+}
+
 fn default_start_page() -> String {
     "home".to_string()
 }
@@ -165,6 +169,10 @@ pub struct LauncherState {
     /// otherwise: a state file that never held the field reads as on.
     #[serde(default = "default_true")]
     pub video_in_app: bool,
+    /// Interface size: `auto` (follows the window) or a fixed percentage from
+    /// `mods::UI_SCALE_CHOICES`. A state file that never held the field reads as auto.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String,
     #[serde(default)]
     pub previous_mod_hashes: BTreeMap<String, String>,
     #[serde(default)]
@@ -200,6 +208,7 @@ impl Default for LauncherState {
             glass_enabled: true,
             cache_auto_clean: false,
             video_in_app: true,
+            ui_scale: default_ui_scale(),
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -444,6 +453,7 @@ mod tests {
             glass_enabled: false,
             cache_auto_clean: true,
             video_in_app: true,
+            ui_scale: "125".to_string(),
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -482,6 +492,18 @@ mod tests {
             r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "videoInApp": true }"#;
         fs::write(dir.path().join(STATE_FILE_NAME), explicit_on).expect("write state");
         assert!(load_state(dir.path()).video_in_app);
+    }
+
+    #[test]
+    fn the_interface_size_is_auto_unless_a_state_file_says_otherwise() {
+        let dir = TempDir::new("ui-scale");
+        let old_json = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1 }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+        assert_eq!(load_state(dir.path()).ui_scale, "auto");
+        assert_eq!(LauncherState::default().ui_scale, "auto");
+        let chosen = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "uiScale": "150" }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), chosen).expect("write state");
+        assert_eq!(load_state(dir.path()).ui_scale, "150");
     }
 
     #[test]

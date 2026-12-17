@@ -1,5 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { bridge } from "@/bridge";
+import { useEffect, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import backdropUrl from "./backdrop.png";
 import { TitleBar } from "./title-bar";
@@ -20,21 +19,6 @@ export function SetupFrame({ glass = true, className, children }: SetupFrameProp
     document.documentElement.dataset.glass = glass ? "on" : "off";
   }, [glass]);
 
-  const [maximized, setMaximized] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    void bridge.window.maximized().then((value) => {
-      if (!cancelled) setMaximized(value);
-    });
-    const stop = bridge.window.onMaximizedChange((value) => {
-      if (!cancelled) setMaximized(value);
-    });
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, []);
-
   return (
     <div
       className={cn(
@@ -54,13 +38,10 @@ export function SetupFrame({ glass = true, className, children }: SetupFrameProp
 
       <TitleBar showWordmark={false} className="relative z-20" />
 
-      <div
-        className={cn(
-          "relative z-10 min-h-0 min-w-0 px-2 pb-2",
-          maximized && "px-4 pb-4",
-        )}
-      >
-        <main className="flex h-full w-full flex-col items-center justify-center overflow-y-auto rounded-2xl bg-card p-6">
+      {/* Same shape as the main frame's page panel: straight under the title bar, flush to the
+          window's edges, bending only at the bottom-right corner. */}
+      <div className="relative z-10 min-h-0 min-w-0">
+        <main className="flex h-full w-full flex-col items-center justify-center overflow-y-auto rounded-br-2xl bg-card p-6">
           {children}
         </main>
       </div>

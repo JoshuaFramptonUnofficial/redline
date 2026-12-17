@@ -373,6 +373,34 @@ pub struct LauncherSettings {
     /// Play videos inside Redline. Absent means on.
     #[serde(default = "default_video_in_app")]
     pub video_in_app: bool,
+    /// Interface size: `auto` or one of `UI_SCALE_CHOICES` as text. Absent means auto.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String,
+}
+
+fn default_ui_scale() -> String {
+    "auto".to_string()
+}
+
+/// The fixed interface sizes in Settings, in percent. `auto` is the other choice.
+pub const UI_SCALE_CHOICES: [&str; 7] = ["90", "100", "110", "125", "150", "175", "200"];
+
+/// Turns a saved interface size into a valid choice: anything unknown reads as `auto`.
+pub fn normalize_ui_scale(value: &str) -> String {
+    if value == "auto" || UI_SCALE_CHOICES.contains(&value) {
+        value.to_string()
+    } else {
+        default_ui_scale()
+    }
+}
+
+/// Refuses an interface size that is not `auto` or one of the listed percentages.
+pub fn validate_ui_scale(value: &str) -> Result<(), String> {
+    if normalize_ui_scale(value) == value {
+        Ok(())
+    } else {
+        Err("Choose Auto or one of the listed interface sizes.".to_string())
+    }
 }
 
 /// Validates a persisted start page choice (`home`, `browse`, or `my-mods`).

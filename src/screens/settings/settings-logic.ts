@@ -5,11 +5,21 @@ import type {
   UpdatePreferences,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
+import { UI_SCALE_PERCENTS, type UiScaleSetting } from "@/lib/ui-scale";
 
 export const START_PAGE_OPTIONS: { id: StartPage; label: string }[] = [
   { id: "home", label: "Home" },
   { id: "browse", label: "Browse" },
   { id: "my-mods", label: "My Mods" },
+];
+
+/** The "Interface size" choices: Auto, then the fixed percentages. */
+export const UI_SCALE_OPTIONS: { id: UiScaleSetting; label: string }[] = [
+  { id: "auto", label: "Auto" },
+  ...UI_SCALE_PERCENTS.map((percent) => ({
+    id: String(percent) as UiScaleSetting,
+    label: `${percent}%`,
+  })),
 ];
 
 export function isStartPage(value: string): value is StartPage {

@@ -118,6 +118,7 @@ describe("a press through the mock bridge", () => {
     cacheAutoClean: false,
     crashReports: false,
     videoInApp: false,
+    uiScale: "auto",
   };
 
   function bridge() {

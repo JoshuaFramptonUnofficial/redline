@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { bridge } from "@/bridge";
 import type { StatusLevel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import backdropUrl from "./backdrop.png";
@@ -74,23 +73,6 @@ export function Frame({
     if (noticeTotal === 0) setNoticesOpen(false);
   }, [noticeTotal]);
 
-  // A window with no frame of its own runs a few pixels past the screen's edges when it is
-  // maximised, which would hide the page's margin on the right and at the bottom.
-  const [maximized, setMaximized] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    void bridge.window.maximized().then((value) => {
-      if (!cancelled) setMaximized(value);
-    });
-    const stop = bridge.window.onMaximizedChange((value) => {
-      if (!cancelled) setMaximized(value);
-    });
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, []);
-
   // Keep the closing pushed page and its backdrop mounted briefly so closing animates out smoothly.
   const hasPushed = Boolean(pushed);
   const lastPushedRef = useRef<{ node: ReactNode; backdrop: string | null } | null>(null);
@@ -164,15 +146,12 @@ export function Frame({
         className="relative z-10"
       />
 
-      <div
-        className={cn(
-          "relative z-10 min-h-0 min-w-0 pr-2 pb-2",
-          maximized && "pr-4 pb-4",
-        )}
-      >
+      {/* The page panel meets the title bar and the strip with straight edges, runs flush to
+          the window's right and bottom edges, and bends only at the bottom-right corner. */}
+      <div className="relative z-10 min-h-0 min-w-0">
         <div
           className={cn(
-            "relative h-full w-full overflow-hidden rounded-tr-2xl rounded-br-2xl rounded-bl-2xl transition-colors duration-(--time-move) ease-(--ease-out)",
+            "relative h-full w-full overflow-hidden rounded-br-2xl transition-colors duration-(--time-move) ease-(--ease-out)",
             showModBackdrop ? "bg-transparent" : "bg-card",
           )}
         >

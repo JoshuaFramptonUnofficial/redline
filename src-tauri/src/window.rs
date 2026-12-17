@@ -43,6 +43,19 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The smallest and largest zoom the interface may ask for.
+const UI_SCALE_MIN: f64 = 0.75;
+const UI_SCALE_MAX: f64 = 2.5;
+
+/// Keeps a requested webview zoom inside 0.75..2.5; anything that is not a number reads as 1.0.
+pub fn clamp_ui_scale(factor: f64) -> f64 {
+    if factor.is_finite() {
+        factor.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
 /// The address the development server serves the interface from. A release build has none.
 #[cfg(dev)]
 fn dev_origin(app: &tauri::App) -> Option<String> {
@@ -80,6 +93,17 @@ mod tests {
 
     fn own(address: &str, dev_origin: Option<&str>) -> bool {
         is_own_page(&Url::parse(address).expect("a valid address"), dev_origin)
+    }
+
+    #[test]
+    fn the_interface_size_is_kept_between_three_quarters_and_two_and_a_half() {
+        assert_eq!(clamp_ui_scale(0.1), 0.75);
+        assert_eq!(clamp_ui_scale(-3.0), 0.75);
+        assert_eq!(clamp_ui_scale(1.0), 1.0);
+        assert_eq!(clamp_ui_scale(1.4), 1.4);
+        assert_eq!(clamp_ui_scale(9.0), 2.5);
+        assert_eq!(clamp_ui_scale(f64::NAN), 1.0);
+        assert_eq!(clamp_ui_scale(f64::INFINITY), 1.0);
     }
 
     const DEV: Option<&str> = Some("http://localhost:1420");
