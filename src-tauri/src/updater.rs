@@ -47,9 +47,31 @@ pub const UPDATER_PUBLIC_KEY_ENV: &str = "REDLINE_UPDATER_PUBLIC_KEY";
 /// Optional environment override for the updater manifest URL (dev/test only).
 pub const UPDATER_MANIFEST_URL_ENV: &str = "REDLINE_UPDATER_URL";
 
-/// Placeholder for the offline Ed25519 updater verifying key (populated in Plan 12).
-/// `None` means self-update gracefully reports `Unavailable` in dev builds unless overridden.
-const EMBEDDED_UPDATER_PUBLIC_KEY_B64: Option<&str> = None;
+/// The closed-beta offline Ed25519 updater verifying key (key id `updater-beta-1`), base64 of
+/// the 32 raw bytes. It is public: it can only verify. A release build trusts this key and
+/// nothing else (the environment override above exists in developer builds only).
+///
+/// Replacing it means shipping a new launcher build with the new key. A launcher that carries
+/// the old key will not accept an update signed with the new one, so players on the old build
+/// must reinstall.
+///
+/// Unit tests see `None` here (see [`embedded_updater_key_b64`]) so no test reaches the real
+/// update server.
+const EMBEDDED_UPDATER_PUBLIC_KEY_B64: Option<&str> =
+    Some("OXK6ZO4TTsqy090C+UNKTcFQZU6iKt8iEhdF7QKoMY8=");
+
+/// The embedded key as the running code sees it: [`EMBEDDED_UPDATER_PUBLIC_KEY_B64`], except in
+/// unit tests, where it is `None` so the "no key configured" path can be tested offline.
+fn embedded_updater_key_b64() -> Option<&'static str> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        EMBEDDED_UPDATER_PUBLIC_KEY_B64
+    }
+}
 
 /// Event emitted while the launcher installer downloads: `{ percent }` (0 to 100).
 pub const UPDATE_PROGRESS_EVENT: &str = "redline://update-progress";
@@ -463,7 +485,13 @@ fn resolve_updater_public_key() -> Option<[u8; 32]> {
         .filter(|value| !value.trim().is_empty());
     #[cfg(not(dev))]
     let from_env: Option<String> = None;
-    let raw = from_env.or_else(|| EMBEDDED_UPDATER_PUBLIC_KEY_B64.map(str::to_string))?;
+    pick_updater_public_key(from_env, embedded_updater_key_b64())
+}
+
+/// Chooses the override when there is one (developer builds), otherwise the embedded key, and
+/// decodes it. A release build always calls this with `from_env == None`.
+fn pick_updater_public_key(from_env: Option<String>, embedded: Option<&str>) -> Option<[u8; 32]> {
+    let raw = from_env.or_else(|| embedded.map(str::to_string))?;
     let decoded = BASE64.decode(raw.trim()).ok()?;
     let key: [u8; 32] = decoded.try_into().ok()?;
     // Reject all-zero placeholder keys.
@@ -511,7 +539,7 @@ fn build_updater_http_client(policy: UpdaterHostPolicy) -> Result<reqwest::Clien
 
 /// Checks for a newer signed Redline launcher update using the configured
 /// endpoint and Ed25519 key. Gracefully returns [`UpdateCheckResult::Unavailable`]
-/// when offline or when no production updater key is configured yet.
+/// when offline or when no updater key is configured in this build.
 pub async fn check_launcher_update(runtime: &UpdaterRuntime) -> UpdateCheckResult {
     let Some(public_key) = resolve_updater_public_key() else {
         return UpdateCheckResult::Unavailable {
@@ -1249,6 +1277,25 @@ mod tests {
         .expect("serialize failed");
         assert_eq!(failed["outcome"], "failed");
         assert_eq!(failed["reason"], "nope");
+    }
+
+    #[test]
+    fn release_resolution_yields_the_embedded_updater_key() {
+        // A release build has no environment override, so it resolves to the embedded constant.
+        let key = pick_updater_public_key(None, EMBEDDED_UPDATER_PUBLIC_KEY_B64)
+            .expect("the closed-beta updater key is embedded");
+        assert_eq!(
+            BASE64.encode(key).as_str(),
+            "OXK6ZO4TTsqy090C+UNKTcFQZU6iKt8iEhdF7QKoMY8="
+        );
+        assert!(key.iter().any(|&b| b != 0));
+        // An override (developer builds only) wins; nothing at all means unavailable.
+        let other = BASE64.encode([7u8; 32]);
+        assert_eq!(
+            pick_updater_public_key(Some(other), EMBEDDED_UPDATER_PUBLIC_KEY_B64),
+            Some([7u8; 32])
+        );
+        assert_eq!(pick_updater_public_key(None, None), None);
     }
 
     #[test]

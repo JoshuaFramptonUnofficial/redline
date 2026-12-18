@@ -171,8 +171,8 @@ pub fn resolve_runtime_api() -> (String, ApiHostPolicy) {
 ///
 /// Developer builds accept a local `REDLINE_DEV_MASTER_PUB` (if provided) and the
 /// bundled public `dev` test key (`fixtures/catalogue/dev.pub`). Release builds
-/// never include the dev key; the production offline master public key is embedded
-/// when real keys are created in Plan 12.
+/// never include the dev key; they trust only the embedded closed-beta master public key
+/// (`catalogue/trust.rs`).
 pub fn resolve_verification_keys() -> Vec<VerificationKey> {
     #[cfg(dev)]
     {
@@ -193,7 +193,7 @@ pub fn resolve_verification_keys() -> Vec<VerificationKey> {
     }
     #[cfg(not(dev))]
     {
-        Vec::new()
+        super::trust::release_verification_keys()
     }
 }
 

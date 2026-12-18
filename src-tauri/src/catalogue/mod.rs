@@ -23,6 +23,7 @@ use std::path::Path;
 
 pub mod cache;
 pub mod fetch;
+pub mod trust;
 
 #[cfg(dev)]
 pub mod dev_catalogue;

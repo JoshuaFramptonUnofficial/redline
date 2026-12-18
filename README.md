@@ -37,6 +37,13 @@ npm run check       # type-check, lint and tests for the interface; format, lint
 
 `fixtures/catalogue/` holds a made-up catalogue and the `dev` key that signs it. Developer builds trust that key and nothing else; a release build never does. `npm run catalogue` rebuilds the file. The real keys are made by hand, outside this repository.
 
+## Release builds
+
+- **Embedded keys (public, verify only):** the closed-beta offline master key that authorises the catalogue's server signing keys, in `src-tauri/src/catalogue/trust.rs`; the updater key (id `updater-beta-1`), `EMBEDDED_UPDATER_PUBLIC_KEY_B64` in `src-tauri/src/updater.rs`. A release build trusts these two and nothing else: the `dev` test key and the `REDLINE_*` environment overrides exist in developer builds only.
+- **Replacing a key** means putting the new public key in the same place and shipping a new build. A launcher that carries the old key cannot be moved to a new one over the network, so players on the old build install the new one by hand.
+- **The installer:** `npm run tauri build` makes one NSIS setup under `<target dir>/release/bundle/nsis/` (set `CARGO_TARGET_DIR` to a folder on a fast local drive for the Rust build, and close any running `tauri dev` window first). It installs for the current user only, with no administrator prompt, in English, and registers `wotwmods://` for that user (removed again on uninstall).
+- **SmartScreen:** the setup is not code-signed yet, so Windows SmartScreen warns on the first run: More info, then Run anyway.
+
 ## Diagnostics and file scanning
 
 - **Scan a file…** (in Settings): lets any user pick a local `.wotwmod` or `.zip` file via Rust's native file picker and scan it with Microsoft Defender (`MpCmdRun.exe -Scan -ScanType 3 -DisableRemediation`) without installing or removing anything.

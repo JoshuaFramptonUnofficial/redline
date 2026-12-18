@@ -755,3 +755,41 @@ fn a_pack_only_listing_keeps_its_flag_and_an_ordinary_one_has_none() {
         assert!(written["listings"][0].get("packOnly").is_none());
     }
 }
+
+#[test]
+fn release_key_list_holds_the_embedded_master_key_and_nothing_else() {
+    let keys = trust::release_verification_keys();
+    assert_eq!(keys.len(), 1, "a release build trusts exactly one key");
+    let VerificationKey::Master(master) = &keys[0] else {
+        panic!("the release key must be the offline master key");
+    };
+    let decoded = BASE64
+        .decode(trust::CLOSED_BETA_MASTER_PUBLIC_KEY_B64)
+        .expect("embedded master key is canonical base64");
+    assert_eq!(decoded.len(), 32);
+    assert_eq!(master.public_key.as_slice(), decoded.as_slice());
+    assert!(master.public_key.iter().any(|&b| b != 0));
+}
+
+#[test]
+fn release_keys_refuse_a_catalogue_authorised_by_a_different_master() {
+    let other_master = SigningKey::from_bytes(&[10u8; 32]);
+    let server = SigningKey::from_bytes(&[20u8; 32]);
+    let envelope = master_signed_envelope(
+        &other_master,
+        &server,
+        "server-2026q4",
+        "server-2026q4",
+        "2026-12-01T00:00:00Z",
+        "2027-03-01T00:00:00Z",
+        &payload_with_number(3),
+    );
+    // 2026-12-14T12:00:00Z
+    let result = parse_and_verify_any(
+        envelope.as_bytes(),
+        &trust::release_verification_keys(),
+        None,
+        1_797_249_600,
+    );
+    assert!(matches!(result, Err(CatalogueError::BadSignature)));
+}
