@@ -34,3 +34,15 @@ export {
 } from "./scan-file-row";
 export { StatCell, type StatCellProps } from "./stat-cell";
 export { CopyLine, type CopyLineProps } from "./copy-line";
+export { HumanCheck, type HumanCheckProps } from "./human-check";
+export { VerifyAndSend, type VerifyAndSendProps } from "./verify-and-send";
+export { useHumanCheck, type HumanCheckHandle } from "./use-human-check";
+export {
+  HUMAN_CHECK_ORIGIN,
+  HUMAN_CHECK_URL,
+  humanCheckGate,
+  humanCheckRefusedNotice,
+  humanCheckReducer,
+  type HumanCheckGate,
+  type HumanCheckState,
+} from "./human-check-logic";

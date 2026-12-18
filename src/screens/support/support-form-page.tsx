@@ -4,16 +4,25 @@ import {
   ChevronLeft,
   CloudOff,
   Send,
+  ShieldCheck,
   TriangleAlert,
   X,
 } from "lucide-react";
 import type {
   QueuedSupportRequest,
+  SendQueuedResult,
   SubmitSupportInput,
   SubmitSupportResult,
   SupportTopic,
 } from "@/bridge/types";
-import { SectionTitle } from "@/parts/blocks";
+import {
+  HumanCheck,
+  SectionTitle,
+  VerifyAndSend,
+  humanCheckGate,
+  humanCheckRefusedNotice,
+  useHumanCheck,
+} from "@/parts/blocks";
 import {
   Button,
   Field,
@@ -45,6 +54,10 @@ export interface SupportFormPageProps {
   onSubmit: (input: SubmitSupportInput) => Promise<SubmitSupportResult>;
   onFlushOutbox: () => Promise<void>;
   onCancelQueued: (queueId: string) => Promise<void>;
+  /** Sends one queued request with a fresh quick-check token ("Verify and send"). */
+  onSendQueued: (queueId: string, turnstileToken: string) => Promise<SendQueuedResult>;
+  /** True where there is no real window (a plain browser): the quick check passes without a frame. */
+  humanCheckStandIn?: boolean;
 }
 
 type SupportNotice = {
@@ -66,7 +79,11 @@ export function SupportFormPage({
   onSubmit,
   onFlushOutbox,
   onCancelQueued,
+  onSendQueued,
+  humanCheckStandIn = false,
 }: SupportFormPageProps) {
+  const humanCheck = useHumanCheck({ standIn: humanCheckStandIn });
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [topic, setTopic] = useState<SupportTopic | null>(null);
   const [description, setDescription] = useState("");
   const [contact, setContact] = useState("");
@@ -166,6 +183,15 @@ export function SupportFormPage({
 
     if (!topic) return;
 
+    // The quick check: no token yet means wait (an amber notice, the button stays pressable). A
+    // check that could not load sends without one, so a request can still be saved for later when
+    // the server cannot be reached; a server that does want the check says so below.
+    const gate = humanCheckGate(humanCheck.state, true);
+    if (gate.action === "blocked") {
+      setNotice({ title: gate.title, detail: gate.detail });
+      return;
+    }
+
     setErrors({});
     setNotice(null);
     setSubmitting(true);
@@ -177,6 +203,7 @@ export function SupportFormPage({
         topic,
         description: description.trim(),
         contact: trimmedContact.length > 0 ? trimmedContact : null,
+        turnstileToken: gate.token,
       });
 
       if (result.outcome === "submitted") {
@@ -198,12 +225,7 @@ export function SupportFormPage({
       }
 
       if (result.outcome === "turnstileRequired") {
-        setNotice({
-          title: "Verification required",
-          detail:
-            result.message ||
-            "The server requires verification before accepting this request. Your message is still here.",
-        });
+        setNotice(humanCheckRefusedNotice(humanCheck.state, "message"));
         return;
       }
 
@@ -233,6 +255,8 @@ export function SupportFormPage({
         detail,
       });
     } finally {
+      // A token works once: whatever happened, ask the check for a fresh one.
+      humanCheck.resetToken();
       setSubmitting(false);
     }
   }
@@ -365,6 +389,8 @@ export function SupportFormPage({
             </p>
           </div>
 
+          <HumanCheck check={humanCheck} />
+
           {notice && (
             <div
               role="alert"
@@ -463,7 +489,16 @@ export function SupportFormPage({
                   </div>
                 )}
 
-                <div className="flex justify-end">
+                {verifyingId === item.queueId && (
+                  <VerifyAndSend
+                    standIn={humanCheckStandIn}
+                    noun="request"
+                    onSend={(token) => onSendQueued(item.queueId, token)}
+                    onClose={() => setVerifyingId(null)}
+                  />
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="plain"
                     icon={X}
@@ -471,6 +506,15 @@ export function SupportFormPage({
                   >
                     Cancel
                   </Button>
+                  {item.needsVerification && verifyingId !== item.queueId && (
+                    <Button
+                      variant="plain"
+                      icon={ShieldCheck}
+                      onClick={() => setVerifyingId(item.queueId)}
+                    >
+                      Verify and send
+                    </Button>
+                  )}
                 </div>
               </div>
             ))}

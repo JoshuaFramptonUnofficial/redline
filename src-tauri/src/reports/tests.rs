@@ -687,6 +687,302 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
 }
 
 #[test]
+fn verify_and_send_sends_one_queued_item_with_a_fresh_token_and_keeps_the_flush_as_it_was() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("verify-and-send");
+        let plain_report = SubmitBugReportInput {
+            subject: ReportSubject::Mod,
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            launcher_version: None,
+            version: Some("2.2.1".to_string()),
+            game_build: Some(27_174_492),
+            title: "Queued with no files".to_string(),
+            description: "Saved while the server was unreachable.".to_string(),
+            steps: "Step 1".to_string(),
+            reporter_discord: None,
+            not_working_on_build: false,
+            attachment_ids: Vec::new(),
+            attach_log: false,
+            attach_launcher_log: false,
+            turnstile_token: Some("must-not-be-stored".to_string()),
+        };
+        let log_file = attachments::MultipartFile {
+            field_name: "log".to_string(),
+            file_name: "Player.log".to_string(),
+            content_type: "text/plain; charset=utf-8".to_string(),
+            bytes: b"scrubbed log line\n".to_vec(),
+        };
+        let with_files = outbox::enqueue_bug_report(
+            dir.path(),
+            &plain_report,
+            std::slice::from_ref(&log_file),
+            true,
+            false,
+            "2026-12-18T10:00:00Z".to_string(),
+        )
+        .expect("enqueue report with a file");
+        let without_files = outbox::enqueue_bug_report(
+            dir.path(),
+            &plain_report,
+            &[],
+            false,
+            false,
+            "2026-12-18T10:01:00Z".to_string(),
+        )
+        .expect("enqueue report without files");
+        let support = outbox::enqueue_support_request(
+            dir.path(),
+            &SubmitSupportInput {
+                topic: SupportTopic::Download,
+                description: "Download stops at ninety percent.".to_string(),
+                contact: None,
+                turnstile_token: Some("must-not-be-stored".to_string()),
+            },
+            "2026-12-18T10:02:00Z".to_string(),
+        )
+        .expect("enqueue support");
+
+        // A token never reaches the queue file.
+        let queue_path = dir.path().join("outbox").join("outbox.json");
+        let queue_file = fs::read_to_string(&queue_path).expect("read the queue file");
+        assert!(!queue_file.contains("must-not-be-stored"));
+
+        // The server accepts one token only, and answers by how it is told to.
+        let mode = Arc::new(Mutex::new("verify".to_string()));
+        let mode_clone = Arc::clone(&mode);
+        let received = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let received_clone = Arc::clone(&received);
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            received_clone.lock().unwrap().push(req.clone());
+            let body = String::from_utf8_lossy(&req.body).into_owned();
+            let current = mode_clone.lock().unwrap().clone();
+            match (current.as_str(), req.method.as_str(), req.target.as_str()) {
+                ("rate", "POST", _) => MockResponse::json(
+                    429,
+                    r#"{"error":{"code":"RATE_LIMITED","message":"Too many requests.","requestId":"req-r"}}"#,
+                )
+                .with_header("Retry-After", "30"),
+                ("verify", "POST", "/reports") if body.contains("good-token") => {
+                    // The report with a file travels as multipart, the other as JSON.
+                    let id = if body.contains("name=\"log\"") { "301" } else { "303" };
+                    MockResponse::json(
+                        201,
+                        format!(
+                            r#"{{"id":"srv-report-{id}","status":"open","createdAt":"2026-12-18T10:05:00Z"}}"#
+                        ),
+                    )
+                }
+                ("verify", "POST", "/support") if body.contains("good-token") => {
+                    MockResponse::json(
+                        201,
+                        r#"{"id":"srv-support-302","status":"new","createdAt":"2026-12-18T10:06:00Z"}"#,
+                    )
+                }
+                ("verify", "POST", _) => MockResponse::json(
+                    403,
+                    r#"{"error":{"code":"TURNSTILE_FAILED","message":"Human verification failed.","requestId":"req-t"}}"#,
+                ),
+                _ => MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-503"}}"#,
+                ),
+            }
+        }));
+        let sent_requests = || received.lock().unwrap().len();
+
+        // The plain flush still carries no token, so every item is marked as needing one.
+        let flushed =
+            outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(flushed.sent_reports + flushed.sent_support, 0);
+        assert_eq!(flushed.remaining_reports.len(), 2);
+        assert!(flushed.remaining_reports.iter().all(|r| r.needs_verification));
+        assert!(flushed.remaining_support.iter().all(|s| s.needs_verification));
+        assert_eq!(sent_requests(), 3);
+        assert!(
+            received
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| !String::from_utf8_lossy(&req.body).contains("turnstileToken"))
+        );
+
+        // A missing, oversized or odd token never leaves the PC.
+        for bad in [
+            String::new(),
+            "   ".to_string(),
+            "x".repeat(outbox::MAX_TURNSTILE_TOKEN_LEN + 1),
+            "has a space".to_string(),
+        ] {
+            let refused = outbox::send_queued_report(
+                dir.path(),
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                &with_files.queue_id,
+                &bad,
+            )
+            .await;
+            assert_eq!(refused.outcome, super::SendQueuedOutcome::Failed);
+            assert!(refused.message.is_some());
+            assert_eq!(refused.snapshot.reports.len(), 2);
+        }
+        assert_eq!(sent_requests(), 3, "a refused token sends nothing");
+
+        // An item that is not in the queue is refused without a request, and a report's id
+        // does not send a support request.
+        let gone = outbox::send_queued_report(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            "rep-0-0-0",
+            "good-token",
+        )
+        .await;
+        assert_eq!(gone.outcome, super::SendQueuedOutcome::Failed);
+        let wrong_kind = outbox::send_queued_support(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &with_files.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(wrong_kind.outcome, super::SendQueuedOutcome::Failed);
+        assert_eq!(sent_requests(), 3);
+
+        // The server refuses the token: the item stays, still needing verification.
+        let refused = outbox::send_queued_report(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &with_files.queue_id,
+            "bad-token",
+        )
+        .await;
+        assert_eq!(refused.outcome, super::SendQueuedOutcome::NeedsVerification);
+        assert_eq!(refused.message.as_deref(), Some("Human verification failed."));
+        assert_eq!(refused.snapshot.reports.len(), 2);
+        assert_eq!(refused.snapshot.reports[0].queue_id, with_files.queue_id);
+        assert!(refused.snapshot.reports[0].needs_verification);
+        assert!(outbox::blobs_dir_for(dir.path(), &with_files.queue_id).is_dir());
+        assert_eq!(sent_requests(), 4);
+
+        // A rate limit keeps the item and says when to try again.
+        *mode.lock().unwrap() = "rate".to_string();
+        let limited = outbox::send_queued_support(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &support.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(limited.outcome, super::SendQueuedOutcome::RateLimited);
+        assert_eq!(limited.retry_after_secs, Some(30));
+        assert_eq!(limited.snapshot.support.len(), 1);
+
+        // A server that cannot be reached keeps the item exactly as it was.
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind a port to close");
+        let closed_url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let down = outbox::send_queued_report(
+            dir.path(),
+            &closed_url,
+            ApiHostPolicy::LoopbackOnly,
+            &without_files.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(down.outcome, super::SendQueuedOutcome::Unreachable);
+        assert_eq!(down.snapshot.reports.len(), 2);
+        assert_eq!(down.snapshot.support.len(), 1);
+
+        // The good token sends that one report (multipart, with its file) and nothing else.
+        *mode.lock().unwrap() = "verify".to_string();
+        let before = sent_requests();
+        let sent = outbox::send_queued_report(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &with_files.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(sent.outcome, super::SendQueuedOutcome::Sent);
+        assert_eq!(sent.message, None);
+        assert_eq!(sent.snapshot.reports.len(), 1);
+        assert_eq!(sent.snapshot.reports[0].queue_id, without_files.queue_id);
+        assert_eq!(sent.snapshot.support.len(), 1);
+        assert_eq!(sent_requests(), before + 1);
+        assert!(!outbox::blobs_dir_for(dir.path(), &with_files.queue_id).exists());
+        assert_eq!(
+            state::load_state(dir.path()).my_report_ids,
+            vec!["srv-report-301"]
+        );
+        {
+            let all = received.lock().unwrap();
+            let last = all.last().expect("the last request");
+            assert_eq!(
+                (last.method.as_str(), last.target.as_str()),
+                ("POST", "/reports")
+            );
+            let body = String::from_utf8_lossy(&last.body).into_owned();
+            assert!(body.contains("name=\"turnstileToken\"\r\n\r\ngood-token\r\n"));
+            assert!(body.contains("name=\"log\""));
+        }
+
+        // The JSON path (no files) and the support path carry the token as well.
+        let sent_plain = outbox::send_queued_report(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &without_files.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(sent_plain.outcome, super::SendQueuedOutcome::Sent);
+        {
+            let all = received.lock().unwrap();
+            let last = all.last().expect("the last request");
+            let json: serde_json::Value = serde_json::from_slice(&last.body).expect("a JSON body");
+            assert_eq!(json["turnstileToken"], "good-token");
+        }
+        let sent_support = outbox::send_queued_support(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &support.queue_id,
+            "good-token",
+        )
+        .await;
+        assert_eq!(sent_support.outcome, super::SendQueuedOutcome::Sent);
+        assert!(sent_support.snapshot.reports.is_empty());
+        assert!(sent_support.snapshot.support.is_empty());
+        {
+            let all = received.lock().unwrap();
+            let last = all.last().expect("the last request");
+            assert_eq!(last.target, "/support");
+            let json: serde_json::Value = serde_json::from_slice(&last.body).expect("a JSON body");
+            assert_eq!(json["turnstileToken"], "good-token");
+        }
+
+        // Nothing is left behind, and the token is in no file of the queue.
+        let leftovers = outbox::snapshot_outbox(dir.path());
+        assert!(leftovers.reports.is_empty() && leftovers.support.is_empty());
+        let queue_file = fs::read_to_string(&queue_path).expect("read the queue file");
+        assert!(!queue_file.contains("good-token"));
+        assert_eq!(
+            state::load_state(dir.path()).my_report_ids,
+            vec!["srv-report-303", "srv-report-301"]
+        );
+    });
+}
+
+#[test]
 fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

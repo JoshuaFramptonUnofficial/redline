@@ -677,6 +677,31 @@ pub struct FlushOutboxResult {
     pub remaining_support: Vec<QueuedSupportRequest>,
 }
 
+/// How one "Verify and send" of a single queued item ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendQueuedOutcome {
+    /// Sent; the item and its files are gone from the queue.
+    Sent,
+    /// The server still wants the human check; the item stays and needs a fresh check.
+    NeedsVerification,
+    RateLimited,
+    Unreachable,
+    /// Refused for another reason, or the item is no longer in the queue.
+    Failed,
+}
+
+/// The answer to sending one queued item: how it went, a plain message when it did not, and the
+/// queue as it stands now. It never carries the human-check token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendQueuedResult {
+    pub outcome: SendQueuedOutcome,
+    pub message: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub snapshot: QueuedSubmissionsSnapshot,
+}
+
 /// Validates an opaque server resource ID (UUID or safe ASCII slug) before
 /// interpolating it into a URL path segment.
 pub fn is_valid_resource_id(id: &str) -> bool {

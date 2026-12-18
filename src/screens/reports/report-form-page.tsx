@@ -24,7 +24,13 @@ import type {
   SubmitBugReportResult,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
-import { SectionTitle } from "@/parts/blocks";
+import {
+  HumanCheck,
+  SectionTitle,
+  humanCheckGate,
+  humanCheckRefusedNotice,
+  useHumanCheck,
+} from "@/parts/blocks";
 import {
   Button,
   Field,
@@ -88,6 +94,8 @@ export interface ReportFormPageProps {
   onPrepareRecentLog: () => Promise<PreparedLogSummary>;
   onPrepareLauncherLog: () => Promise<PreparedLogSummary>;
   onSubmit: (input: SubmitBugReportInput) => Promise<SubmitBugReportResult>;
+  /** True where there is no real window (a plain browser): the quick check passes without a frame. */
+  humanCheckStandIn?: boolean;
   onDone: (result: {
     outcome: "submitted" | "queued";
     id: string;
@@ -118,8 +126,10 @@ export function ReportFormPage({
   onPrepareRecentLog,
   onPrepareLauncherLog,
   onSubmit,
+  humanCheckStandIn = false,
   onDone,
 }: ReportFormPageProps) {
+  const humanCheck = useHumanCheck({ standIn: humanCheckStandIn });
   const effectiveInitialSelection =
     initialSubject === "launcher"
       ? REDLINE_SUBJECT_ID
@@ -510,6 +520,15 @@ export function ReportFormPage({
       return;
     }
 
+    // The quick check: no token yet means wait (an amber notice, the button stays pressable). A
+    // check that could not load sends without one, so a report can still be saved for later when
+    // the server cannot be reached; a server that does want the check says so below.
+    const gate = humanCheckGate(humanCheck.state, true);
+    if (gate.action === "blocked") {
+      setSubmitNotice({ title: gate.title, detail: gate.detail });
+      return;
+    }
+
     setErrors({});
     setSubmitNotice(null);
     setSubmitting(true);
@@ -532,7 +551,7 @@ export function ReportFormPage({
     });
 
     try {
-      const result = await onSubmit(payload);
+      const result = await onSubmit({ ...payload, turnstileToken: gate.token });
 
       if (result.outcome === "submitted") {
         await onClearDraftAttachments().catch(() => undefined);
@@ -557,12 +576,7 @@ export function ReportFormPage({
       }
 
       if (result.outcome === "turnstileRequired") {
-        setSubmitNotice({
-          title: "Verification required",
-          detail:
-            result.message ||
-            "The server requires verification before accepting this report. Your draft is still here.",
-        });
+        setSubmitNotice(humanCheckRefusedNotice(humanCheck.state, "draft"));
         return;
       }
 
@@ -595,6 +609,8 @@ export function ReportFormPage({
         detail,
       });
     } finally {
+      // A token works once: whatever happened, ask the check for a fresh one.
+      humanCheck.resetToken();
       setSubmitting(false);
     }
   }
@@ -1093,6 +1109,8 @@ export function ReportFormPage({
                   )}
                 </div>
               )}
+
+              <HumanCheck check={humanCheck} />
 
               {submitNotice && (
                 <div

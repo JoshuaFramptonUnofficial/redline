@@ -706,6 +706,23 @@ export interface QueuedSubmissionsSnapshot {
   support: QueuedSupportRequest[];
 }
 
+/** How "Verify and send" of one queued item ended. */
+export type SendQueuedOutcome =
+  | "sent"
+  | "needsVerification"
+  | "rateLimited"
+  | "unreachable"
+  | "failed";
+
+export interface SendQueuedResult {
+  outcome: SendQueuedOutcome;
+  /** A plain sentence when the item was not sent. */
+  message: string | null;
+  retryAfterSecs: number | null;
+  /** The queue as it stands now. */
+  snapshot: QueuedSubmissionsSnapshot;
+}
+
 export interface FlushOutboxResult {
   sentReports: number;
   sentSupport: number;
@@ -736,6 +753,11 @@ export interface ReportsBridge {
   saveAttachment(attachmentId: string): Promise<SaveAttachmentResult>;
   flushOutbox(): Promise<FlushOutboxResult>;
   cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;
+  /**
+   * Sends one queued item with a fresh human-check token ("Verify and send"). The token is used
+   * once, for this request only, and never stored.
+   */
+  sendQueued(queueId: string, turnstileToken: string): Promise<SendQueuedResult>;
 }
 
 /** Support form submission and offline outbox (F15, F13). */
@@ -744,6 +766,11 @@ export interface SupportBridge {
   listQueued(): Promise<QueuedSupportRequest[]>;
   flushOutbox(): Promise<FlushOutboxResult>;
   cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;
+  /**
+   * Sends one queued item with a fresh human-check token ("Verify and send"). The token is used
+   * once, for this request only, and never stored.
+   */
+  sendQueued(queueId: string, turnstileToken: string): Promise<SendQueuedResult>;
 }
 
 export type StartPage = "home" | "browse" | "my-mods";

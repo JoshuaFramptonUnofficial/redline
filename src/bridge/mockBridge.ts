@@ -45,6 +45,7 @@ import type {
   ReportsBridge,
   SaveAttachmentResult,
   ScanFileResult,
+  SendQueuedResult,
   SettingsBridge,
   SetupBridge,
   SetupSnapshot,
@@ -928,10 +929,22 @@ const MOCK_PREVIEW_SEED_REPORTS: BugReport[] = [
   },
 ];
 
-function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
+/** Where a human-check token reached the stand-in (tests only): a new send, or "Verify and send". */
+export type MockTokenSource = "report" | "support" | "queued";
+
+interface MockReportsOptions {
+  seedReports?: readonly BugReport[];
+  /** Items already waiting in the offline queue (tests only). */
+  seedQueuedReports?: readonly QueuedBugReport[];
+  seedQueuedSupport?: readonly QueuedSupportRequest[];
+  onTurnstileToken?: (source: MockTokenSource, token: string | null) => void;
+}
+
+function createMockReportsAndSupport(options: MockReportsOptions = {}): {
   reports: ReportsBridge;
   support: SupportBridge;
 } {
+  const { seedReports = [], onTurnstileToken } = options;
   const reportsList: BugReport[] = seedReports.map((report) => ({
     ...report,
     attachments: report.attachments.map((att) => ({ ...att })),
@@ -939,8 +952,8 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
   const myReportIds: string[] = [];
   const meTooIds = new Set<string>();
   const flaggedIds = new Set<string>();
-  const queuedReports: QueuedBugReport[] = [];
-  const queuedSupport: QueuedSupportRequest[] = [];
+  const queuedReports: QueuedBugReport[] = (options.seedQueuedReports ?? []).map((item) => ({ ...item }));
+  const queuedSupport: QueuedSupportRequest[] = (options.seedQueuedSupport ?? []).map((item) => ({ ...item }));
   const draftAttachments: DraftAttachment[] = [];
   const publicAttachments = new Map<
     string,
@@ -966,45 +979,92 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
     };
   }
 
+  /** Turns a queued report into a live one, as the server would once it accepts it. */
+  function publishQueuedReport(queued: QueuedBugReport): void {
+    const id = `mock-report-${nextReportSeq++}`;
+    const nowIso = new Date().toISOString();
+    reportsList.unshift({
+      id,
+      subject: queued.subject,
+      modId: queued.modId,
+      launcherVersion: queued.launcherVersion,
+      version: queued.version,
+      gameBuild: queued.gameBuild,
+      title: queued.title,
+      description: queued.description,
+      steps: queued.steps,
+      reporterDiscord: queued.reporterDiscord,
+      status: "open",
+      knownKind: null,
+      fixedInVersion: null,
+      isGameBug: false,
+      notWorkingOnBuild: queued.notWorkingOnBuild,
+      creatorReply: null,
+      creatorReplyAt: null,
+      meTooCount: 0,
+      createdAt: queued.createdAt,
+      updatedAt: nowIso,
+      attachments: [],
+    });
+    myReportIds.unshift(id);
+  }
+
+  /** The most a token may be, as in Rust (`MAX_TURNSTILE_TOKEN_LEN`). */
+  const MAX_TOKEN_LENGTH = 2048;
+  const TOKEN_REFUSED = "The quick check gave an answer Redline cannot use. Try it again.";
+
   async function flushOutbox(): Promise<FlushOutboxResult> {
-    const sentReports = queuedReports.length;
-    const sentSupport = queuedSupport.length;
-    while (queuedReports.length > 0) {
-      const queued = queuedReports.shift()!;
-      const id = `mock-report-${nextReportSeq++}`;
-      const nowIso = new Date().toISOString();
-      reportsList.unshift({
-        id,
-        subject: queued.subject,
-        modId: queued.modId,
-        launcherVersion: queued.launcherVersion,
-        version: queued.version,
-        gameBuild: queued.gameBuild,
-        title: queued.title,
-        description: queued.description,
-        steps: queued.steps,
-        reporterDiscord: queued.reporterDiscord,
-        status: "open",
-        knownKind: null,
-        fixedInVersion: null,
-        isGameBug: false,
-        notWorkingOnBuild: queued.notWorkingOnBuild,
-        creatorReply: null,
-        creatorReplyAt: null,
-        meTooCount: 0,
-        createdAt: queued.createdAt,
-        updatedAt: nowIso,
-        attachments: [],
-      });
-      myReportIds.unshift(id);
+    // Like the real server, the stand-in will not take an item that needs the human check
+    // without a token, and a flush carries none: such items stay until "Verify and send".
+    let sentReports = 0;
+    let sentSupport = 0;
+    for (let i = 0; i < queuedReports.length; ) {
+      if (queuedReports[i].needsVerification) {
+        i += 1;
+        continue;
+      }
+      publishQueuedReport(queuedReports.splice(i, 1)[0]);
+      sentReports += 1;
     }
-    queuedSupport.length = 0;
+    for (let i = 0; i < queuedSupport.length; ) {
+      if (queuedSupport[i].needsVerification) {
+        i += 1;
+        continue;
+      }
+      queuedSupport.splice(i, 1);
+      sentSupport += 1;
+    }
     return {
       sentReports,
       sentSupport,
-      remainingReports: [],
-      remainingSupport: [],
+      remainingReports: queuedReports.map((item) => ({ ...item })),
+      remainingSupport: queuedSupport.map((item) => ({ ...item })),
     };
+  }
+
+  async function sendQueued(queueId: string, turnstileToken: string): Promise<SendQueuedResult> {
+    const refused = (message: string): SendQueuedResult => ({
+      outcome: "failed",
+      message,
+      retryAfterSecs: null,
+      snapshot: snapshotQueued(),
+    });
+    const token = typeof turnstileToken === "string" ? turnstileToken.trim() : "";
+    if (token.length === 0) return refused("Finish the quick check first.");
+    if (token.length > MAX_TOKEN_LENGTH) return refused(TOKEN_REFUSED);
+
+    const reportIdx = queuedReports.findIndex((item) => item.queueId === queueId);
+    const supportIdx = queuedSupport.findIndex((item) => item.queueId === queueId);
+    if (reportIdx < 0 && supportIdx < 0) {
+      return refused("This item is no longer waiting to send.");
+    }
+    onTurnstileToken?.("queued", token);
+    if (reportIdx >= 0) {
+      publishQueuedReport(queuedReports.splice(reportIdx, 1)[0]);
+    } else {
+      queuedSupport.splice(supportIdx, 1);
+    }
+    return { outcome: "sent", message: null, retryAfterSecs: null, snapshot: snapshotQueued() };
   }
 
   async function cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot> {
@@ -1272,6 +1332,10 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
         };
       }
 
+      if ((input.turnstileToken ?? "").trim().length > MAX_TOKEN_LENGTH) {
+        return { outcome: "failed", message: TOKEN_REFUSED, requestId: null };
+      }
+      onTurnstileToken?.("report", input.turnstileToken?.trim() || null);
       const id = `mock-report-${nextReportSeq++}`;
       const createdAt = new Date().toISOString();
       const attached: PublicReportAttachment[] = [];
@@ -1385,6 +1449,7 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
 
     flushOutbox,
     cancelQueued,
+    sendQueued,
   };
 
   const support: SupportBridge = {
@@ -1397,6 +1462,10 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
           requestId: null,
         };
       }
+      if ((input.turnstileToken ?? "").trim().length > MAX_TOKEN_LENGTH) {
+        return { outcome: "failed", message: TOKEN_REFUSED, requestId: null };
+      }
+      onTurnstileToken?.("support", input.turnstileToken?.trim() || null);
       const id = `mock-support-${nextSupportSeq++}`;
       const createdAt = new Date().toISOString();
       return { outcome: "submitted", id, status: "new", createdAt };
@@ -1408,6 +1477,7 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
 
     flushOutbox,
     cancelQueued,
+    sendQueued,
   };
 
   return { reports, support };
@@ -1457,6 +1527,11 @@ export function createMockBridge(
     /** Plays the `wotwmods://` link (tests only); without it no link ever arrives. */
     deepLink?: MockDeepLinkHub;
     seedReports?: readonly BugReport[];
+    /** Items already waiting in the offline queue (tests only). */
+    seedQueuedReports?: readonly QueuedBugReport[];
+    seedQueuedSupport?: readonly QueuedSupportRequest[];
+    /** Called with each human-check token the stand-in is given (tests only). */
+    onTurnstileToken?: (source: MockTokenSource, token: string | null) => void;
     /** Called with the video id the default way would have opened (tests only). */
     onVideoOpened?: (youtubeId: string) => void;
     /** Called with the zoom the window would have been set to (tests only). */
@@ -1470,7 +1545,12 @@ export function createMockBridge(
   },
 ): Bridge {
   const settings = createMockSettings();
-  const { reports, support } = createMockReportsAndSupport(options?.seedReports);
+  const { reports, support } = createMockReportsAndSupport({
+    seedReports: options?.seedReports,
+    seedQueuedReports: options?.seedQueuedReports,
+    seedQueuedSupport: options?.seedQueuedSupport,
+    onTurnstileToken: options?.onTurnstileToken,
+  });
 
   async function loadCatalogue(): Promise<CatalogueStatus> {
     let envelope: unknown;

@@ -1805,6 +1805,64 @@ async fn flush_queued_submissions(
     Ok(res)
 }
 
+/// What the log says about one "Verify and send": the outcome only, never the token.
+fn log_send_queued(
+    dir: &std::path::Path,
+    kind: &str,
+    queue_id: &str,
+    res: &reports::SendQueuedResult,
+) {
+    let outcome = match res.outcome {
+        reports::SendQueuedOutcome::Sent => "sent",
+        reports::SendQueuedOutcome::NeedsVerification => "needs_verification",
+        reports::SendQueuedOutcome::RateLimited => "rate_limited",
+        reports::SendQueuedOutcome::Unreachable => "unreachable",
+        reports::SendQueuedOutcome::Failed => "failed",
+    };
+    logging::log_event(
+        dir,
+        "outbox_send_one",
+        &[("kind", kind), ("queue_id", queue_id), ("outcome", outcome)],
+    );
+}
+
+/// Sends one queued bug report with a fresh human-check token ("Verify and send"). The token
+/// goes into the request and nowhere else: it is not stored, logged or returned.
+#[tauri::command]
+async fn send_queued_report(
+    queue_id: String,
+    turnstile_token: String,
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::SendQueuedResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let _guard = reports_runtime.lock_outbox().await;
+    let res =
+        reports::outbox::send_queued_report(&dir, &api_base, policy, &queue_id, &turnstile_token)
+            .await;
+    log_send_queued(&dir, "report", &queue_id, &res);
+    Ok(res)
+}
+
+/// Sends one queued support request with a fresh human-check token ("Verify and send").
+#[tauri::command]
+async fn send_queued_support(
+    queue_id: String,
+    turnstile_token: String,
+    app: tauri::AppHandle,
+    reports_runtime: tauri::State<'_, reports::ReportsRuntime>,
+) -> Result<reports::SendQueuedResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let _guard = reports_runtime.lock_outbox().await;
+    let res =
+        reports::outbox::send_queued_support(&dir, &api_base, policy, &queue_id, &turnstile_token)
+            .await;
+    log_send_queued(&dir, "support", &queue_id, &res);
+    Ok(res)
+}
+
 /// Cancels a queued offline bug report or support request and removes its blobs.
 #[tauri::command]
 async fn cancel_queued_submission(
@@ -2842,6 +2900,8 @@ pub fn run() {
         save_report_attachment,
         flush_queued_submissions,
         cancel_queued_submission,
+        send_queued_report,
+        send_queued_support,
         submit_support_request,
         list_queued_support_requests,
         get_launcher_settings,
@@ -2917,6 +2977,8 @@ pub fn run() {
         save_report_attachment,
         flush_queued_submissions,
         cancel_queued_submission,
+        send_queued_report,
+        send_queued_support,
         submit_support_request,
         list_queued_support_requests,
         get_launcher_settings,

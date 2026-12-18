@@ -32,6 +32,7 @@ import type {
   PickAttachmentsResult,
   PreparedLogSummary,
   QueuedSubmissionsSnapshot,
+  SendQueuedResult,
   QueuedSupportRequest,
   ReportCountsRecord,
   SaveAttachmentResult,
@@ -238,6 +239,8 @@ export const tauriBridge: Bridge = {
     saveAttachment: (attachmentId) =>
       invoke<SaveAttachmentResult>("save_report_attachment", { attachmentId }),
     flushOutbox: () => invoke<FlushOutboxResult>("flush_queued_submissions"),
+    sendQueued: (queueId, turnstileToken) =>
+      invoke<SendQueuedResult>("send_queued_report", { queueId, turnstileToken }),
     cancelQueued: (queueId) =>
       invoke<QueuedSubmissionsSnapshot>("cancel_queued_submission", { queueId }),
   },
@@ -245,6 +248,8 @@ export const tauriBridge: Bridge = {
     submit: (input) => invoke<SubmitSupportResult>("submit_support_request", { input }),
     listQueued: () => invoke<QueuedSupportRequest[]>("list_queued_support_requests"),
     flushOutbox: () => invoke<FlushOutboxResult>("flush_queued_submissions"),
+    sendQueued: (queueId, turnstileToken) =>
+      invoke<SendQueuedResult>("send_queued_support", { queueId, turnstileToken }),
     cancelQueued: (queueId) =>
       invoke<QueuedSubmissionsSnapshot>("cancel_queued_submission", { queueId }),
   },

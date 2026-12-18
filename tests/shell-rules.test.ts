@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { HUMAN_CHECK_ORIGIN, HUMAN_CHECK_URL } from "../src/parts/blocks/human-check-logic";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
@@ -87,9 +88,12 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     }
   });
 
-  it("frame nothing but the privacy-friendly YouTube player, and change no other rule", () => {
-    // The whole policy, directive by directive: the experimental in-Redline player added the
-    // frame-src entry and nothing else, so any other change fails here and is a decision.
+  it("frame nothing but the YouTube player and the human-check page, and change no other rule", () => {
+    // The whole policy, directive by directive: the experimental in-Redline player and the
+    // human check (the Turnstile page on wotwmods.download, which talks to the launcher by
+    // postMessage and runs its own script inside the frame) added the frame-src entries and
+    // nothing else, so any other change fails here and is a decision. The launcher itself
+    // loads no script from, and connects to, neither host.
     const DIRECTIVES_IN_BOTH: Record<string, string[]> = {
       "default-src": ["'self'"],
       "style-src": ["'self'", "'unsafe-inline'"],
@@ -98,7 +102,7 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
       "object-src": ["'none'"],
       "base-uri": ["'self'"],
       "form-action": ["'self'"],
-      "frame-src": ["https://www.youtube-nocookie.com"],
+      "frame-src": ["https://www.youtube-nocookie.com", "https://wotwmods.download"],
     };
     const { csp, devCsp } = tauri.app.security;
     expect(parseCsp(csp)).toEqual({
@@ -112,9 +116,26 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
       "connect-src": ["ipc:", "http://ipc.localhost", "ws://localhost:1420", "http://localhost:1420"],
     });
     for (const policy of [csp, devCsp]) {
-      expect(policy.endsWith("frame-src https://www.youtube-nocookie.com")).toBe(true);
+      expect(policy.endsWith("frame-src https://www.youtube-nocookie.com https://wotwmods.download")).toBe(true);
       expect(policy).not.toContain("frame-src 'none'");
       expect(policy).not.toMatch(/child-src|worker-src|media-src/);
+    }
+  });
+
+  it("let the launcher frame the human-check page and load no script from it, nor connect to it", () => {
+    // The Turnstile script runs inside the frame, under the page's own policy, so the launcher
+    // needs frame-src for the page and nothing in script-src or connect-src. The address the
+    // part frames must be on exactly the origin the policy lets through.
+    const { csp, devCsp } = tauri.app.security;
+    expect(HUMAN_CHECK_URL.startsWith(`${HUMAN_CHECK_ORIGIN}/`)).toBe(true);
+    for (const policy of [csp, devCsp]) {
+      const directives = parseCsp(policy);
+      expect(directives["frame-src"]).toContain(HUMAN_CHECK_ORIGIN);
+      for (const name of ["script-src", "connect-src", "default-src", "img-src", "style-src"]) {
+        expect(directives[name], name).not.toContain(HUMAN_CHECK_ORIGIN);
+        expect(directives[name], name).not.toContain("https://challenges.cloudflare.com");
+      }
+      expect(policy).not.toContain("challenges.cloudflare.com");
     }
   });
 

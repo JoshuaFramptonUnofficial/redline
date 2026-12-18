@@ -21,6 +21,7 @@ import type {
   QueuedSupportRequest,
   ReportCountsRecord,
   ReportSubject,
+  SendQueuedResult,
   SetupSnapshot,
   SimilarReportsTarget,
   UpdatePreferences,
@@ -1676,6 +1677,43 @@ export default function App() {
     }
   }, []);
 
+  // "Verify and send": one queued item with a fresh quick-check token. The queue the answer
+  // brings is the new truth; a sent report also refreshes the board and the counts.
+  const applySendQueuedResult = useCallback(
+    async (result: SendQueuedResult) => {
+      setMyReportsSnapshot((prev) => ({ ...prev, queued: result.snapshot.reports }));
+      setQueuedSupport(result.snapshot.support);
+      if (result.outcome === "sent") {
+        const [mySnap, counts] = await Promise.all([
+          bridge.reports.myReports().catch(() => null),
+          bridge.reports.counts().catch(() => null),
+        ]);
+        if (mySnap) setMyReportsSnapshot(mySnap);
+        if (counts) setReportCounts(counts);
+        if (activePage === "reports") {
+          await loadReportsBoard();
+        }
+      }
+      return result;
+    },
+    [activePage, loadReportsBoard],
+  );
+
+  const handleSendQueuedReport = useCallback(
+    async (queueId: string, turnstileToken: string) =>
+      applySendQueuedResult(await bridge.reports.sendQueued(queueId, turnstileToken)),
+    [applySendQueuedResult],
+  );
+
+  const handleSendQueuedSupport = useCallback(
+    async (queueId: string, turnstileToken: string) =>
+      applySendQueuedResult(await bridge.support.sendQueued(queueId, turnstileToken)),
+    [applySendQueuedResult],
+  );
+
+  // In a plain browser (no real window) the quick check passes without loading its frame.
+  const humanCheckStandIn = bridge.kind === "mock";
+
   // Auto-flush queued reports and support requests once on startup (when online)
   // and whenever the OS transitions from offline back to online (F8, F9, F15).
   const hasQueuedSubmissions =
@@ -2908,6 +2946,8 @@ export default function App() {
         onSubmit={handleSubmitSupport}
         onFlushOutbox={handleFlushOutbox}
         onCancelQueued={handleCancelQueuedSubmission}
+        onSendQueued={handleSendQueuedSupport}
+        humanCheckStandIn={humanCheckStandIn}
       />
     ) : openReport ? (
       <ReportDetailPage
@@ -2940,6 +2980,7 @@ export default function App() {
         onPrepareRecentLog={handlePrepareRecentLog}
         onPrepareLauncherLog={handlePrepareLauncherLog}
         onSubmit={handleSubmitBugReport}
+        humanCheckStandIn={humanCheckStandIn}
         onDone={handleReportFormDone}
       />
     ) : openNewsPost ? (
@@ -3192,6 +3233,8 @@ export default function App() {
             onOpenSupport={handleOpenSupport}
             onFlushOutbox={() => void handleFlushOutbox()}
             onCancelQueued={(queueId) => void handleCancelQueuedSubmission(queueId)}
+            onSendQueued={handleSendQueuedReport}
+            humanCheckStandIn={humanCheckStandIn}
             flushingOutbox={flushingOutbox}
             flashNotice={reportsFlashNotice}
             onDismissFlashNotice={() => setReportsFlashNotice(null)}

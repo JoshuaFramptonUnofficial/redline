@@ -28,6 +28,8 @@ use super::QueuedSubmissionsSnapshot;
 use super::QueuedSupportRequest;
 use super::ReportStatus;
 use super::ReportSubject;
+use super::SendQueuedOutcome;
+use super::SendQueuedResult;
 use super::SubmitBugReportInput;
 use super::SubmitSupportInput;
 use super::SupportTopic;
@@ -483,7 +485,169 @@ fn load_report_blobs(
     Ok(files)
 }
 
+/// Longest Cloudflare Turnstile token Redline passes on (tokens are a few hundred characters).
+pub const MAX_TURNSTILE_TOKEN_LEN: usize = 2048;
+
+/// Checks a Turnstile token handed over by the interface for one queued item. The token is only
+/// ever put in the request body: it is not stored in the outbox, not logged and not returned.
+fn clean_turnstile_token(token: &str) -> Result<String, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Finish the quick check first.".to_string());
+    }
+    if trimmed.len() > MAX_TURNSTILE_TOKEN_LEN || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("The quick check gave an answer Redline cannot use. Try it again.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// What became of one queued item after one send attempt. The item comes back (with its
+/// `last_error` and `needs_verification` updated) unless it was sent.
+enum Delivery<T> {
+    Sent,
+    /// The server wants a human check (403 `TURNSTILE_FAILED`).
+    NeedsVerification(T),
+    /// The server (or the item's own files) refused it; the item stays with its error.
+    Failed(T),
+    RateLimited(T, Option<u64>),
+    Unreachable(T),
+}
+
+/// Sends one queued bug report, with `token` when there is one. On success removes its blobs
+/// and records the report in `state.json` and the offline cache. Shared by the flush and by
+/// "Verify and send".
+async fn deliver_report(
+    state_dir: &Path,
+    api_base: &str,
+    policy: ApiHostPolicy,
+    mut item: StoredQueuedReport,
+    token: Option<&str>,
+) -> Delivery<StoredQueuedReport> {
+    let files = match load_report_blobs(state_dir, &item) {
+        Ok(files) => files,
+        Err(message) => {
+            item.last_error = Some(message);
+            return Delivery::Failed(item);
+        }
+    };
+
+    let input = SubmitBugReportInput {
+        subject: item.subject,
+        mod_id: item.mod_id.clone(),
+        launcher_version: item.launcher_version.clone(),
+        version: item.version.clone(),
+        game_build: item.game_build,
+        title: item.title.clone(),
+        description: item.description.clone(),
+        steps: item.steps.clone(),
+        reporter_discord: item.reporter_discord.clone(),
+        not_working_on_build: item.not_working_on_build,
+        attachment_ids: Vec::new(),
+        attach_log: item.has_log,
+        attach_launcher_log: item.has_launcher_log,
+        turnstile_token: token.map(ToString::to_string),
+    };
+
+    match send_bug_report(api_base, policy, &input, &files).await {
+        ApiSubmitReportOutcome::Submitted { id, created_at, .. } => {
+            let mut saved = state::load_state(state_dir);
+            saved.record_my_report_id(&id);
+            let _ = state::save_state(state_dir, &saved);
+            cache::upsert_reports(
+                state_dir,
+                &[BugReport {
+                    id,
+                    subject: item.subject,
+                    mod_id: item.mod_id.clone(),
+                    launcher_version: item.launcher_version.clone(),
+                    version: item.version.clone(),
+                    game_build: item.game_build,
+                    title: item.title.clone(),
+                    description: item.description.clone(),
+                    steps: item.steps.clone(),
+                    reporter_discord: item.reporter_discord.clone(),
+                    status: ReportStatus::Open,
+                    known_kind: None,
+                    fixed_in_version: None,
+                    is_game_bug: false,
+                    not_working_on_build: item.not_working_on_build,
+                    creator_reply: None,
+                    creator_reply_at: None,
+                    me_too_count: 0,
+                    created_at: created_at.clone(),
+                    updated_at: created_at,
+                    attachments: Vec::new(),
+                }],
+            );
+            if is_valid_safe_segment(&item.queue_id) {
+                let blob_dir = blobs_dir_for(state_dir, &item.queue_id);
+                if blob_dir.exists() {
+                    let _ = fs::remove_dir_all(&blob_dir);
+                }
+            }
+            Delivery::Sent
+        }
+        ApiSubmitReportOutcome::TurnstileRequired { message } => {
+            item.needs_verification = true;
+            item.last_error = Some(message);
+            Delivery::NeedsVerification(item)
+        }
+        ApiSubmitReportOutcome::ValidationError { message, .. } => {
+            item.needs_verification = false;
+            item.last_error = Some(message);
+            Delivery::Failed(item)
+        }
+        ApiSubmitReportOutcome::RateLimited {
+            message,
+            retry_after_secs,
+        } => {
+            item.last_error = Some(message);
+            Delivery::RateLimited(item, retry_after_secs)
+        }
+        ApiSubmitReportOutcome::Unreachable(_) => Delivery::Unreachable(item),
+    }
+}
+
+/// Sends one queued support request, with `token` when there is one.
+async fn deliver_support(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    mut item: StoredQueuedSupport,
+    token: Option<&str>,
+) -> Delivery<StoredQueuedSupport> {
+    let input = SubmitSupportInput {
+        topic: item.topic,
+        description: item.description.clone(),
+        contact: item.contact.clone(),
+        turnstile_token: token.map(ToString::to_string),
+    };
+
+    match send_support_request(api_base, policy, &input).await {
+        ApiSubmitSupportOutcome::Submitted { .. } => Delivery::Sent,
+        ApiSubmitSupportOutcome::TurnstileRequired { message } => {
+            item.needs_verification = true;
+            item.last_error = Some(message);
+            Delivery::NeedsVerification(item)
+        }
+        ApiSubmitSupportOutcome::ValidationError { message, .. } => {
+            item.needs_verification = false;
+            item.last_error = Some(message);
+            Delivery::Failed(item)
+        }
+        ApiSubmitSupportOutcome::RateLimited {
+            message,
+            retry_after_secs,
+        } => {
+            item.last_error = Some(message);
+            Delivery::RateLimited(item, retry_after_secs)
+        }
+        ApiSubmitSupportOutcome::Unreachable(_) => Delivery::Unreachable(item),
+    }
+}
+
 /// Flushes queued bug reports and support requests sequentially against `api_base`.
+/// A queued item carries no token (it would have expired), so a server that asks for the
+/// human check marks the item `needs_verification`; "Verify and send" then sends it alone.
 ///
 /// - Success: removes item + blobs, records bug report server ID in `state.my_report_ids`.
 /// - 403 `TURNSTILE_FAILED`: sets `needs_verification = true` + `last_error`.
@@ -502,89 +666,18 @@ pub async fn flush_outbox(
 
     let mut remaining_reports = Vec::with_capacity(outbox.reports.len());
     let mut reports_iter = outbox.reports.into_iter();
-    while let Some(mut item) = reports_iter.next() {
-        let files = match load_report_blobs(state_dir, &item) {
-            Ok(files) => files,
-            Err(message) => {
-                item.last_error = Some(message);
-                remaining_reports.push(item);
-                continue;
-            }
-        };
-
-        let input = SubmitBugReportInput {
-            subject: item.subject,
-            mod_id: item.mod_id.clone(),
-            launcher_version: item.launcher_version.clone(),
-            version: item.version.clone(),
-            game_build: item.game_build,
-            title: item.title.clone(),
-            description: item.description.clone(),
-            steps: item.steps.clone(),
-            reporter_discord: item.reporter_discord.clone(),
-            not_working_on_build: item.not_working_on_build,
-            attachment_ids: Vec::new(),
-            attach_log: item.has_log,
-            attach_launcher_log: item.has_launcher_log,
-            turnstile_token: None,
-        };
-
-        match send_bug_report(api_base, policy, &input, &files).await {
-            ApiSubmitReportOutcome::Submitted { id, created_at, .. } => {
-                sent_reports += 1;
-                let mut saved = state::load_state(state_dir);
-                saved.record_my_report_id(&id);
-                let _ = state::save_state(state_dir, &saved);
-                cache::upsert_reports(
-                    state_dir,
-                    &[BugReport {
-                        id,
-                        subject: item.subject,
-                        mod_id: item.mod_id.clone(),
-                        launcher_version: item.launcher_version.clone(),
-                        version: item.version.clone(),
-                        game_build: item.game_build,
-                        title: item.title.clone(),
-                        description: item.description.clone(),
-                        steps: item.steps.clone(),
-                        reporter_discord: item.reporter_discord.clone(),
-                        status: ReportStatus::Open,
-                        known_kind: None,
-                        fixed_in_version: None,
-                        is_game_bug: false,
-                        not_working_on_build: item.not_working_on_build,
-                        creator_reply: None,
-                        creator_reply_at: None,
-                        me_too_count: 0,
-                        created_at: created_at.clone(),
-                        updated_at: created_at,
-                        attachments: Vec::new(),
-                    }],
-                );
-                if is_valid_safe_segment(&item.queue_id) {
-                    let blob_dir = blobs_dir_for(state_dir, &item.queue_id);
-                    if blob_dir.exists() {
-                        let _ = fs::remove_dir_all(&blob_dir);
-                    }
-                }
-            }
-            ApiSubmitReportOutcome::TurnstileRequired { message } => {
-                item.needs_verification = true;
-                item.last_error = Some(message);
+    while let Some(item) = reports_iter.next() {
+        match deliver_report(state_dir, api_base, policy, item, None).await {
+            Delivery::Sent => sent_reports += 1,
+            Delivery::NeedsVerification(item) | Delivery::Failed(item) => {
                 remaining_reports.push(item);
             }
-            ApiSubmitReportOutcome::ValidationError { message, .. } => {
-                item.needs_verification = false;
-                item.last_error = Some(message);
-                remaining_reports.push(item);
-            }
-            ApiSubmitReportOutcome::RateLimited { message, .. } => {
-                item.last_error = Some(message);
+            Delivery::RateLimited(item, _) => {
                 remaining_reports.push(item);
                 remaining_reports.extend(reports_iter);
                 break;
             }
-            ApiSubmitReportOutcome::Unreachable(_) => {
+            Delivery::Unreachable(item) => {
                 server_unreachable = true;
                 remaining_reports.push(item);
                 remaining_reports.extend(reports_iter);
@@ -598,35 +691,13 @@ pub async fn flush_outbox(
         remaining_support = outbox.support;
     } else {
         let mut support_iter = outbox.support.into_iter();
-        while let Some(mut item) = support_iter.next() {
-            let input = SubmitSupportInput {
-                topic: item.topic,
-                description: item.description.clone(),
-                contact: item.contact.clone(),
-                turnstile_token: None,
-            };
-
-            match send_support_request(api_base, policy, &input).await {
-                ApiSubmitSupportOutcome::Submitted { .. } => {
-                    sent_support += 1;
-                }
-                ApiSubmitSupportOutcome::TurnstileRequired { message } => {
-                    item.needs_verification = true;
-                    item.last_error = Some(message);
+        while let Some(item) = support_iter.next() {
+            match deliver_support(api_base, policy, item, None).await {
+                Delivery::Sent => sent_support += 1,
+                Delivery::NeedsVerification(item) | Delivery::Failed(item) => {
                     remaining_support.push(item);
                 }
-                ApiSubmitSupportOutcome::ValidationError { message, .. } => {
-                    item.needs_verification = false;
-                    item.last_error = Some(message);
-                    remaining_support.push(item);
-                }
-                ApiSubmitSupportOutcome::RateLimited { message, .. } => {
-                    item.last_error = Some(message);
-                    remaining_support.push(item);
-                    remaining_support.extend(support_iter);
-                    break;
-                }
-                ApiSubmitSupportOutcome::Unreachable(_) => {
+                Delivery::RateLimited(item, _) | Delivery::Unreachable(item) => {
                     remaining_support.push(item);
                     remaining_support.extend(support_iter);
                     break;
@@ -652,5 +723,153 @@ pub async fn flush_outbox(
             .iter()
             .map(StoredQueuedSupport::to_public)
             .collect(),
+    }
+}
+
+fn outbox_snapshot(outbox: &OutboxFile) -> QueuedSubmissionsSnapshot {
+    QueuedSubmissionsSnapshot {
+        reports: outbox
+            .reports
+            .iter()
+            .map(StoredQueuedReport::to_public)
+            .collect(),
+        support: outbox
+            .support
+            .iter()
+            .map(StoredQueuedSupport::to_public)
+            .collect(),
+    }
+}
+
+/// An answer for a send that never reached the server (bad token, item already gone).
+fn refused(state_dir: &Path, message: &str) -> SendQueuedResult {
+    SendQueuedResult {
+        outcome: SendQueuedOutcome::Failed,
+        message: Some(message.to_string()),
+        retry_after_secs: None,
+        snapshot: snapshot_outbox(state_dir),
+    }
+}
+
+/// Turns one delivery into the answer for the interface plus the item to keep (if any).
+fn settle<T>(
+    delivery: Delivery<T>,
+    last_error: impl Fn(&T) -> Option<String>,
+    unreachable_message: &str,
+) -> (SendQueuedOutcome, Option<String>, Option<u64>, Option<T>) {
+    match delivery {
+        Delivery::Sent => (SendQueuedOutcome::Sent, None, None, None),
+        Delivery::NeedsVerification(item) => (
+            SendQueuedOutcome::NeedsVerification,
+            last_error(&item),
+            None,
+            Some(item),
+        ),
+        Delivery::Failed(item) => (
+            SendQueuedOutcome::Failed,
+            last_error(&item),
+            None,
+            Some(item),
+        ),
+        Delivery::RateLimited(item, retry) => (
+            SendQueuedOutcome::RateLimited,
+            last_error(&item),
+            retry,
+            Some(item),
+        ),
+        Delivery::Unreachable(item) => (
+            SendQueuedOutcome::Unreachable,
+            Some(unreachable_message.to_string()),
+            None,
+            Some(item),
+        ),
+    }
+}
+
+/// Sends the one queued bug report `queue_id` with the human-check `token` ("Verify and send").
+/// Same outcomes as [`flush_outbox`]: success removes the item and its blobs and records the
+/// report; a refused token keeps `needs_verification`; a rate limit or an unreachable server
+/// keeps the item as it was. The token is never stored or logged.
+pub async fn send_queued_report(
+    state_dir: &Path,
+    api_base: &str,
+    policy: ApiHostPolicy,
+    queue_id: &str,
+    token: &str,
+) -> SendQueuedResult {
+    let token = match clean_turnstile_token(token) {
+        Ok(token) => token,
+        Err(message) => return refused(state_dir, &message),
+    };
+    let queue_id = queue_id.trim();
+    let mut outbox = load_outbox(state_dir);
+    let Some(index) = outbox
+        .reports
+        .iter()
+        .position(|item| item.queue_id == queue_id)
+    else {
+        return refused(state_dir, "This report is no longer waiting to send.");
+    };
+    let item = outbox.reports.remove(index);
+
+    let delivery = deliver_report(state_dir, api_base, policy, item, Some(&token)).await;
+    let (outcome, message, retry_after_secs, kept) = settle(
+        delivery,
+        |item: &StoredQueuedReport| item.last_error.clone(),
+        "Redline could not reach the server. Your report is still saved.",
+    );
+    if let Some(item) = kept {
+        outbox.reports.insert(index.min(outbox.reports.len()), item);
+    }
+    let _ = save_outbox(state_dir, &outbox);
+
+    SendQueuedResult {
+        outcome,
+        message,
+        retry_after_secs,
+        snapshot: outbox_snapshot(&outbox),
+    }
+}
+
+/// Sends the one queued support request `queue_id` with the human-check `token`; the support
+/// twin of [`send_queued_report`].
+pub async fn send_queued_support(
+    state_dir: &Path,
+    api_base: &str,
+    policy: ApiHostPolicy,
+    queue_id: &str,
+    token: &str,
+) -> SendQueuedResult {
+    let token = match clean_turnstile_token(token) {
+        Ok(token) => token,
+        Err(message) => return refused(state_dir, &message),
+    };
+    let queue_id = queue_id.trim();
+    let mut outbox = load_outbox(state_dir);
+    let Some(index) = outbox
+        .support
+        .iter()
+        .position(|item| item.queue_id == queue_id)
+    else {
+        return refused(state_dir, "This request is no longer waiting to send.");
+    };
+    let item = outbox.support.remove(index);
+
+    let delivery = deliver_support(api_base, policy, item, Some(&token)).await;
+    let (outcome, message, retry_after_secs, kept) = settle(
+        delivery,
+        |item: &StoredQueuedSupport| item.last_error.clone(),
+        "Redline could not reach the server. Your request is still saved.",
+    );
+    if let Some(item) = kept {
+        outbox.support.insert(index.min(outbox.support.len()), item);
+    }
+    let _ = save_outbox(state_dir, &outbox);
+
+    SendQueuedResult {
+        outcome,
+        message,
+        retry_after_secs,
+        snapshot: outbox_snapshot(&outbox),
     }
 }

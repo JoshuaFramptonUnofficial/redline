@@ -8,13 +8,19 @@ import {
   Plus,
   RefreshCw,
   Send,
+  ShieldCheck,
   TriangleAlert,
   Users,
   X,
 } from "lucide-react";
-import type { BugReport, QueuedBugReport, ReportSubject } from "@/bridge/types";
+import type {
+  BugReport,
+  QueuedBugReport,
+  ReportSubject,
+  SendQueuedResult,
+} from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
-import { EmptyState, SectionTitle } from "@/parts/blocks";
+import { EmptyState, SectionTitle, VerifyAndSend } from "@/parts/blocks";
 import {
   Button,
   HoverText,
@@ -70,6 +76,10 @@ export interface ReportsBoardPageProps {
   onOpenSupport: () => void;
   onFlushOutbox: () => void;
   onCancelQueued: (queueId: string) => void;
+  /** Sends one queued report with a fresh quick-check token ("Verify and send"); without it the button is not shown. */
+  onSendQueued?: (queueId: string, turnstileToken: string) => Promise<SendQueuedResult>;
+  /** True where there is no real window (a plain browser): the quick check passes without a frame. */
+  humanCheckStandIn?: boolean;
   flushingOutbox: boolean;
   flashNotice?: { text: string; queued?: boolean } | null;
   onDismissFlashNotice?: () => void;
@@ -96,11 +106,14 @@ export function ReportsBoardPage({
   onOpenSupport,
   onFlushOutbox,
   onCancelQueued,
+  onSendQueued,
+  humanCheckStandIn = false,
   flushingOutbox,
   flashNotice = null,
   onDismissFlashNotice,
 }: ReportsBoardPageProps) {
   const [copiedDiscord, setCopiedDiscord] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!copiedDiscord) return;
@@ -535,6 +548,15 @@ export function ReportsBoardPage({
                       </div>
                     )}
 
+                    {onSendQueued && verifyingId === item.queueId && (
+                      <VerifyAndSend
+                        standIn={humanCheckStandIn}
+                        noun="report"
+                        onSend={(token) => onSendQueued(item.queueId, token)}
+                        onClose={() => setVerifyingId(null)}
+                      />
+                    )}
+
                     <div className="flex flex-wrap items-center justify-end gap-2">
                       <Button
                         variant="plain"
@@ -543,6 +565,17 @@ export function ReportsBoardPage({
                       >
                         Cancel
                       </Button>
+                      {onSendQueued &&
+                        item.needsVerification &&
+                        verifyingId !== item.queueId && (
+                          <Button
+                            variant="plain"
+                            icon={ShieldCheck}
+                            onClick={() => setVerifyingId(item.queueId)}
+                          >
+                            Verify and send
+                          </Button>
+                        )}
                       <Button
                         variant="plain"
                         icon={Send}

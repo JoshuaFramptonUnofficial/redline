@@ -797,3 +797,122 @@ describe("the wotwmods:// link on the stand-in bridge", () => {
     expect((await noGame.linux.detectLayout(false)).gameFolder).toBeNull();
   });
 });
+
+describe("the human-check token on the stand-in bridge", () => {
+  const load = async () => ({ payload: samplePayload(), signature: "ed25519:abc" });
+  const queuedReport = {
+    queueId: "rep-1",
+    subject: "launcher" as const,
+    modId: null,
+    launcherVersion: "0.1.0",
+    version: null,
+    gameBuild: null,
+    title: "Saved while offline",
+    description: "Written with no connection.",
+    steps: "",
+    reporterDiscord: null,
+    notWorkingOnBuild: false,
+    attachmentCount: 0,
+    hasLog: false,
+    hasLauncherLog: false,
+    createdAt: "2026-12-18T10:00:00Z",
+    lastError: "Human verification failed.",
+    needsVerification: true,
+  };
+  const queuedSupport = {
+    queueId: "sup-1",
+    topic: "download" as const,
+    description: "Download stops at ninety percent.",
+    contact: null,
+    createdAt: "2026-12-18T10:01:00Z",
+    lastError: "Human verification failed.",
+    needsVerification: true,
+  };
+
+  it("passes a token through on a new report or request, and still accepts none", async () => {
+    const seen: [string, string | null][] = [];
+    const bridge = createMockBridge(load, {
+      onTurnstileToken: (source, token) => seen.push([source, token]),
+    });
+    const report = {
+      subject: "launcher" as const,
+      modId: null,
+      version: null,
+      gameBuild: null,
+      title: "Window will not open",
+      description: "It closes straight away after the logo.",
+      steps: "",
+      reporterDiscord: null,
+      notWorkingOnBuild: false,
+      attachmentIds: [],
+      attachLog: false,
+      attachLauncherLog: false,
+    };
+    expect((await bridge.reports.submit({ ...report, turnstileToken: "tok-a" })).outcome).toBe(
+      "submitted",
+    );
+    expect((await bridge.reports.submit(report)).outcome).toBe("submitted");
+    const support = { topic: "other" as const, description: "I have a question for you.", contact: null };
+    expect((await bridge.support.submit({ ...support, turnstileToken: "tok-b" })).outcome).toBe(
+      "submitted",
+    );
+    expect((await bridge.support.submit(support)).outcome).toBe("submitted");
+    expect(seen).toEqual([
+      ["report", "tok-a"],
+      ["report", null],
+      ["support", "tok-b"],
+      ["support", null],
+    ]);
+
+    const tooLong = "t".repeat(2049);
+    expect((await bridge.reports.submit({ ...report, turnstileToken: tooLong })).outcome).toBe(
+      "failed",
+    );
+    expect((await bridge.support.submit({ ...support, turnstileToken: tooLong })).outcome).toBe(
+      "failed",
+    );
+  });
+
+  it("sends one queued report or request with a token, and keeps the others", async () => {
+    const seen: [string, string | null][] = [];
+    const bridge = createMockBridge(load, {
+      seedQueuedReports: [queuedReport],
+      seedQueuedSupport: [queuedSupport],
+      onTurnstileToken: (source, token) => seen.push([source, token]),
+    });
+
+    // A plain flush carries no token, so items that need one stay.
+    const flushed = await bridge.reports.flushOutbox();
+    expect(flushed.sentReports + flushed.sentSupport).toBe(0);
+    expect(flushed.remainingReports).toHaveLength(1);
+    expect(flushed.remainingSupport).toHaveLength(1);
+
+    // No token, a token that is too long and an unknown item all send nothing.
+    for (const token of ["", "   ", "t".repeat(2049)]) {
+      const refused = await bridge.reports.sendQueued("rep-1", token);
+      expect(refused.outcome).toBe("failed");
+      expect(refused.message).toBeTruthy();
+      expect(refused.snapshot.reports).toHaveLength(1);
+    }
+    expect((await bridge.reports.sendQueued("rep-nope", "tok")).outcome).toBe("failed");
+    expect(seen).toEqual([]);
+
+    const sentReport = await bridge.reports.sendQueued("rep-1", " tok-1 ");
+    expect(sentReport.outcome).toBe("sent");
+    expect(sentReport.message).toBeNull();
+    expect(sentReport.snapshot.reports).toEqual([]);
+    expect(sentReport.snapshot.support).toHaveLength(1);
+    expect((await bridge.reports.myReports()).reports.map((r) => r.title)).toContain(
+      "Saved while offline",
+    );
+
+    const sentSupport = await bridge.support.sendQueued("sup-1", "tok-2");
+    expect(sentSupport.outcome).toBe("sent");
+    expect(sentSupport.snapshot).toEqual({ reports: [], support: [] });
+    expect(await bridge.support.listQueued()).toEqual([]);
+    expect(seen).toEqual([
+      ["queued", "tok-1"],
+      ["queued", "tok-2"],
+    ]);
+  });
+});
