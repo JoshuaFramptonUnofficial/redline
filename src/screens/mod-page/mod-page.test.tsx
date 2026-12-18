@@ -273,3 +273,26 @@ describe("a mod Redline does not know", () => {
     expect(html).toContain("Somebody");
   });
 });
+
+describe("a Tool on Linux", () => {
+  const tool = listing({ id: "example.tool", kind: "tool", title: "Example Tool" });
+
+  it("shows Windows only in place of Install", () => {
+    const html = render({ listing: tool, windowsOnly: true, onInstall: vi.fn() });
+    expect(html).toContain("Windows only");
+    expect(html).not.toContain(">Install<");
+  });
+
+  it("shows Windows only in place of Open when it is somehow installed", () => {
+    const html = render({ listing: tool, windowsOnly: true, installed: INSTALLED });
+    expect(html).toContain("Windows only");
+    expect(html).not.toContain(">Open<");
+  });
+
+  it("keeps Install on Windows, and does not touch a mod on Linux", () => {
+    expect(render({ listing: tool, onInstall: vi.fn() })).not.toContain("Windows only");
+    expect(render({ listing: skin, windowsOnly: true, onInstall: vi.fn() })).not.toContain(
+      "Windows only",
+    );
+  });
+});

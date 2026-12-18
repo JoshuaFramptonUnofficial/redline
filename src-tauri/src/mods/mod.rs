@@ -1113,7 +1113,8 @@ pub fn open_mods_folder_in_explorer() -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Err("Opening the Mods folder is only supported on Windows.".to_string())
+        crate::platform::xdg_open(mods_dir.as_os_str())
+            .map_err(|error| format!("Could not open the Mods folder: {error}"))
     }
 }
 
@@ -1139,8 +1140,27 @@ pub fn launch_steam_game(saved: &LauncherState) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Err("Launching the game through Steam is only supported on Windows.".to_string())
+        launch_steam_game_linux()
     }
+}
+
+/// Starts the game through the desktop's `steam://` handler; if `xdg-open` fails, through the
+/// Flatpak Steam (`flatpak run com.valvesoftware.Steam steam://...`).
+#[cfg(not(windows))]
+fn launch_steam_game_linux() -> Result<(), String> {
+    let uri = std::ffi::OsStr::new(STEAM_LAUNCH_URI);
+    if crate::platform::xdg_open(uri).is_ok() {
+        return Ok(());
+    }
+    crate::platform::spawn_checked(
+        "flatpak",
+        &[
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("com.valvesoftware.Steam"),
+            uri,
+        ],
+    )
+    .map_err(|error| format!("Could not start the game through Steam: {error}"))
 }
 
 /// Resolves the current game build by re-reading the saved game folder and
@@ -1174,7 +1194,8 @@ pub fn open_game_folder_in_explorer(saved: &LauncherState) -> Result<(), String>
     }
     #[cfg(not(windows))]
     {
-        Err("Opening the game folder is only supported on Windows.".to_string())
+        crate::platform::xdg_open(game_dir.as_os_str())
+            .map_err(|error| format!("Could not open the game folder: {error}"))
     }
 }
 

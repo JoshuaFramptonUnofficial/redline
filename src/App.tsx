@@ -15,6 +15,7 @@ import type {
   InstallProgressEvent,
   LauncherSettings,
   LauncherUpdateStatus,
+  LinuxLayout,
   ModActionResult,
   MyReportsSnapshot,
   QueuedSupportRequest,
@@ -44,7 +45,12 @@ import {
   resolvePictureUrl,
   type BrowseViewMode,
 } from "@/screens/browse";
-import { FirstRunFlow } from "@/screens/first-run";
+import {
+  defenderNoticeText,
+  FirstRunFlow,
+  isLinuxLayout,
+  showLaunchOptionsNotice,
+} from "@/screens/first-run";
 import { HomePage, NewsPage } from "@/screens/home";
 import {
   buildEnableChain,
@@ -90,7 +96,7 @@ import {
   resolveReportSubjectTitle,
   type ReportScope,
 } from "@/screens/reports";
-import { SettingsSheet } from "@/screens/settings";
+import { isPackagedUpdateReason, PACKAGED_UPDATE_TEXT, SettingsSheet } from "@/screens/settings";
 import { SupportFormPage } from "@/screens/support";
 
 const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
@@ -152,6 +158,14 @@ interface ListPromptState {
   confirmLabel: string;
   onProceed: () => void;
 }
+
+/** What the folder step needs on Linux; Windows answers `unsupported` and the step stays as it was. */
+const LINUX_FIRST_RUN = {
+  detect: (apply: boolean) => bridge.linux.detectLayout(apply),
+  pickPrefix: () => bridge.linux.pickWinePrefix(),
+};
+
+const LINUX_WHERE_THINGS_ARE = () => bridge.linux.whereThingsAre();
 
 /** The every-time Defender heads-up for tools and overlays (F14). */
 interface ExtrasPromptState {
@@ -253,6 +267,15 @@ export default function App() {
   const [gameFolderFindings, setGameFolderFindings] = useState<GameFolderDetection | null>(null);
   const [linkingOverlayId, setLinkingOverlayId] = useState<string | null>(null);
   const [linkMessage, setLinkMessage] = useState<string | null>(null);
+  // What looking for the game on Linux found; null until known, and for good on Windows.
+  const [linux, setLinux] = useState<LinuxLayout | null>(null);
+  const isLinux = isLinuxLayout(linux);
+  useEffect(() => {
+    void bridge.linux
+      .detectLayout(false)
+      .then((layout) => setLinux(isLinuxLayout(layout) ? layout : null))
+      .catch(() => setLinux(null));
+  }, []);
   const [defenderPref, setDefenderPref] = useState<DefenderPreference>({
     prompted: false,
     enabled: true,
@@ -275,6 +298,8 @@ export default function App() {
   const [launcherUpdate, setLauncherUpdate] = useState<LauncherUpdateStatus | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  // True when the download was refused because Redline came from a package manager or Flatpak.
+  const [updateByHand, setUpdateByHand] = useState(false);
   const [dismissedNoticeIds, setDismissedNoticeIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
@@ -385,6 +410,8 @@ export default function App() {
       const result = await bridge.updater.download();
       if (result.outcome === "ready") {
         setLauncherUpdate({ ...status, downloaded: true });
+      } else if (result.outcome === "failed" && isPackagedUpdateReason(result.reason)) {
+        setUpdateByHand(true);
       }
     } finally {
       setUpdateProgress(null);
@@ -1325,14 +1352,15 @@ export default function App() {
         setExtrasPrompt({ chain, error: null, busy: false });
         return;
       }
-      if (chain.steps.length > 0 && !defenderPref.prompted) {
+      // No scanner on Linux, so there is nothing to ask about.
+      if (chain.steps.length > 0 && !defenderPref.prompted && !isLinux) {
         setDefenderTick(defenderPref.enabled);
         setDefenderPrompt({ kind: "chain", chain });
         return;
       }
       void runChain(chain, "scan", defenderPref.enabled);
     },
-    [defenderPref, runChain],
+    [defenderPref, isLinux, runChain],
   );
 
   const startTargetWithDefenderCheck = useCallback(
@@ -1341,7 +1369,7 @@ export default function App() {
         startChain(target.chain);
         return;
       }
-      if (!defenderPref.prompted) {
+      if (!defenderPref.prompted && !isLinux) {
         setDefenderTick(defenderPref.enabled);
         setDefenderPrompt(target);
         return;
@@ -1352,7 +1380,7 @@ export default function App() {
         void executeInstallPack(target.packId, target.partIds, defenderPref.enabled);
       }
     },
-    [defenderPref, executeInstall, executeInstallPack, startChain],
+    [defenderPref, isLinux, executeInstall, executeInstallPack, startChain],
   );
 
   const queueOrStartTarget = useCallback(
@@ -2596,7 +2624,9 @@ export default function App() {
         level: launcherUpdate.required ? "critical" : "info",
         message: launcherUpdate.downloaded
           ? `Redline ${launcherUpdate.version} is ready. Restart to install it.`
-          : `Redline ${launcherUpdate.version} is available.`,
+          : updateByHand
+            ? PACKAGED_UPDATE_TEXT
+            : `Redline ${launcherUpdate.version} is available.`,
         dismissible: !launcherUpdate.required,
         action: launcherUpdate.downloaded
           ? { label: "Restart to update", onClick: handleRestartToUpdate }
@@ -2611,6 +2641,7 @@ export default function App() {
     loadedCatalogue,
     cacheStatus,
     launcherUpdate,
+    updateByHand,
     linkNotice,
     dismissedNoticeIds,
     handleCleanCache,
@@ -2630,6 +2661,7 @@ export default function App() {
         onAcceptTerms={(crashReports) => bridge.setup.acceptTerms(crashReports)}
         onPickFolder={() => bridge.setup.pickGameFolder()}
         onConfirmFolder={(manualBuild) => bridge.setup.confirmGameFolder(manualBuild)}
+        linux={LINUX_FIRST_RUN}
         onComplete={(updated) => {
           setSnapshot(updated);
           setChangingFolder(false);
@@ -2651,6 +2683,7 @@ export default function App() {
         onAcceptTerms={(crashReports) => bridge.setup.acceptTerms(crashReports)}
         onPickFolder={() => bridge.setup.pickGameFolder()}
         onConfirmFolder={(manualBuild) => bridge.setup.confirmGameFolder(manualBuild)}
+        linux={LINUX_FIRST_RUN}
         onComplete={(updated) => {
           setSnapshot(updated);
           setChangingFolder(false);
@@ -2929,7 +2962,11 @@ export default function App() {
         installedById={installedById}
         installing={installingMap[openListing.id] ?? null}
         installError={installErrors[openListing.id] ?? switchErrors[openListing.id] ?? null}
-        defenderNotice={defenderNotices[openListing.id] ?? null}
+        defenderNotice={
+          defenderNotices[openListing.id]
+            ? defenderNoticeText(defenderNotices[openListing.id], isLinux)
+            : null
+        }
         queuedReason={queuedDownloads[openListing.id]?.reason ?? null}
         onCancelQueued={() => handleCancelQueued(openListing.id)}
         onCancelInstall={() => handleCancelInstall(openListing.id)}
@@ -2989,6 +3026,7 @@ export default function App() {
         }
         onRemove={() => handleRequestRemove(openListing, openListingIsLocalOnly)}
         onOpenFolder={() => handleOpenFolder(openListing.id)}
+        windowsOnly={isLinux}
         onOpenTool={
           openListing.kind === "tool"
             ? () => void bridge.mods.openTool(openListing.id).catch(() => {})
@@ -3095,6 +3133,16 @@ export default function App() {
             linkingId={linkingOverlayId}
             linkMessage={linkMessage}
             onLinkDetected={handleLinkDetectedOverlay}
+            launchOptions={
+              linux &&
+              showLaunchOptionsNotice(
+                isLinux,
+                linux.launchOptions,
+                modsSnapshot?.overlays.length ?? 0,
+              )
+                ? linux.launchOptions
+                : null
+            }
           />
         ) : activePage === "reports" ? (
           <ReportsBoardPage
@@ -3189,6 +3237,17 @@ export default function App() {
         cacheMessage={cacheMessage}
         onCleanCache={() => void handleCleanCache()}
         onContactSupport={handleOpenSupport}
+        updateByHand={updateByHand}
+        linux={
+          isLinux
+            ? {
+                load: LINUX_WHERE_THINGS_ARE,
+                onPickPrefix: () => bridge.linux.pickWinePrefix(),
+                onOpenGameFolder: () => void bridge.mods.openOverlayFolder().catch(() => {}),
+                onOpenModsFolder: handleOpenModsFolder,
+              }
+            : undefined
+        }
       />
 
       {/* Dependencies: what an install or switch-on needs, or what a switch-off or removal affects. */}
@@ -3222,14 +3281,18 @@ export default function App() {
           extrasItems.length === 1 ? `Install ${extrasItems[0].title}?` : "Install these add-ons?"
         }
         open={extrasPrompt !== null}
-        confirmLabel="Scan anyway"
+        confirmLabel={isLinux ? "Install" : "Scan anyway"}
         cancelLabel="Cancel"
         confirmDisabled={Boolean(extrasPrompt?.busy)}
-        secondaryAction={{
-          label: extrasPrompt?.busy ? "Waiting for Windows\u2026" : "Add exception",
-          onClick: () => void handleExtrasException(),
-          disabled: Boolean(extrasPrompt?.busy),
-        }}
+        secondaryAction={
+          isLinux
+            ? undefined
+            : {
+                label: extrasPrompt?.busy ? "Waiting for Windows\u2026" : "Add exception",
+                onClick: () => void handleExtrasException(),
+                disabled: Boolean(extrasPrompt?.busy),
+              }
+        }
         onConfirm={handleExtrasScan}
         onCancel={() => {
           if (!extrasPrompt?.busy) setExtrasPrompt(null);
@@ -3237,11 +3300,17 @@ export default function App() {
         extra={
           <>
             <p className="text-small text-second">
-              Scan anyway checks the download with Windows Defender and stops if it finds
-              something known. Add exception asks Windows for administrator permission to leave{" "}
-              {extrasItems.some((item) => item.kind === "overlay")
-                ? "your whole game folder out of Defender’s scans, including any overlay or mod you add there later."
-                : "the install folder out of Defender’s scans."}
+              {isLinux ? (
+                "No virus scanner is built in on Linux, so this download isn't scanned."
+              ) : (
+                <>
+                  Scan anyway checks the download with Windows Defender and stops if it finds
+                  something known. Add exception asks Windows for administrator permission to leave{" "}
+                  {extrasItems.some((item) => item.kind === "overlay")
+                    ? "your whole game folder out of Defender’s scans, including any overlay or mod you add there later."
+                    : "the install folder out of Defender’s scans."}
+                </>
+              )}
             </p>
             {extrasPrompt?.error ? (
               <p role="alert" className="text-small text-amber">
@@ -3294,7 +3363,9 @@ export default function App() {
         confirmLabel={
           requiredUpdate?.downloaded
             ? "Restart to update"
-            : updateProgress !== null
+            : updateByHand
+              ? "Got it"
+              : updateProgress !== null
               ? `Downloading ${updateProgress}%`
               : "Download update"
         }
@@ -3304,11 +3375,13 @@ export default function App() {
         onConfirm={() => {
           if (!requiredUpdate) return;
           if (requiredUpdate.downloaded) handleRestartToUpdate();
+          else if (updateByHand) return;
           else if (launcherUpdate) void downloadLauncherUpdate(launcherUpdate);
         }}
       >
         Redline {requiredUpdate?.version} fixes a security problem and has to be installed before
         Redline goes on.
+        {updateByHand && !requiredUpdate?.downloaded ? ` ${PACKAGED_UPDATE_TEXT}` : ""}
       </Confirm>
 
       {/* Auto-update opt-in save-pinning warning (FIRST-BUILD-SPEC F6). */}

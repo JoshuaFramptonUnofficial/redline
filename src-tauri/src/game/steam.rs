@@ -248,6 +248,122 @@ pub fn read_steam_manifest_for_folder(game_folder: &Path) -> Option<SteamManifes
     Some(info)
 }
 
+/// Maximum `libraryfolders.vdf` size accepted before refusing the file.
+const MAX_LIBRARY_FOLDERS_BYTES: u64 = 1024 * 1024;
+
+/// One value in a nested VDF block: a quoted string or a `{ ... }` block of pairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VdfValue {
+    Text(String),
+    Block(Vec<(String, VdfValue)>),
+}
+
+/// Reads Valve text VDF into its top-level `key value` pairs, keeping nested blocks.
+/// Returns `None` on malformed input, unbalanced braces or nesting deeper than
+/// [`MAX_BRACE_DEPTH`].
+pub fn parse_vdf(text: &str) -> Option<Vec<(String, VdfValue)>> {
+    let mut iter = tokenize_vdf(text)?.into_iter().peekable();
+    let pairs = parse_vdf_pairs(&mut iter, 0)?;
+    if iter.next().is_some() {
+        return None;
+    }
+    Some(pairs)
+}
+
+/// Reads pairs until the closing brace of the current block (or the end of input at depth 0).
+fn parse_vdf_pairs(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<Token>>,
+    depth: usize,
+) -> Option<Vec<(String, VdfValue)>> {
+    let mut pairs = Vec::new();
+    loop {
+        match iter.next() {
+            None => return if depth == 0 { Some(pairs) } else { None },
+            Some(Token::CloseBrace) => return if depth > 0 { Some(pairs) } else { None },
+            Some(Token::OpenBrace) => return None,
+            Some(Token::String(key)) => match iter.next()? {
+                Token::String(value) => pairs.push((key, VdfValue::Text(value))),
+                Token::OpenBrace => {
+                    if depth + 1 > MAX_BRACE_DEPTH {
+                        return None;
+                    }
+                    let inner = parse_vdf_pairs(iter, depth + 1)?;
+                    pairs.push((key, VdfValue::Block(inner)));
+                }
+                Token::CloseBrace => return None,
+            },
+        }
+    }
+}
+
+/// Library folder paths named by Steam's `libraryfolders.vdf`, in file order.
+///
+/// Reads the current shape (`"libraryfolders" { "0" { "path" "..." ... } }`) and the
+/// older one (`"1" "D:\\SteamLibrary"`). Backslash escapes arrive resolved. Malformed
+/// input gives an empty list.
+pub fn parse_library_folders(text: &str) -> Vec<String> {
+    let Some(pairs) = parse_vdf(text) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for (root_key, root_value) in pairs {
+        if !root_key.eq_ignore_ascii_case("libraryfolders") {
+            continue;
+        }
+        let VdfValue::Block(entries) = root_value else {
+            continue;
+        };
+        for (key, value) in entries {
+            match value {
+                VdfValue::Block(fields) => {
+                    let path = fields.into_iter().find_map(|(name, field)| match field {
+                        VdfValue::Text(path) if name.eq_ignore_ascii_case("path") => Some(path),
+                        _ => None,
+                    });
+                    if let Some(path) = path {
+                        paths.push(path);
+                    }
+                }
+                VdfValue::Text(path)
+                    if !key.is_empty() && key.chars().all(|ch| ch.is_ascii_digit()) =>
+                {
+                    paths.push(path);
+                }
+                VdfValue::Text(_) => {}
+            }
+        }
+    }
+    paths.retain(|path| !path.trim().is_empty());
+    paths
+}
+
+/// Reads at most `max_bytes` of a text file; `None` when it is missing, larger, or not UTF-8.
+fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Reads and parses the `appmanifest_5266200.acf` at `manifest_path`, whatever folder it is in.
+pub fn read_app_manifest_file(manifest_path: &Path) -> Option<SteamManifestInfo> {
+    parse_app_manifest(&read_bounded_text(manifest_path, MAX_MANIFEST_BYTES)?)
+}
+
+/// Reads the library folder paths from a `libraryfolders.vdf` file (empty when unreadable).
+pub fn read_library_folders_file(vdf_path: &Path) -> Vec<String> {
+    read_bounded_text(vdf_path, MAX_LIBRARY_FOLDERS_BYTES)
+        .map(|text| parse_library_folders(&text))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +579,113 @@ mod tests {
         fs::write(steamapps.join(MANIFEST_FILE_NAME), oversized).expect("write oversized manifest");
 
         assert_eq!(read_steam_manifest_for_folder(&game_dir), None);
+    }
+
+    #[test]
+    fn parse_vdf_keeps_nested_blocks() {
+        let pairs = parse_vdf(r#""root" { "a" "1" "inner" { "b" "2" } }"#).expect("parse");
+        assert_eq!(
+            pairs,
+            vec![(
+                "root".to_string(),
+                VdfValue::Block(vec![
+                    ("a".to_string(), VdfValue::Text("1".to_string())),
+                    (
+                        "inner".to_string(),
+                        VdfValue::Block(vec![("b".to_string(), VdfValue::Text("2".to_string()))])
+                    ),
+                ])
+            )]
+        );
+    }
+
+    #[test]
+    fn parse_vdf_rejects_unbalanced_and_too_deep_input() {
+        assert_eq!(parse_vdf(r#""root" { "a" "1""#), None);
+        assert_eq!(parse_vdf(r#""root" { } }"#), None);
+        assert_eq!(parse_vdf(r#"{ "a" "1" }"#), None);
+        let deep = format!("{}{}", "\"k\" { ".repeat(40), "}".repeat(40));
+        assert_eq!(parse_vdf(&deep), None);
+    }
+
+    const LIBRARY_FOLDERS_VDF: &str = r#""libraryfolders"
+{
+	"0"
+	{
+		"path"		"/home/deck/.local/share/Steam"
+		"label"		""
+		"contentid"		"123"
+		"apps"
+		{
+			"228980"		"1234"
+			"5266200"		"4567"
+		}
+	}
+	"1"
+	{
+		"path"		"/run/media/mmcblk0p1/SteamLibrary"
+		"apps"
+		{
+			"730"		"99"
+		}
+	}
+	"2"
+	{
+		"path"		"D:\\Games\\Steam Library"
+		"apps"		{ }
+	}
+}
+"#;
+
+    #[test]
+    fn library_folders_lists_every_path_and_unescapes_backslashes() {
+        assert_eq!(
+            parse_library_folders(LIBRARY_FOLDERS_VDF),
+            vec![
+                "/home/deck/.local/share/Steam".to_string(),
+                "/run/media/mmcblk0p1/SteamLibrary".to_string(),
+                r"D:\Games\Steam Library".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn library_folders_reads_the_older_flat_shape_and_ignores_junk() {
+        let old = r#""LibraryFolders"
+{
+	"TimeNextStatsReport"		"1700000000"
+	"ContentStatsID"		"-123"
+	"1"		"/mnt/games/SteamLibrary"
+}
+"#;
+        assert_eq!(
+            parse_library_folders(old),
+            vec!["/mnt/games/SteamLibrary".to_string()]
+        );
+        assert!(parse_library_folders("not vdf at all").is_empty());
+        assert!(parse_library_folders(r#""other" { "0" { "path" "/x" } }"#).is_empty());
+    }
+
+    #[test]
+    fn read_library_folders_file_is_bounded() {
+        let root = TempDir::new("libfolders");
+        let path = root.path().join("libraryfolders.vdf");
+        fs::write(&path, LIBRARY_FOLDERS_VDF).expect("write vdf");
+        assert_eq!(read_library_folders_file(&path).len(), 3);
+
+        let padding = " ".repeat((MAX_LIBRARY_FOLDERS_BYTES as usize) + 16);
+        fs::write(&path, format!("{LIBRARY_FOLDERS_VDF}{padding}")).expect("write big vdf");
+        assert!(read_library_folders_file(&path).is_empty());
+        assert!(read_library_folders_file(&root.path().join("missing.vdf")).is_empty());
+    }
+
+    #[test]
+    fn read_app_manifest_file_reads_a_manifest_anywhere() {
+        let root = TempDir::new("manifest-file");
+        let path = root.path().join(MANIFEST_FILE_NAME);
+        fs::write(&path, REAL_SHAPED_ACF).expect("write manifest");
+        let info = read_app_manifest_file(&path).expect("manifest parses");
+        assert_eq!(info.build_id, 27_174_492);
+        assert_eq!(read_app_manifest_file(&root.path().join("nope.acf")), None);
     }
 }

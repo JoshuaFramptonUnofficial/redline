@@ -16,7 +16,8 @@ import type {
 } from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
-import { EmptyState, NoticeBar, SectionTitle } from "@/parts/blocks";
+import { CopyLine, EmptyState, NoticeBar, SectionTitle } from "@/parts/blocks";
+import { LAUNCH_OPTIONS_SENTENCE } from "@/screens/first-run/linux-logic";
 import {
   Button,
   IconButton,
@@ -67,6 +68,8 @@ export interface MyModsPageProps {
   /** One short line after a link did not go through. */
   linkMessage?: string | null;
   onLinkDetected?: (listingId: string) => void;
+  /** Linux with an overlay installed: the Steam launch options line to copy. Never claimed as applied. */
+  launchOptions?: string | null;
 }
 
 export function MyModsPage({
@@ -91,6 +94,7 @@ export function MyModsPage({
   linkingId = null,
   linkMessage = null,
   onLinkDetected,
+  launchOptions = null,
 }: MyModsPageProps) {
   const [search, setSearch] = useState("");
 
@@ -186,6 +190,16 @@ export function MyModsPage({
           Duplicate mods in both Mods folders: {snapshot.duplicateIds.join(", ")}
         </NoticeBar>
       )}
+
+      {launchOptions ? (
+        <div
+          role="status"
+          className="flex flex-col gap-3 rounded-lg border border-line bg-raised px-4 py-3"
+        >
+          <span className="text-body text-text">{LAUNCH_OPTIONS_SENTENCE}</span>
+          <CopyLine label="Launch options" value={launchOptions} />
+        </div>
+      ) : null}
 
       {folderFindings.matches.length > 0 && (
         <section

@@ -1,6 +1,7 @@
 //! Game folder validation, Steam vs manual detection, default Steam paths,
 //! and known-build ordering.
 
+pub mod linux_layout;
 pub mod steam;
 
 use serde::Deserialize;
@@ -68,8 +69,15 @@ pub fn inspect_game_folder(folder: &Path) -> Result<InspectedGameFolder, String>
 /// Starting directory for the native folder picker.
 ///
 /// Uses [`DEFAULT_STEAM_COMMON`] when it exists on disk, otherwise `C:\`.
-/// Never scans Steam libraries or reads `libraryfolders.vdf`.
+/// Never scans Steam libraries or reads `libraryfolders.vdf`. On Linux it comes from
+/// [`linux_layout::picker_start_dir`] instead.
 pub fn picker_start_directory() -> PathBuf {
+    if !cfg!(windows) {
+        return match crate::platform::home_dir() {
+            Some(home) => linux_layout::picker_start_dir(&home),
+            None => PathBuf::from("/"),
+        };
+    }
     let common = PathBuf::from(DEFAULT_STEAM_COMMON);
     if common.is_dir() {
         common
@@ -81,8 +89,14 @@ pub fn picker_start_directory() -> PathBuf {
 /// Checks only the single standard Steam folder [`DEFAULT_STEAM_GAME_DIR`].
 ///
 /// Returns `Some((path, inspected))` when the default Steam install is present
-/// and valid, or `None` otherwise. Never scans other drives or Steam libraries.
+/// and valid, or `None` otherwise. Never scans other drives or Steam libraries. On Linux it
+/// returns the game [`linux_layout::find_game_under_home`] finds through Steam instead.
 pub fn suggested_default_game_folder() -> Option<(PathBuf, InspectedGameFolder)> {
+    if !cfg!(windows) {
+        let found = linux_layout::find_game_under_home(&crate::platform::home_dir()?)?;
+        let inspected = inspect_game_folder(&found.folder).ok()?;
+        return Some((found.folder, inspected));
+    }
     let path = PathBuf::from(DEFAULT_STEAM_GAME_DIR);
     inspect_game_folder(&path)
         .ok()

@@ -16,6 +16,7 @@ import { isUiScaleSetting } from "@/lib/ui-scale";
 import { Button, Segmented, Select, Sheet, Switch } from "@/parts/controls";
 import { GameStatusPage } from "@/screens/game-status";
 import { formatBytes } from "@/screens/mod-page";
+import { WhereThingsAreContent, type WhereThingsAreProps } from "./where-things-are";
 import {
   cacheGaugePercent,
   describeLauncherUpdate,
@@ -64,6 +65,11 @@ export interface SettingsSheetProps {
   onCleanCache: () => void;
 
   onContactSupport: () => void;
+
+  /** Linux only: the "Where things are" group, and no Windows Defender rows. */
+  linux?: WhereThingsAreProps;
+  /** The launcher is packaged (deb, rpm, AUR, Flatpak) and an update has to come the way it came. */
+  updateByHand?: boolean;
 }
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
@@ -133,6 +139,8 @@ export function SettingsSheet({
   cacheMessage,
   onCleanCache,
   onContactSupport,
+  linux,
+  updateByHand = false,
 }: SettingsSheetProps) {
   const overrides = listModOverrides(updatePrefs, listings);
   const gauge = cache && cache.available ? cacheGaugePercent(cache) : 0;
@@ -202,22 +210,32 @@ export function SettingsSheet({
           <Row divided title="Language" detail="English. More languages later." />
         </Group>
 
+        {linux ? (
+          <Group title="Where things are">
+            <WhereThingsAreContent {...linux} />
+          </Group>
+        ) : null}
+
         <Group title="Security and privacy">
+          {linux ? null : (
+            <>
+              <Row
+                title="Scan downloads with Windows Defender"
+                detail="Checks for known malware only; it is not a promise that a mod is safe."
+              >
+                <Switch
+                  checked={defenderPref.enabled}
+                  onChange={onChangeDefender}
+                  label="Scan downloads with Windows Defender"
+                />
+              </Row>
+              <div className="border-t border-line pt-4">
+                <ScanFileRow onScan={onScanFile} />
+              </div>
+            </>
+          )}
           <Row
-            title="Scan downloads with Windows Defender"
-            detail="Checks for known malware only; it is not a promise that a mod is safe."
-          >
-            <Switch
-              checked={defenderPref.enabled}
-              onChange={onChangeDefender}
-              label="Scan downloads with Windows Defender"
-            />
-          </Row>
-          <div className="border-t border-line pt-4">
-            <ScanFileRow onScan={onScanFile} />
-          </div>
-          <Row
-            divided
+            divided={!linux}
             title="Crash reports"
             detail="Send a crash report when Redline stops unexpectedly."
           >
@@ -291,7 +309,7 @@ export function SettingsSheet({
             title="Redline updates"
             detail={
               <>
-                {describeLauncherUpdate(update, launcherVersion)}
+                {describeLauncherUpdate(update, launcherVersion, updateByHand)}
                 {update?.state === "available" && update.notes ? (
                   <span className="mt-1 block whitespace-pre-line">{update.notes}</span>
                 ) : null}
@@ -303,7 +321,7 @@ export function SettingsSheet({
               </>
             }
           >
-            {update?.state === "available" ? (
+            {update?.state === "available" && !(updateByHand && !update.downloaded) ? (
               update.downloaded ? (
                 <Button variant="primary" icon={RotateCw} onClick={onRestartToUpdate}>
                   Restart to update

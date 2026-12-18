@@ -30,3 +30,9 @@ dist-ssr
 .env.*
 
 secrets*.md
+
+# Linux packaging build inputs and outputs
+packaging/flatpak/redline.deb
+packaging/flatpak/.flatpak-builder/
+packaging/flatpak/build-dir/
+packaging/flatpak/repo/

@@ -6,6 +6,16 @@ export {
   formatShortDate,
   sortBuildsNewestFirst,
 } from "./format-build";
+export {
+  applyPrefixPick,
+  defenderNoticeText,
+  describeLinuxLayout,
+  describeLinuxSource,
+  describePrefixPick,
+  isLinuxLayout,
+  LAUNCH_OPTIONS_SENTENCE,
+  showLaunchOptionsNotice,
+} from "./linux-logic";
 export { GameFolderPage, type GameFolderPageProps } from "./game-folder-page";
 export {
   CRASH_REPORT_FIELDS,

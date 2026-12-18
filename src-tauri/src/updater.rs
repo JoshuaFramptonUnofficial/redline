@@ -5,6 +5,8 @@
 //! installer execution stay strictly inside Rust. The interface never passes a
 //! URL or local path and never holds any updater plugin permission.
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::BufWriter;
 use std::io::Write as _;
@@ -113,6 +115,134 @@ pub struct UpdateManifest {
     pub size_bytes: u64,
     #[serde(default)]
     pub required: bool,
+    /// Optional per-platform downloads, keyed `windows-x64`, `linux-appimage-x64`, and so on. The
+    /// top-level `url`, `sha256` and `sizeBytes` stay the Windows installer, so a launcher that
+    /// does not know this field (0.1.0) keeps reading the manifest unchanged. Part of the signed
+    /// payload like every other field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platforms: BTreeMap<String, PlatformDownload>,
+}
+
+/// One downloadable file of a release for one platform (see [`UpdateManifest::platforms`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformDownload {
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Manifest key of the Windows installer.
+pub const PLATFORM_WINDOWS_X64: &str = "windows-x64";
+
+/// Manifest key of the Linux AppImage, the only Linux build that updates itself.
+pub const PLATFORM_LINUX_APPIMAGE_X64: &str = "linux-appimage-x64";
+
+/// Which kind of install is running, and so what an update can do for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateTarget {
+    /// The Windows setup program, started on restart.
+    WindowsInstaller,
+    /// A Linux AppImage: the file at this path (`$APPIMAGE`) is replaced.
+    LinuxAppImage(PathBuf),
+    /// Linux deb, rpm, AUR or Flatpak: the package manager owns the files, so Redline only says
+    /// that a new version exists.
+    LinuxPackaged,
+    /// Any other system: no update is offered.
+    Unsupported,
+}
+
+/// What a checked manifest means for the running install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOffer {
+    /// A file Redline may download, verify and install.
+    Install(PlatformDownload),
+    /// A new version exists but this install cannot apply it itself.
+    NotifyOnly,
+    /// The release has nothing for this system.
+    NothingForThisSystem,
+}
+
+/// Chooses the [`UpdateTarget`] from the operating system, the CPU and the `APPIMAGE`
+/// environment variable (set by the AppImage runtime to the file's absolute path).
+pub fn update_target_for(os: &str, arch: &str, appimage: Option<&OsStr>) -> UpdateTarget {
+    match (os, arch) {
+        ("windows", _) => UpdateTarget::WindowsInstaller,
+        ("linux", "x86_64") => match appimage {
+            // `has_root` equals `is_absolute` on Linux, the only place this matters, and keeps
+            // the unit tests identical on Windows.
+            Some(path) if Path::new(path).has_root() => {
+                UpdateTarget::LinuxAppImage(PathBuf::from(path))
+            }
+            _ => UpdateTarget::LinuxPackaged,
+        },
+        _ => UpdateTarget::Unsupported,
+    }
+}
+
+fn current_update_target() -> UpdateTarget {
+    update_target_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::var_os("APPIMAGE").as_deref(),
+    )
+}
+
+impl UpdateManifest {
+    /// What this release offers `target`. Windows falls back to the top-level fields (the
+    /// single-entry form every launcher up to 0.1.0 reads); Linux only ever uses `platforms`.
+    pub fn offer_for(&self, target: &UpdateTarget) -> UpdateOffer {
+        match target {
+            UpdateTarget::WindowsInstaller => UpdateOffer::Install(
+                self.platforms
+                    .get(PLATFORM_WINDOWS_X64)
+                    .cloned()
+                    .unwrap_or_else(|| PlatformDownload {
+                        url: self.url.clone(),
+                        sha256: self.sha256.clone(),
+                        size_bytes: self.size_bytes,
+                    }),
+            ),
+            UpdateTarget::LinuxAppImage(_) => self
+                .platforms
+                .get(PLATFORM_LINUX_APPIMAGE_X64)
+                .cloned()
+                .map_or(UpdateOffer::NothingForThisSystem, UpdateOffer::Install),
+            // A Linux release exists when any `linux-*` entry does, so a Windows-only release
+            // never tells a Linux player to update.
+            UpdateTarget::LinuxPackaged => {
+                if self.platforms.keys().any(|key| key.starts_with("linux-")) {
+                    UpdateOffer::NotifyOnly
+                } else {
+                    UpdateOffer::NothingForThisSystem
+                }
+            }
+            UpdateTarget::Unsupported => UpdateOffer::NothingForThisSystem,
+        }
+    }
+}
+
+fn is_safe_platform_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates one download the way the top-level fields are validated: digest, size and host.
+fn validate_platform_download(
+    download: &mut PlatformDownload,
+    policy: UpdaterHostPolicy,
+) -> Result<(), String> {
+    download.sha256 = download.sha256.to_ascii_lowercase();
+    if !is_lower_sha256_hex(&download.sha256) {
+        return Err("Update manifest contains an invalid SHA-256 digest.".to_string());
+    }
+    if download.size_bytes == 0 || download.size_bytes > MAX_INSTALLER_BYTES {
+        return Err("Update manifest contains an out-of-range installer size.".to_string());
+    }
+    validate_updater_url_with_policy(&download.url, policy).map(|_| ())
 }
 
 #[derive(Deserialize)]
@@ -463,6 +593,12 @@ pub fn verify_signed_update_manifest(
     }
     let _ = validate_updater_url_with_policy(&manifest.url, policy)?;
 
+    // A bad entry for one platform must not stop the others from updating: it is dropped, and
+    // the platform it belonged to simply sees no download.
+    manifest.platforms.retain(|key, download| {
+        is_safe_platform_key(key) && validate_platform_download(download, policy).is_ok()
+    });
+
     // Support both explicit `required: true` and `[REQUIRED]` prefix in release notes (PLAN-11 D3).
     if manifest
         .notes
@@ -513,7 +649,7 @@ fn resolve_updater_manifest_url() -> String {
 
 fn resolve_updates_dir() -> Result<PathBuf, String> {
     Ok(resolve_local_app_data_dir()?
-        .join("Redline")
+        .join(crate::platform::APP_DIR_NAME)
         .join("Updates"))
 }
 
@@ -566,6 +702,26 @@ pub async fn check_launcher_update_with_config(
     current_version: &str,
     policy: UpdaterHostPolicy,
 ) -> UpdateCheckResult {
+    check_launcher_update_for_target(
+        runtime,
+        manifest_url,
+        public_key,
+        current_version,
+        policy,
+        &current_update_target(),
+    )
+    .await
+}
+
+/// [`check_launcher_update_with_config`] for an explicit [`UpdateTarget`].
+pub async fn check_launcher_update_for_target(
+    runtime: &UpdaterRuntime,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+    current_version: &str,
+    policy: UpdaterHostPolicy,
+    target: &UpdateTarget,
+) -> UpdateCheckResult {
     let validated_url = match validate_updater_url_with_policy(manifest_url, policy) {
         Ok(url) => url,
         Err(reason) => return UpdateCheckResult::Unavailable { reason },
@@ -616,7 +772,8 @@ pub async fn check_launcher_update_with_config(
         Err(reason) => return UpdateCheckResult::Unavailable { reason },
     };
 
-    if is_newer_version(current_version, &manifest.version) {
+    let offered = manifest.offer_for(target) != UpdateOffer::NothingForThisSystem;
+    if offered && is_newer_version(current_version, &manifest.version) {
         let info = UpdateInfo::from(&manifest);
         let _ = runtime.set_latest_manifest(Some(manifest));
         UpdateCheckResult::Available {
@@ -649,14 +806,27 @@ pub async fn download_launcher_update<F>(
 where
     F: FnMut(u8),
 {
-    let updates_dir = match resolve_updates_dir() {
-        Ok(dir) => dir,
-        Err(reason) => return DownloadUpdateResult::Failed { reason },
+    let target = current_update_target();
+    let updates_dir = match &target {
+        // The AppImage's own folder, so the swap at restart is a rename on one file system.
+        UpdateTarget::LinuxAppImage(path) => match path.parent() {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                return DownloadUpdateResult::Failed {
+                    reason: "Could not find the folder of this AppImage.".to_string(),
+                };
+            }
+        },
+        _ => match resolve_updates_dir() {
+            Ok(dir) => dir,
+            Err(reason) => return DownloadUpdateResult::Failed { reason },
+        },
     };
-    download_launcher_update_with_progress(
+    download_launcher_update_for_target(
         runtime,
         &updates_dir,
         UpdaterHostPolicy::Strict,
+        &target,
         on_progress,
     )
     .await
@@ -676,23 +846,75 @@ pub async fn download_launcher_update_with_progress<F>(
     runtime: &UpdaterRuntime,
     updates_dir: &Path,
     policy: UpdaterHostPolicy,
+    on_progress: F,
+) -> DownloadUpdateResult
+where
+    F: FnMut(u8),
+{
+    download_launcher_update_for_target(
+        runtime,
+        updates_dir,
+        policy,
+        &current_update_target(),
+        on_progress,
+    )
+    .await
+}
+
+/// File names of the verified download and its temporary file inside the updates folder.
+fn update_file_names(target: &UpdateTarget, version: &str) -> (String, String) {
+    match target {
+        UpdateTarget::LinuxAppImage(_) => (
+            format!(".redline-update-{version}.AppImage"),
+            format!(".redline-update-{version}.tmp"),
+        ),
+        _ => (
+            format!("redline-setup-{version}.exe"),
+            format!(".redline-setup-{version}.tmp"),
+        ),
+    }
+}
+
+/// Installer download for an explicit [`UpdateTarget`]. Only a target with an installable file
+/// downloads anything; a packaged Linux install is told to update through its package manager.
+pub async fn download_launcher_update_for_target<F>(
+    runtime: &UpdaterRuntime,
+    updates_dir: &Path,
+    policy: UpdaterHostPolicy,
+    target: &UpdateTarget,
     mut on_progress: F,
 ) -> DownloadUpdateResult
 where
     F: FnMut(u8),
 {
-    let manifest = match runtime.get_latest_manifest() {
+    let mut manifest = match runtime.get_latest_manifest() {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return DownloadUpdateResult::NoUpdateAvailable,
         Err(reason) => return DownloadUpdateResult::Failed { reason },
     };
+    match manifest.offer_for(target) {
+        UpdateOffer::Install(download) => {
+            // From here on the manifest's top-level fields mean "the file for this platform".
+            manifest.url = download.url;
+            manifest.sha256 = download.sha256;
+            manifest.size_bytes = download.size_bytes;
+        }
+        UpdateOffer::NotifyOnly => {
+            return DownloadUpdateResult::Failed {
+                reason: "This copy of Redline came from a package manager or Flatpak, so it cannot update itself. Update it the way you installed it.".to_string(),
+            };
+        }
+        UpdateOffer::NothingForThisSystem => return DownloadUpdateResult::NoUpdateAvailable,
+    }
 
     let url = match validate_updater_url_with_policy(&manifest.url, policy) {
         Ok(url) => url,
         Err(reason) => return DownloadUpdateResult::Failed { reason },
     };
 
-    if let Err(reason) = ensure_not_reparse_point(updates_dir) {
+    // The AppImage's folder is the player's own and may legitimately be a link.
+    let check_links = !matches!(target, UpdateTarget::LinuxAppImage(_));
+    if check_links && let Err(reason) = ensure_not_reparse_point(updates_dir) {
         return DownloadUpdateResult::Failed { reason };
     }
     if let Err(error) = fs::create_dir_all(updates_dir) {
@@ -700,12 +922,13 @@ where
             reason: format!("Could not create Updates folder: {error}"),
         };
     }
-    if let Err(reason) = ensure_not_reparse_point(updates_dir) {
+    if check_links && let Err(reason) = ensure_not_reparse_point(updates_dir) {
         return DownloadUpdateResult::Failed { reason };
     }
 
-    let final_path = updates_dir.join(format!("redline-setup-{}.exe", manifest.version));
-    let temp_path = updates_dir.join(format!(".redline-setup-{}.tmp", manifest.version));
+    let (final_name, temp_name) = update_file_names(target, &manifest.version);
+    let final_path = updates_dir.join(final_name);
+    let temp_path = updates_dir.join(temp_name);
 
     // Fast path: already downloaded and verified on disk.
     if final_path.is_file()
@@ -838,6 +1061,15 @@ where
         };
     }
 
+    if matches!(target, UpdateTarget::LinuxAppImage(_))
+        && let Err(error) = make_executable(&temp_path)
+    {
+        let _ = fs::remove_file(&temp_path);
+        return DownloadUpdateResult::Failed {
+            reason: format!("Could not mark the update as runnable: {error}"),
+        };
+    }
+
     if let Err(error) = fs::rename(&temp_path, &final_path) {
         let _ = fs::remove_file(&temp_path);
         return DownloadUpdateResult::Failed {
@@ -874,15 +1106,58 @@ pub fn launch_verified_update_installer(runtime: &UpdaterRuntime) -> Result<Stri
         return Err("The downloaded update changed on disk and was not started.".to_string());
     }
 
-    #[cfg(windows)]
-    {
-        crate::mods::tools::shell_open_file(&installer.path, installer.path.parent())?;
-        Ok(installer.version)
+    match current_update_target() {
+        UpdateTarget::LinuxAppImage(appimage) => {
+            swap_appimage(&installer.path, &appimage)?;
+            Ok(installer.version)
+        }
+        UpdateTarget::WindowsInstaller => start_windows_installer(&installer),
+        UpdateTarget::LinuxPackaged | UpdateTarget::Unsupported => Err(
+            "This copy of Redline cannot install updates itself; update it the way you installed it."
+                .to_string(),
+        ),
     }
-    #[cfg(not(windows))]
+}
+
+#[cfg(windows)]
+fn start_windows_installer(installer: &DownloadedInstaller) -> Result<String, String> {
+    crate::mods::tools::shell_open_file(&installer.path, installer.path.parent())?;
+    Ok(installer.version.clone())
+}
+
+#[cfg(not(windows))]
+fn start_windows_installer(_installer: &DownloadedInstaller) -> Result<String, String> {
+    Err("Installing updates on restart is only supported on Windows.".to_string())
+}
+
+/// Sets the owner-execute bit (and the usual read bits) on Unix; nothing to do elsewhere.
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     {
-        Err("Installing updates on restart is only supported on Windows.".to_string())
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
     }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Replaces the running AppImage `target` with the verified download `new_file`. Both are in
+/// one folder, so the rename is atomic: the running copy keeps its old file open and the next
+/// launch finds the new one, never a half-written file.
+fn swap_appimage(new_file: &Path, target: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(target)
+        .map_err(|_| "The AppImage to replace could not be found.".to_string())?;
+    if !metadata.is_file() {
+        return Err("The AppImage to replace is not a regular file.".to_string());
+    }
+    if new_file.parent() != target.parent() {
+        return Err("The update is not next to the AppImage and was not installed.".to_string());
+    }
+    make_executable(new_file).map_err(|error| format!("Could not mark the update: {error}"))?;
+    fs::rename(new_file, target).map_err(|error| format!("Could not replace the AppImage: {error}"))
 }
 
 #[cfg(test)]
@@ -995,6 +1270,7 @@ mod tests {
             sha256: "a".repeat(64),
             size_bytes: 1_024,
             required: false,
+            platforms: BTreeMap::new(),
         };
         let signed = sign_manifest(&signing, &manifest);
 
@@ -1043,6 +1319,7 @@ mod tests {
             sha256: installer_sha.clone(),
             size_bytes: installer_bytes.len() as u64,
             required: true,
+            platforms: BTreeMap::new(),
         };
         let signed_manifest = sign_manifest(&signing, &manifest);
         let installer_clone = installer_bytes.clone();
@@ -1081,12 +1358,13 @@ mod tests {
             .build()
             .expect("tokio rt");
 
-        let check = rt.block_on(check_launcher_update_with_config(
+        let check = rt.block_on(check_launcher_update_for_target(
             &runtime,
             &format!("{base_url}/latest.json"),
             &pub_key,
             "0.1.0",
             UpdaterHostPolicy::LoopbackOnly,
+            &UpdateTarget::WindowsInstaller,
         ));
         match check {
             UpdateCheckResult::Available {
@@ -1100,10 +1378,12 @@ mod tests {
             other => panic!("expected Available, got {other:?}"),
         }
 
-        let dl = rt.block_on(download_launcher_update_into_dir(
+        let dl = rt.block_on(download_launcher_update_for_target(
             &runtime,
             dir.path(),
             UpdaterHostPolicy::LoopbackOnly,
+            &UpdateTarget::WindowsInstaller,
+            |_| {},
         ));
         server.join().expect("server thread");
 
@@ -1131,6 +1411,7 @@ mod tests {
             sha256: "a".repeat(64),
             size_bytes: 1_024,
             required,
+            platforms: BTreeMap::new(),
         }
     }
 
@@ -1320,5 +1601,233 @@ mod tests {
         ));
         assert_eq!(dl, DownloadUpdateResult::NoUpdateAvailable);
         assert!(runtime.downloaded_info().expect("lock").is_none());
+    }
+
+    fn platform_download(url: &str, sha: &str, size: u64) -> PlatformDownload {
+        PlatformDownload {
+            url: url.to_string(),
+            sha256: sha.to_string(),
+            size_bytes: size,
+        }
+    }
+
+    fn multi_platform_manifest() -> UpdateManifest {
+        let mut manifest = manifest_with_notes("ok", false);
+        manifest.platforms.insert(
+            PLATFORM_WINDOWS_X64.to_string(),
+            platform_download(
+                "https://files.wotwmods.download/updater/redline-0.2.0-win.exe",
+                &"b".repeat(64),
+                2_048,
+            ),
+        );
+        manifest.platforms.insert(
+            PLATFORM_LINUX_APPIMAGE_X64.to_string(),
+            platform_download(
+                "https://files.wotwmods.download/updater/redline-0.2.0.AppImage",
+                &"C".repeat(64),
+                4_096,
+            ),
+        );
+        manifest
+    }
+
+    #[test]
+    fn update_target_follows_the_system_and_the_appimage_variable() {
+        let appimage = std::ffi::OsString::from("/home/p/Apps/Redline.AppImage");
+        assert_eq!(
+            update_target_for("windows", "x86_64", None),
+            UpdateTarget::WindowsInstaller
+        );
+        assert_eq!(
+            update_target_for("linux", "x86_64", Some(appimage.as_os_str())),
+            UpdateTarget::LinuxAppImage(PathBuf::from("/home/p/Apps/Redline.AppImage"))
+        );
+        assert_eq!(
+            update_target_for("linux", "x86_64", None),
+            UpdateTarget::LinuxPackaged
+        );
+        // A relative or empty variable is not trusted as a file to replace.
+        assert_eq!(
+            update_target_for("linux", "x86_64", Some(OsStr::new("Redline.AppImage"))),
+            UpdateTarget::LinuxPackaged
+        );
+        assert_eq!(
+            update_target_for("linux", "x86_64", Some(OsStr::new(""))),
+            UpdateTarget::LinuxPackaged
+        );
+        assert_eq!(
+            update_target_for("linux", "aarch64", None),
+            UpdateTarget::Unsupported
+        );
+        assert_eq!(
+            update_target_for("macos", "aarch64", None),
+            UpdateTarget::Unsupported
+        );
+    }
+
+    #[test]
+    fn old_single_entry_manifest_still_parses_and_serves_windows() {
+        let signing = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_key = signing.verifying_key().to_bytes();
+        let manifest = manifest_with_notes("ok", false);
+        let signed = sign_manifest(&signing, &manifest);
+        // The payload has no `platforms` key at all, exactly what a 0.1.0 server wrote.
+        assert!(!String::from_utf8_lossy(&signed).contains("platforms"));
+        let verified = verify_signed_update_manifest(&signed, &pub_key, UpdaterHostPolicy::Strict)
+            .expect("valid");
+        assert!(verified.platforms.is_empty());
+        assert_eq!(
+            verified.offer_for(&UpdateTarget::WindowsInstaller),
+            UpdateOffer::Install(platform_download(&verified.url, &"a".repeat(64), 1_024))
+        );
+        // A Windows-only release is nothing for a Linux install.
+        for target in [
+            UpdateTarget::LinuxAppImage(PathBuf::from("/x/Redline.AppImage")),
+            UpdateTarget::LinuxPackaged,
+            UpdateTarget::Unsupported,
+        ] {
+            assert_eq!(
+                verified.offer_for(&target),
+                UpdateOffer::NothingForThisSystem
+            );
+        }
+    }
+
+    #[test]
+    fn per_platform_entries_are_signed_validated_and_chosen_by_install_kind() {
+        let signing = SigningKey::from_bytes(&[12u8; 32]);
+        let pub_key = signing.verifying_key().to_bytes();
+        let mut manifest = multi_platform_manifest();
+        // Bad entries are dropped on their own and never take the manifest down.
+        manifest.platforms.insert(
+            "linux-bad-digest".to_string(),
+            platform_download(
+                "https://files.wotwmods.download/updater/x.AppImage",
+                "xyz",
+                10,
+            ),
+        );
+        manifest.platforms.insert(
+            "linux-bad-host".to_string(),
+            platform_download("https://evil.example/x.AppImage", &"d".repeat(64), 10),
+        );
+        manifest.platforms.insert(
+            "Bad Key!".to_string(),
+            platform_download(
+                "https://files.wotwmods.download/updater/y",
+                &"d".repeat(64),
+                10,
+            ),
+        );
+        let signed = sign_manifest(&signing, &manifest);
+        let verified = verify_signed_update_manifest(&signed, &pub_key, UpdaterHostPolicy::Strict)
+            .expect("valid");
+        assert_eq!(verified.platforms.len(), 2);
+
+        // Windows takes its own entry, not the top-level one.
+        match verified.offer_for(&UpdateTarget::WindowsInstaller) {
+            UpdateOffer::Install(download) => assert_eq!(download.size_bytes, 2_048),
+            other => panic!("expected Install, got {other:?}"),
+        }
+        // The AppImage takes its entry, with the digest lower-cased.
+        match verified.offer_for(&UpdateTarget::LinuxAppImage(PathBuf::from(
+            "/x/Redline.AppImage",
+        ))) {
+            UpdateOffer::Install(download) => {
+                assert_eq!(download.size_bytes, 4_096);
+                assert_eq!(download.sha256, "c".repeat(64));
+            }
+            other => panic!("expected Install, got {other:?}"),
+        }
+        // deb, rpm, AUR and Flatpak are only told.
+        assert_eq!(
+            verified.offer_for(&UpdateTarget::LinuxPackaged),
+            UpdateOffer::NotifyOnly
+        );
+
+        // The entries are inside the signature: changing one breaks it.
+        let tampered = String::from_utf8(signed)
+            .expect("utf8")
+            .replace("4096", "4097");
+        assert!(
+            verify_signed_update_manifest(tampered.as_bytes(), &pub_key, UpdaterHostPolicy::Strict)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_packaged_linux_install_is_told_but_never_downloads() {
+        let runtime = UpdaterRuntime::default();
+        runtime
+            .set_latest_manifest(Some(multi_platform_manifest()))
+            .expect("lock");
+        let dir = TempDir::new("packaged-no-download");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let result = rt.block_on(download_launcher_update_for_target(
+            &runtime,
+            dir.path(),
+            UpdaterHostPolicy::Strict,
+            &UpdateTarget::LinuxPackaged,
+            |_| {},
+        ));
+        assert!(matches!(result, DownloadUpdateResult::Failed { .. }));
+        assert!(runtime.downloaded_info().expect("lock").is_none());
+        assert_eq!(fs::read_dir(dir.path()).expect("read").count(), 0);
+    }
+
+    #[test]
+    fn appimage_downloads_are_named_next_to_the_appimage_and_never_collide_with_windows() {
+        let appimage = UpdateTarget::LinuxAppImage(PathBuf::from("/x/Redline.AppImage"));
+        assert_eq!(
+            update_file_names(&appimage, "1.1.0"),
+            (
+                ".redline-update-1.1.0.AppImage".to_string(),
+                ".redline-update-1.1.0.tmp".to_string()
+            )
+        );
+        assert_eq!(
+            update_file_names(&UpdateTarget::WindowsInstaller, "1.1.0").0,
+            "redline-setup-1.1.0.exe"
+        );
+    }
+
+    #[test]
+    fn appimage_swap_replaces_the_file_in_place_and_refuses_odd_cases() {
+        let dir = TempDir::new("appimage-swap");
+        let target = dir.path().join("Redline.AppImage");
+        let new_file = dir.path().join(".redline-update-1.1.0.AppImage");
+        fs::write(&target, b"old build").expect("write old");
+        fs::write(&new_file, b"new build").expect("write new");
+
+        swap_appimage(&new_file, &target).expect("swap");
+        assert_eq!(fs::read(&target).expect("read"), b"new build");
+        assert!(!new_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target).expect("meta").permissions().mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "the swapped AppImage must be executable"
+            );
+        }
+
+        // The AppImage vanished: nothing is created in its place.
+        let gone = dir.path().join("Gone.AppImage");
+        fs::write(&new_file, b"newer").expect("write");
+        assert!(swap_appimage(&new_file, &gone).is_err());
+        assert!(!gone.exists());
+
+        // A download in another folder is refused (the rename would not be atomic).
+        let other = TempDir::new("appimage-swap-other");
+        let elsewhere = other.path().join("x.AppImage");
+        fs::write(&elsewhere, b"x").expect("write");
+        assert!(swap_appimage(&elsewhere, &target).is_err());
+        assert_eq!(fs::read(&target).expect("read"), b"new build");
     }
 }

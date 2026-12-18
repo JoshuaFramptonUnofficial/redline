@@ -1,5 +1,6 @@
 //! Win32 Toolhelp32 detection and graceful `WM_CLOSE` shutdown for
-//! `War of the Worlds.exe`.
+//! `War of the Worlds.exe`. On Linux the game is found by reading `/proc/*/cmdline` and is
+//! never signalled: the player closes it.
 //!
 //! Never spawns a shell or child process for detection, and never force-kills
 //! the game.
@@ -23,6 +24,13 @@ pub fn close_game_gracefully(timeout: Duration) -> CloseGameResult {
     let pids = find_game_pids();
     if pids.is_empty() {
         return CloseGameResult::NotRunning;
+    }
+
+    // On Linux the player closes the game: Redline sends no signal to a Wine process.
+    if !cfg!(windows) {
+        return CloseGameResult::StillRunning {
+            reason: STILL_RUNNING_REASON.to_string(),
+        };
     }
 
     post_wm_close_to_pids(&pids);
@@ -100,9 +108,47 @@ fn find_game_pids() -> Vec<u32> {
     pids
 }
 
+/// Linux: scans `/proc/<pid>/cmdline` for the game. Wine and Proton start the game with its
+/// Windows path in the command line (arguments separated by NUL bytes), so it shows there as
+/// `War of the Worlds.exe`. Reads files only; never signals a process.
 #[cfg(not(windows))]
 fn find_game_pids() -> Vec<u32> {
-    Vec::new()
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let own_pid = std::process::id();
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline"))
+            && cmdline_runs_game(&cmdline)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Whether a `/proc/<pid>/cmdline` (NUL separated) has an argument whose file name is
+/// `War of the Worlds.exe`, in either slash style and in any letter case.
+#[cfg_attr(windows, allow(dead_code))]
+fn cmdline_runs_game(cmdline: &[u8]) -> bool {
+    cmdline.split(|&byte| byte == 0).any(|argument| {
+        let name = argument
+            .rsplit(|&byte| byte == b'/' || byte == b'\\')
+            .next()
+            .unwrap_or(&[]);
+        name.eq_ignore_ascii_case(crate::game::GAME_EXE_NAME.as_bytes())
+    })
 }
 
 #[cfg(windows)]
@@ -165,3 +211,32 @@ fn post_wm_close_to_pids(pids: &[u32]) {
 
 #[cfg(not(windows))]
 fn post_wm_close_to_pids(_pids: &[u32]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmdline_matches_the_game_by_file_name_in_either_slash_style() {
+        assert!(cmdline_runs_game(
+            b"Z:\\home\\me\\.steam\\steamapps\\common\\Game\\War of the Worlds.exe\0"
+        ));
+        assert!(cmdline_runs_game(
+            b"/usr/bin/reaper\0/home/me/steamapps/common/Game/War of the Worlds.exe\0-force\0"
+        ));
+        assert!(cmdline_runs_game(b"war of the worlds.EXE"));
+    }
+
+    #[test]
+    fn cmdline_ignores_other_programs_and_partial_names() {
+        assert!(!cmdline_runs_game(b""));
+        assert!(!cmdline_runs_game(b"/usr/bin/redline\0"));
+        assert!(!cmdline_runs_game(
+            b"/usr/bin/vim\0/notes/about War of the Worlds.exe.txt\0"
+        ));
+        assert!(!cmdline_runs_game(
+            b"/usr/bin/vim\0Not War of the Worlds.exe\0"
+        ));
+        assert!(!cmdline_runs_game(b"/games/War of the Worlds.exe/readme\0"));
+    }
+}

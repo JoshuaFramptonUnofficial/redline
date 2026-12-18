@@ -121,10 +121,10 @@ pub enum OverlayOpOutcome {
     GameRunning,
 }
 
-/// Returns `%LOCALAPPDATA%\Redline\Overlays`.
+/// Returns `%LOCALAPPDATA%\Redline\Overlays` (`~/.local/share/redline/Overlays` on Linux).
 pub fn resolve_overlays_root_dir() -> Result<PathBuf, String> {
     Ok(resolve_local_app_data_dir()?
-        .join("Redline")
+        .join(crate::platform::APP_DIR_NAME)
         .join("Overlays"))
 }
 

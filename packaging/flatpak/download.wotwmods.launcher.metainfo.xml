@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>download.wotwmods.launcher</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Redline</name>
+  <summary>Mod launcher for The War of the Worlds: Red Horizon</summary>
+  <developer id="download.wotwmods">
+    <name>JoshuaFramptonUnofficial</name>
+  </developer>
+  <description>
+    <p>
+      Redline installs, updates and launches community mods for The War of the Worlds: Red Horizon.
+      It finds the game in your Steam library, including the Proton prefix, keeps each mod apart,
+      and opens wotwmods:// links from the mod site.
+    </p>
+    <p>
+      Redline is an unofficial community tool and is not made or supported by the game's developers.
+    </p>
+  </description>
+  <launchable type="desktop-id">download.wotwmods.launcher.desktop</launchable>
+  <provides>
+    <binary>redline</binary>
+    <mediatype>x-scheme-handler/wotwmods</mediatype>
+  </provides>
+  <url type="homepage">https://wotwmods.download</url>
+  <url type="bugtracker">https://github.com/JoshuaFramptonUnofficial/redline/issues</url>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <!-- Screenshots are needed for Flathub, not for a side-loaded bundle. -->
+  <releases>
+    <!-- Set the real date when the release is cut. -->
+    <release version="1.1.0" date="2026-12-31"/>
+  </releases>
+</component>

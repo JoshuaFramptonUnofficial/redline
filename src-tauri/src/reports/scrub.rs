@@ -50,8 +50,8 @@ pub fn prepare_recent_log_in_dir(
     data_dir: &Path,
     runtime: &ReportsRuntime,
 ) -> Result<PreparedLogSummary, String> {
-    let env_username = std::env::var("USERNAME").ok();
-    let env_userprofile = std::env::var("USERPROFILE").ok();
+    let env_username = crate::platform::user_name_hint();
+    let env_userprofile = crate::platform::user_profile_hint();
     prepare_recent_log_in_dir_with_env(
         data_dir,
         runtime,

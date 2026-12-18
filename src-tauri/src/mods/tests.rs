@@ -3412,3 +3412,32 @@ fn settings_without_an_interface_size_read_as_auto_and_odd_sizes_are_refused() {
     }
     assert_eq!(super::normalize_ui_scale("175"), "175");
 }
+
+/// Linux: the compatdata folder is often a symlink (Steam Deck SD card). A link above the Wine
+/// prefix is fine; a link in the Mods folder, or as the Mods folder, is still refused.
+#[cfg(unix)]
+#[test]
+fn links_above_the_wine_prefix_are_allowed_but_links_in_mods_are_refused() {
+    let dir = TempDir::new("wine-links");
+    let card = dir.path().join("card");
+    let data_dir = card
+        .join("pfx/drive_c/users/steamuser/AppData/LocalLow/FlipSwitch Games/War of the Worlds");
+    let mods_dir = data_dir.join("Mods");
+    fs::create_dir_all(&mods_dir).expect("create Mods folder");
+    let compatdata = dir.path().join("compatdata");
+    std::os::unix::fs::symlink(&card, &compatdata).expect("link compatdata");
+
+    let linked_data_dir = compatdata
+        .join("pfx/drive_c/users/steamuser/AppData/LocalLow/FlipSwitch Games/War of the Worlds");
+    assert!(super::ensure_not_reparse_point(&linked_data_dir).is_ok());
+    assert!(super::ensure_not_reparse_point(&linked_data_dir.join("Mods")).is_ok());
+
+    let outside = dir.path().join("elsewhere");
+    fs::create_dir_all(&outside).expect("create outside folder");
+    std::os::unix::fs::symlink(&outside, mods_dir.join("sneaky")).expect("link inside Mods");
+    assert!(super::ensure_not_reparse_point(&mods_dir.join("sneaky")).is_err());
+
+    fs::remove_dir_all(&mods_dir).expect("remove Mods folder");
+    std::os::unix::fs::symlink(&outside, &mods_dir).expect("link as Mods");
+    assert!(super::ensure_not_reparse_point(&mods_dir).is_err());
+}

@@ -51,8 +51,9 @@ fn open_url(url: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_url(_url: &str) -> Result<(), String> {
-    Err("Opening a video needs Windows.".to_string())
+fn open_url(url: &str) -> Result<(), String> {
+    crate::platform::xdg_open(std::ffi::OsStr::new(url))
+        .map_err(|_| "Your desktop could not open your browser.".to_string())
 }
 
 #[cfg(test)]

@@ -33,3 +33,4 @@ export {
   type ScanFileTone,
 } from "./scan-file-row";
 export { StatCell, type StatCellProps } from "./stat-cell";
+export { CopyLine, type CopyLineProps } from "./copy-line";

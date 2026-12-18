@@ -108,6 +108,8 @@ export interface ModPageProps {
   onRemove?: () => void;
   onOpenFolder?: () => void;
   onOpenTool?: () => void;
+  /** Linux: Tools run only on Windows, so a Tool shows "Windows only" in place of Install and Open. */
+  windowsOnly?: boolean;
   installing?: InstallProgressEvent | null;
   installError?: string | null;
   defenderNotice?: string | null;
@@ -188,6 +190,7 @@ export function ModPage({
   onRemove,
   onOpenFolder,
   onOpenTool,
+  windowsOnly = false,
   installing = null,
   installError = null,
   defenderNotice = null,
@@ -623,6 +626,14 @@ export function ModPage({
   );
 
   function renderPrimaryAction() {
+    if (windowsOnly && listing.kind === "tool") {
+      return (
+        <Button variant="plain" icon={Lock} disabled>
+          Windows only
+        </Button>
+      );
+    }
+
     if (installing) {
       const percent = clampInstallPercent(installing.percent);
       const stageLabel = formatInstallStage(installing.stage);

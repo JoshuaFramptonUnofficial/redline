@@ -56,14 +56,15 @@ pub fn prev_log_file_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Sanitizes untrusted text for inclusion in `redline.log` using the current
-/// process's `USERNAME` and `USERPROFILE` environment variables.
+/// process's `USERNAME` and `USERPROFILE` environment variables (on Linux `USER` and `HOME`
+/// when those are not set).
 ///
 /// Guarantees single-line output with no NUL bytes, replaces user profile paths
 /// with `%USERPROFILE%`, replaces URLs with `<url>`, and redacts emails,
 /// Steam IDs, and IPv4/IPv6 addresses.
 pub fn sanitize_log_text(raw: &str) -> String {
-    let env_username = std::env::var("USERNAME").ok();
-    let env_userprofile = std::env::var("USERPROFILE").ok();
+    let env_username = crate::platform::user_name_hint();
+    let env_userprofile = crate::platform::user_profile_hint();
     sanitize_log_text_with_env(raw, env_username.as_deref(), env_userprofile.as_deref())
 }
 
@@ -147,8 +148,8 @@ pub fn format_log_line(
     fields: &[(&str, &str)],
     error: Option<&str>,
 ) -> String {
-    let env_username = std::env::var("USERNAME").ok();
-    let env_userprofile = std::env::var("USERPROFILE").ok();
+    let env_username = crate::platform::user_name_hint();
+    let env_userprofile = crate::platform::user_profile_hint();
     format_log_line_with_env(
         &current_iso_timestamp(),
         level,
@@ -286,8 +287,8 @@ pub fn read_launcher_log_for_report(
     state_dir: &Path,
     runtime: &ReportsRuntime,
 ) -> Result<PreparedLogSummary, String> {
-    let env_username = std::env::var("USERNAME").ok();
-    let env_userprofile = std::env::var("USERPROFILE").ok();
+    let env_username = crate::platform::user_name_hint();
+    let env_userprofile = crate::platform::user_profile_hint();
     read_launcher_log_for_report_with_env(
         state_dir,
         runtime,
@@ -864,5 +865,14 @@ mod tests {
             .expect("prepare rotated log");
         assert!(prepared.available);
         assert!(prepared.size_bytes <= MAX_LOG_BYTES as u64);
+    }
+
+    #[test]
+    fn linux_home_and_user_are_scrubbed_from_log_text() {
+        let raw =
+            "Could not read /home/alice/.local/share/redline/Tools for alice (HOME=/home/alice)";
+        let clean = sanitize_log_text_with_env(raw, Some("alice"), Some("/home/alice"));
+        assert!(!clean.contains("alice"));
+        assert!(clean.contains("%USERPROFILE%/.local/share/redline/Tools"));
     }
 }

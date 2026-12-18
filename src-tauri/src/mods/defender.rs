@@ -19,6 +19,9 @@ pub const DEFENDER_THREAT_MESSAGE: &str =
 pub const DEFENDER_UNAVAILABLE_NOTICE: &str =
     "Windows Defender couldn't scan this file. Installed without a shield.";
 
+/// Reason given when a scan is asked for on a system without Windows Defender.
+pub const DEFENDER_NOT_ON_LINUX_REASON: &str = "Windows Defender is not available on this system.";
+
 /// Result of running Windows Defender against a downloaded `.wotwmod` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefenderOutcome {
@@ -72,6 +75,10 @@ pub fn interpret_exit_code(code: Option<i32>) -> DefenderOutcome {
 ///
 /// Spawns with `CREATE_NO_WINDOW` on Windows so no console window flashes.
 pub fn scan_file_with_defender(file_path: &Path) -> DefenderOutcome {
+    // Linux has no Defender: the install carries on without a shield.
+    if !cfg!(windows) {
+        return DefenderOutcome::Unavailable(DEFENDER_NOT_ON_LINUX_REASON.to_string());
+    }
     let exe = Path::new(DEFENDER_EXE_PATH);
     if !exe.is_file() {
         return DefenderOutcome::Unavailable(

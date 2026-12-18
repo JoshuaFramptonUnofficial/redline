@@ -1,5 +1,10 @@
 import { useState } from "react";
-import type { FolderPickResult, SetupSnapshot } from "@/bridge/types";
+import type {
+  FolderPickResult,
+  LinuxLayout,
+  SetupSnapshot,
+  WinePrefixPickResult,
+} from "@/bridge/types";
 import { SetupFrame } from "@/parts/frame";
 import { DonePage } from "./done-page";
 import { GameFolderPage } from "./game-folder-page";
@@ -13,6 +18,11 @@ export interface FirstRunFlowProps {
   onConfirmFolder: (manualBuild: number | null) => Promise<SetupSnapshot>;
   onComplete: (snapshot: SetupSnapshot) => void;
   onCancelChange?: () => void;
+  /** Linux only: looking for the game and its Wine prefix. */
+  linux?: {
+    detect: (apply: boolean) => Promise<LinuxLayout>;
+    pickPrefix: () => Promise<WinePrefixPickResult>;
+  };
 }
 
 type Step = "terms" | "folder" | "done";
@@ -35,6 +45,7 @@ export function FirstRunFlow({
   onConfirmFolder,
   onComplete,
   onCancelChange,
+  linux,
 }: FirstRunFlowProps) {
   const [current, setCurrent] = useState<SetupSnapshot>(snapshot);
   const [step, setStep] = useState<Step>(() => initialStepFor(snapshot, mode));
@@ -89,6 +100,7 @@ export function FirstRunFlow({
           onPickFolder={onPickFolder}
           onConfirm={handleConfirmFolder}
           onBack={mode === "change-folder" ? onCancelChange : undefined}
+          linux={linux}
         />
       ) : current.game.status === "ready" ? (
         <DonePage

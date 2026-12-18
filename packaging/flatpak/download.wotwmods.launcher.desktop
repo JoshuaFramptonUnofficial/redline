@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Redline
+Comment=Mod launcher for The War of the Worlds: Red Horizon
+Exec=redline %U
+Icon=download.wotwmods.launcher
+Terminal=false
+Categories=Game;
+MimeType=x-scheme-handler/wotwmods;
+StartupWMClass=redline

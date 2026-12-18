@@ -132,4 +132,14 @@ describe("My Mods: found in your game folder", () => {
     expect(html).toContain("Couldn&#x27;t link these files.");
     expect(html).toContain("Linking");
   });
+
+  it("shows the copyable Steam launch options line only when it is given", () => {
+    const line = 'WINEDLLOVERRIDES="version=n,b;dxgi=n,b" %command%';
+    const html = render({ launchOptions: line });
+    expect(html).toContain("Steam &gt; game &gt; Properties &gt; Launch Options");
+    expect(html).toContain("WINEDLLOVERRIDES=&quot;version=n,b;dxgi=n,b&quot; %command%");
+    expect(html).toContain("Copy");
+    expect(html).not.toMatch(/applied|added for you|set for you/i);
+    expect(render()).not.toContain("Launch Options");
+  });
 });

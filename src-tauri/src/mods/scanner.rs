@@ -21,8 +21,8 @@ use crate::catalogue::is_valid_mod_id;
 /// Maximum uncompressed size allowed for `mod.json` (64 KiB, FIRST-BUILD-SPEC F3).
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
-const GAME_COMPANY_DIR: &str = "FlipSwitch Games";
-const GAME_PRODUCT_DIR: &str = "War of the Worlds";
+pub(crate) const GAME_COMPANY_DIR: &str = "FlipSwitch Games";
+pub(crate) const GAME_PRODUCT_DIR: &str = "War of the Worlds";
 const WOTWMOD_EXTENSION: &str = "wotwmod";
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -168,6 +168,8 @@ fn is_metadata_reparse_point(metadata: &fs::Metadata) -> bool {
 }
 
 /// Refuses `path` if it is a symlink or NTFS junction. Missing paths are allowed.
+/// Only `path` itself is looked at, so a link above it is fine: on Linux `compatdata` (the Wine
+/// prefix) may be a symlink, while the Mods folder and what is in it may not.
 pub fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
     if is_reparse_point(path) {
         return Err("Refused to use a symlink or junction in the game's Mods folder.".to_string());
@@ -372,8 +374,17 @@ pub fn collect_duplicate_ids(user_mods: &[DiskMod], game_mods_dir: Option<&Path>
 
 /// Resolves `<LocalLow>\FlipSwitch Games\War of the Worlds` using Win32
 /// `SHGetKnownFolderPath(FOLDERID_LocalAppDataLow)`, falling back to
-/// `%USERPROFILE%\AppData\LocalLow`.
+/// `%USERPROFILE%\AppData\LocalLow`. On Linux the folder is inside the game's Wine prefix:
+/// the one Redline remembers, else the one found from the saved game folder
+/// (`game::linux_layout::resolve_data_dir`).
 pub fn resolve_game_data_dir() -> Result<PathBuf, String> {
+    if !cfg!(windows) {
+        let saved = crate::state::load_state(&crate::platform::state_dir_without_app()?);
+        return crate::game::linux_layout::resolve_data_dir(
+            &saved,
+            crate::platform::home_dir().as_deref(),
+        );
+    }
     if let Some(local_low) = known_local_low_dir() {
         return Ok(local_low.join(GAME_COMPANY_DIR).join(GAME_PRODUCT_DIR));
     }

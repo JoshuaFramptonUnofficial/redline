@@ -1385,3 +1385,14 @@ fn redline_report_validation_wire_contract_and_backward_compat_cache_outbox() {
         assert!(flushed.remaining_reports.is_empty());
     });
 }
+
+#[test]
+fn scrub_removes_a_linux_home_folder_and_user_name() {
+    let raw = "Opening /home/alice/.local/share/redline/Overlays failed for alice
+               Wine prefix /home/alice/.steam/steam/steamapps/compatdata/5266200/pfx
+";
+    let result = scrub::scrub_log_text_with_env(raw, Some("alice"), Some("/home/alice"));
+
+    assert!(!result.text.contains("alice"));
+    assert!(result.text.contains("compatdata/5266200/pfx"));
+}

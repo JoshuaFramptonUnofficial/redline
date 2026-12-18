@@ -33,10 +33,23 @@ export function cacheGaugePercent(status: CacheStatus): number {
   return Math.min(100, Math.max(0, percent));
 }
 
+/** What a packaged install (deb, rpm, AUR, Flatpak) is told: Redline cannot replace itself there. */
+export const PACKAGED_UPDATE_TEXT =
+  "A new version is out. Update it the way you installed Redline.";
+
+/**
+ * True when the download was refused because this copy came from a package manager. The Rust
+ * updater says so in words ("Update it the way you installed it."); that is the only signal.
+ */
+export function isPackagedUpdateReason(reason: string): boolean {
+  return /the way you installed/i.test(reason);
+}
+
 /** The one-line answer the Settings "Launcher updates" row shows. */
 export function describeLauncherUpdate(
   status: LauncherUpdateStatus | null,
   launcherVersion: string,
+  updateByHand = false,
 ): string {
   if (status === null) return `Redline ${launcherVersion}.`;
   switch (status.state) {
@@ -45,6 +58,7 @@ export function describeLauncherUpdate(
     case "unavailable":
       return `Redline ${launcherVersion}. No updates at this time.`;
     case "available":
+      if (updateByHand && !status.downloaded) return PACKAGED_UPDATE_TEXT;
       return status.downloaded
         ? `Redline ${status.version} is ready. Restart to install it.`
         : `Redline ${status.version} is available.`;

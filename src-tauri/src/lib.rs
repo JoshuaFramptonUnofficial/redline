@@ -9,6 +9,7 @@ pub mod deep_link;
 pub mod game;
 pub mod logging;
 pub mod mods;
+pub mod platform;
 pub mod reports;
 pub mod state;
 pub mod updater;
@@ -109,6 +110,147 @@ enum FolderPickResult {
         build: Option<u64>,
         update_waiting: bool,
     },
+}
+
+/// How far looking for the game's Wine prefix and data folder got (Linux, PLAN-16).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+enum LinuxLayoutStatus {
+    /// Game folder, Wine prefix and the game's data folder are all there.
+    Found,
+    /// The prefix is there but the game has never run in it, so it has no data folder yet.
+    NeverRun,
+    /// A game folder, but no Wine prefix for it.
+    NoPrefix,
+    /// No game folder saved or found through Steam.
+    NoGame,
+    /// Not a Linux system: there is no Wine prefix to look for.
+    Unsupported,
+}
+
+/// What looking for the game on Linux found. Paths are for display only.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct LinuxLayoutSnapshot {
+    status: LinuxLayoutStatus,
+    game_folder: Option<String>,
+    source: Option<game::GameSource>,
+    build: Option<u64>,
+    prefix: Option<String>,
+    data_dir: Option<String>,
+    /// The data folder as Windows would write it, `C:\users\<name>\AppData\LocalLow\...`.
+    windows_path: Option<String>,
+    launch_options: &'static str,
+}
+
+impl LinuxLayoutSnapshot {
+    fn empty(status: LinuxLayoutStatus) -> Self {
+        Self {
+            status,
+            game_folder: None,
+            source: None,
+            build: None,
+            prefix: None,
+            data_dir: None,
+            windows_path: None,
+            launch_options: game::linux_layout::LAUNCH_OPTIONS,
+        }
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Turns a detection into what the interface shows. `remembered` is the data folder Redline
+/// saved earlier (a chosen prefix); it stands in for a lookup that found nothing better.
+fn linux_layout_snapshot(
+    detection: &game::linux_layout::Detection,
+    remembered: Option<&Path>,
+) -> LinuxLayoutSnapshot {
+    use game::linux_layout::DataDirLookup;
+
+    let mut snapshot = LinuxLayoutSnapshot::empty(LinuxLayoutStatus::NoGame);
+    if let Some(folder) = detection.game_folder.as_deref() {
+        snapshot.game_folder = Some(display_path(folder));
+        if let Ok(inspected) = game::inspect_game_folder(folder) {
+            snapshot.source = Some(inspected.source);
+            snapshot.build = inspected.build;
+        }
+    }
+
+    let (status, prefix, data_dir) = match (&detection.lookup, remembered) {
+        (DataDirLookup::Found { prefix, data_dir }, _) => (
+            LinuxLayoutStatus::Found,
+            Some(prefix.clone()),
+            Some(data_dir.clone()),
+        ),
+        (_, Some(data_dir)) => (
+            LinuxLayoutStatus::Found,
+            game::linux_layout::prefix_before_drive_c(data_dir),
+            Some(data_dir.to_path_buf()),
+        ),
+        (DataDirLookup::GameNeverRun { prefix }, None) => {
+            (LinuxLayoutStatus::NeverRun, Some(prefix.clone()), None)
+        }
+        (DataDirLookup::NothingFound, None) => {
+            let status = if detection.game_folder.is_some() {
+                LinuxLayoutStatus::NoPrefix
+            } else {
+                LinuxLayoutStatus::NoGame
+            };
+            (status, None, None)
+        }
+    };
+    snapshot.status = status;
+    snapshot.prefix = prefix.as_deref().map(display_path);
+    snapshot.windows_path = data_dir
+        .as_deref()
+        .and_then(game::linux_layout::windows_style_path);
+    snapshot.data_dir = data_dir.as_deref().map(display_path);
+    snapshot
+}
+
+/// Outcome of the native Wine-prefix picker (Linux).
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+enum WinePrefixPickResult {
+    Cancelled,
+    /// The folder is not a Wine prefix (no `drive_c` and `system.reg`).
+    #[serde(rename_all = "camelCase")]
+    NotAPrefix {
+        folder_display: String,
+    },
+    /// A prefix, but the game has never run in it. Nothing was saved.
+    #[serde(rename_all = "camelCase")]
+    NeverRun {
+        prefix: String,
+    },
+    /// The prefix holds the game's data folder, and Redline saved it.
+    #[serde(rename_all = "camelCase")]
+    Found {
+        prefix: String,
+        data_dir: String,
+        windows_path: Option<String>,
+    },
+}
+
+/// Where the game's files and Redline's own folders are, for Settings ("Where things are").
+/// Paths are for display only. Fields are `None` when they cannot be worked out yet.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct WhereThingsAre {
+    game_folder: Option<String>,
+    mods_folder: Option<String>,
+    /// Settings, `state.json` and logs: `%APPDATA%\Redline`, `~/.config/redline` on Linux.
+    redline_config_folder: Option<String>,
+    /// Downloaded Tools, overlay copies and updates: `%LOCALAPPDATA%\Redline`,
+    /// `~/.local/share/redline` on Linux.
+    redline_data_folder: Option<String>,
+    /// Linux only: the data folder as Windows would write it.
+    windows_path: Option<String>,
+    /// The Steam launch options that let MelonLoader and ReShade load under Wine (Linux).
+    launch_options: &'static str,
 }
 
 /// Loads the verified local signed cache if present and valid.
@@ -321,11 +463,14 @@ fn known_builds(dir: &Path) -> Vec<catalogue::GameBuild> {
     }
 }
 
-/// `%APPDATA%\Redline` on Windows (FIRST-BUILD-SPEC §3.2).
+/// `%APPDATA%\Redline` on Windows (FIRST-BUILD-SPEC §3.2); `~/.config/redline` on Linux.
 fn state_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if !cfg!(windows) {
+        return platform::state_dir_without_app();
+    }
     app.path()
         .config_dir()
-        .map(|dir| dir.join("Redline"))
+        .map(|dir| dir.join(platform::APP_DIR_NAME))
         .map_err(|_| "Could not locate Redline's settings folder.".to_string())
 }
 
@@ -453,6 +598,136 @@ async fn pick_game_folder(
     }
 }
 
+/// Looks for the game, its Wine prefix and its data folder on Linux (PLAN-16). Uses the saved
+/// game folder, else the one waiting in memory from setup, else searches Steam's folders.
+///
+/// With `apply` true, a data folder found is remembered in `state.json` (`wineDataDir`) and a
+/// fresh search replaces a prefix chosen earlier; with `apply` false nothing is written and a
+/// remembered one is reported as found. Takes no path (F13). On a system that is not Linux the
+/// answer is status `unsupported`.
+#[tauri::command]
+fn detect_linux_layout(
+    apply: bool,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<LinuxLayoutSnapshot, String> {
+    if cfg!(windows) {
+        return Ok(LinuxLayoutSnapshot::empty(LinuxLayoutStatus::Unsupported));
+    }
+    let home =
+        platform::home_dir().ok_or_else(|| "Could not locate your home folder.".to_string())?;
+    let dir = state_dir(&app)?;
+    let _write_guard = state::lock_state_writes();
+    let mut saved = state::load_state(&dir);
+    let folder = match saved.game_folder.as_deref() {
+        Some(saved_folder) => Some(PathBuf::from(saved_folder)),
+        None => lock_pending(&runtime)?.clone(),
+    };
+    let detection = game::linux_layout::detect(&home, folder.as_deref());
+
+    let remembered = saved
+        .wine_data_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| !apply && path.is_dir());
+    let snapshot = linux_layout_snapshot(&detection, remembered.as_deref());
+
+    if apply && let game::linux_layout::DataDirLookup::Found { data_dir, .. } = &detection.lookup {
+        saved.wine_data_dir = Some(display_path(data_dir));
+        state::save_state(&dir, &saved)?;
+    }
+    logging::log_event(
+        &dir,
+        "detect_linux_layout",
+        &[("status", &format!("{:?}", snapshot.status))],
+    );
+    Ok(snapshot)
+}
+
+/// Opens the native folder picker for a different Wine prefix (Linux), checks it in Rust
+/// (`drive_c` and `system.reg`, then the game's data folder in it) and remembers the data
+/// folder in `state.json` (`wineDataDir`). Takes no path from the interface.
+#[tauri::command]
+async fn pick_wine_prefix(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<WinePrefixPickResult, String> {
+    if cfg!(windows) {
+        return Err("Choosing a Wine prefix is only needed on Linux.".to_string());
+    }
+    let home =
+        platform::home_dir().ok_or_else(|| "Could not locate your home folder.".to_string())?;
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Choose the Wine prefix the game runs in")
+        .set_directory(game::linux_layout::prefix_picker_start_dir(&home))
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+    let Some(picked) = handle else {
+        return Ok(WinePrefixPickResult::Cancelled);
+    };
+
+    let chosen = picked.path().to_path_buf();
+    let Some(prefix) = game::linux_layout::resolve_chosen_prefix(&chosen) else {
+        return Ok(WinePrefixPickResult::NotAPrefix {
+            folder_display: display_path(&chosen),
+        });
+    };
+    match game::linux_layout::find_data_dir(&prefix) {
+        game::linux_layout::DataDirLookup::Found { prefix, data_dir } => {
+            let dir = state_dir(&app)?;
+            {
+                let _write_guard = state::lock_state_writes();
+                let mut saved = state::load_state(&dir);
+                saved.wine_data_dir = Some(display_path(&data_dir));
+                state::save_state(&dir, &saved)?;
+            }
+            logging::log_event(&dir, "pick_wine_prefix", &[("outcome", "found")]);
+            Ok(WinePrefixPickResult::Found {
+                prefix: display_path(&prefix),
+                windows_path: game::linux_layout::windows_style_path(&data_dir),
+                data_dir: display_path(&data_dir),
+            })
+        }
+        game::linux_layout::DataDirLookup::GameNeverRun { prefix } => {
+            Ok(WinePrefixPickResult::NeverRun {
+                prefix: display_path(&prefix),
+            })
+        }
+        game::linux_layout::DataDirLookup::NothingFound => Ok(WinePrefixPickResult::NotAPrefix {
+            folder_display: display_path(&chosen),
+        }),
+    }
+}
+
+/// Reports where the game, its Mods folder and Redline's own folders are, plus the Steam
+/// launch options line. Takes no argument; the paths are for display only.
+#[tauri::command]
+fn get_where_things_are(app: tauri::AppHandle) -> Result<WhereThingsAre, String> {
+    let dir = state_dir(&app)?;
+    let saved = state::load_state(&dir);
+    let data_dir = mods::resolve_default_data_dir().ok();
+    let windows_path = if cfg!(windows) {
+        None
+    } else {
+        data_dir
+            .as_deref()
+            .and_then(game::linux_layout::windows_style_path)
+    };
+    Ok(WhereThingsAre {
+        game_folder: saved.game_folder,
+        mods_folder: data_dir
+            .as_deref()
+            .map(|data| display_path(&mods::scanner::mods_dir_for(data))),
+        redline_config_folder: Some(display_path(&dir)),
+        redline_data_folder: mods::tools::resolve_local_app_data_dir()
+            .ok()
+            .map(|local| display_path(&local.join(platform::APP_DIR_NAME))),
+        windows_path,
+        launch_options: game::linux_layout::LAUNCH_OPTIONS,
+    })
+}
+
 /// Saves the last validated folder (held in Rust memory) and optional manual build
 /// for non-Steam installs. Never accepts a path from the interface.
 #[tauri::command]
@@ -491,7 +766,16 @@ fn confirm_game_folder(
         }
     };
 
-    saved.game_folder = Some(target.to_string_lossy().into_owned());
+    let folder_text = target.to_string_lossy().into_owned();
+    if saved
+        .game_folder
+        .as_deref()
+        .is_some_and(|old| old != folder_text)
+    {
+        // A different game folder: the Wine data folder remembered for the old one is stale.
+        saved.wine_data_dir = None;
+    }
+    saved.game_folder = Some(folder_text);
     saved.manual_build = next_manual_build;
     state::save_state(&dir, &saved)?;
     *lock_pending(&runtime)? = None;
@@ -1099,7 +1383,8 @@ fn remove_mods(
     res
 }
 
-/// Opens the game's user `Mods\` folder in Windows Explorer. Takes no arguments (F13).
+/// Opens the game's user `Mods\` folder in Windows Explorer (the file manager on Linux). Takes
+/// no arguments (F13).
 #[tauri::command]
 fn open_mods_folder() -> Result<(), String> {
     mods::open_mods_folder_in_explorer()
@@ -1868,6 +2153,9 @@ async fn install_tool(
     app: tauri::AppHandle,
     mods_runtime: tauri::State<'_, mods::ModsRuntime>,
 ) -> Result<mods::InstallModResult, String> {
+    if !cfg!(windows) {
+        return Err(mods::tools::TOOLS_WINDOWS_ONLY_MESSAGE.to_string());
+    }
     if !catalogue::is_valid_mod_id(&tool_id) {
         return Err("Invalid tool id.".to_string());
     }
@@ -1935,6 +2223,9 @@ async fn install_tool(
 /// the file is a plain, non-link file inside the tool's folder first (F13).
 #[tauri::command]
 fn open_tool(tool_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err(mods::tools::TOOLS_WINDOWS_ONLY_MESSAGE.to_string());
+    }
     if !catalogue::is_valid_mod_id(&tool_id) {
         return Err("Invalid tool id.".to_string());
     }
@@ -1953,7 +2244,8 @@ fn open_tool(tool_id: String, app: tauri::AppHandle) -> Result<(), String> {
     res
 }
 
-/// Opens an installed Tool's folder in Explorer. Takes only the tool id.
+/// Opens an installed Tool's folder in Explorer (the file manager on Linux). Takes only the
+/// tool id.
 #[tauri::command]
 fn open_tool_folder(tool_id: String) -> Result<(), String> {
     if !catalogue::is_valid_mod_id(&tool_id) {
@@ -2237,8 +2529,8 @@ async fn remove_overlay(
     Ok(res)
 }
 
-/// Opens the saved `<GameFolder>` in Explorer (where overlays put their files). Takes no
-/// argument (F13).
+/// Opens the saved `<GameFolder>` in Explorer (the file manager on Linux), where overlays put
+/// their files. Takes no argument (F13).
 #[tauri::command]
 fn open_overlay_folder(app: tauri::AppHandle) -> Result<(), String> {
     let dir = state_dir(&app)?;
@@ -2512,6 +2804,9 @@ pub fn run() {
         accept_terms,
         pick_game_folder,
         confirm_game_folder,
+        detect_linux_layout,
+        pick_wine_prefix,
+        get_where_things_are,
         recheck_game,
         reset_first_run,
         list_installed_mods,
@@ -2585,6 +2880,9 @@ pub fn run() {
         accept_terms,
         pick_game_folder,
         confirm_game_folder,
+        detect_linux_layout,
+        pick_wine_prefix,
+        get_where_things_are,
         recheck_game,
         list_installed_mods,
         set_mod_enabled,

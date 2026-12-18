@@ -23,6 +23,7 @@ import type {
   LauncherSettings,
   LauncherUpdateDownload,
   LauncherUpdateStatus,
+  LinuxLayout,
   MeTooResult,
   ModActionResult,
   MyReportsSnapshot,
@@ -40,6 +41,8 @@ import type {
   SubmitBugReportResult,
   SubmitSupportResult,
   UpdatePreferences,
+  WhereThingsAre,
+  WinePrefixPickResult,
 } from "./types";
 
 // The catalogue's signature is checked on the Rust side, never here; this
@@ -256,6 +259,24 @@ export const tauriBridge: Bridge = {
     ...(import.meta.env.DEV
       ? { resetFirstRun: () => invoke<SetupSnapshot>("reset_first_run") }
       : {}),
+  },
+  linux: {
+    // Any failure reads as "not Linux": the interface then shows the Windows screens.
+    detectLayout: (apply) =>
+      invoke<LinuxLayout>("detect_linux_layout", { apply }).catch(
+        (): LinuxLayout => ({
+          status: "unsupported",
+          gameFolder: null,
+          source: null,
+          build: null,
+          prefix: null,
+          dataDir: null,
+          windowsPath: null,
+          launchOptions: "",
+        }),
+      ),
+    pickWinePrefix: () => invoke<WinePrefixPickResult>("pick_wine_prefix"),
+    whereThingsAre: () => invoke<WhereThingsAre>("get_where_things_are"),
   },
   settings: {
     get: () => invoke<LauncherSettings>("get_launcher_settings"),

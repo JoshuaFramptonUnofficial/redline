@@ -155,14 +155,20 @@ fn known_local_app_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// On Linux the local data folder is `$XDG_DATA_HOME` (`~/.local/share`).
 #[cfg(not(windows))]
 fn known_local_app_data_dir() -> Option<PathBuf> {
-    None
+    crate::platform::data_home()
 }
 
-/// Returns `%LOCALAPPDATA%\Redline\Tools`.
+/// Message for anything that would install or start a Tool on Linux.
+pub const TOOLS_WINDOWS_ONLY_MESSAGE: &str = "Tools are Windows only.";
+
+/// Returns `%LOCALAPPDATA%\Redline\Tools` (`~/.local/share/redline/Tools` on Linux).
 pub fn resolve_tools_root_dir() -> Result<PathBuf, String> {
-    Ok(resolve_local_app_data_dir()?.join("Redline").join("Tools"))
+    Ok(resolve_local_app_data_dir()?
+        .join(crate::platform::APP_DIR_NAME)
+        .join("Tools"))
 }
 
 /// Validates `tool_id` and returns `<tools_root>\<tool_id>`.
@@ -654,7 +660,7 @@ pub fn open_installed_tool(tools_root: &Path, record: &InstalledToolRecord) -> R
     #[cfg(not(windows))]
     {
         let _ = (target, parent);
-        Err("Opening tools is only supported on Windows.".to_string())
+        Err(TOOLS_WINDOWS_ONLY_MESSAGE.to_string())
     }
 }
 
@@ -687,7 +693,8 @@ pub fn open_tool_folder(tools_root: &Path, tool_id: &str) -> Result<(), String> 
     }
     #[cfg(not(windows))]
     {
-        Err("Opening the tool folder is only supported on Windows.".to_string())
+        crate::platform::xdg_open(tool_dir.as_os_str())
+            .map_err(|error| format!("Could not open the tool folder: {error}"))
     }
 }
 

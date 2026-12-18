@@ -179,6 +179,12 @@ pub struct LauncherState {
     pub installed_tools: BTreeMap<String, InstalledToolRecord>,
     #[serde(default)]
     pub installed_overlays: BTreeMap<String, InstalledOverlayRecord>,
+    /// Linux only: the game's `LocalLow\FlipSwitch Games\War of the Worlds` folder inside a Wine
+    /// prefix, when Redline detected it or the player chose another prefix. Set by Rust alone,
+    /// never from a path the interface sends. Without it the folder is worked out from
+    /// `game_folder`. Absent from a Windows state file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wine_data_dir: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -212,6 +218,7 @@ impl Default for LauncherState {
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
+            wine_data_dir: None,
         }
     }
 }
@@ -457,6 +464,7 @@ mod tests {
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
+            wine_data_dir: Some("/home/a/pfx/drive_c/users/steamuser".to_string()),
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");
@@ -504,6 +512,29 @@ mod tests {
         let chosen = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "uiScale": "150" }"#;
         fs::write(dir.path().join(STATE_FILE_NAME), chosen).expect("write state");
         assert_eq!(load_state(dir.path()).ui_scale, "150");
+    }
+
+    #[test]
+    fn the_wine_data_folder_is_absent_from_old_files_and_round_trips() {
+        let dir = TempDir::new("wine-data-dir");
+        let old_json = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1 }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+        assert_eq!(load_state(dir.path()).wine_data_dir, None);
+
+        save_state(dir.path(), &LauncherState::default()).expect("save default");
+        let text = fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read state");
+        assert!(!text.contains("wineDataDir"));
+
+        let chosen =
+            r#"{ "schemaVersion": 1, "wineDataDir": "/home/a/pfx/drive_c/users/steamuser" }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), chosen).expect("write state");
+        let loaded = load_state(dir.path());
+        assert_eq!(
+            loaded.wine_data_dir.as_deref(),
+            Some("/home/a/pfx/drive_c/users/steamuser")
+        );
+        save_state(dir.path(), &loaded).expect("save again");
+        assert_eq!(load_state(dir.path()), loaded);
     }
 
     #[test]

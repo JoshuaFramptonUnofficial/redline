@@ -1,6 +1,6 @@
 # Redline
 
-Redline is the mod launcher for *The War of the Worlds: Red Horizon* (Steam app 5266200). It is a desktop app for Windows x64: a [Tauri](https://tauri.app) shell written in Rust, with an interface in React and TypeScript.
+Redline is the mod launcher for *The War of the Worlds: Red Horizon* (Steam app 5266200). It is a desktop app for Windows x64 and Linux x64 (see Linux below): a [Tauri](https://tauri.app) shell written in Rust, with an interface in React and TypeScript.
 
 This repository holds the launcher's code. It is licensed under GPL-3.0 only (see `LICENSE`). The server side is not part of it.
 
@@ -43,6 +43,16 @@ npm run check       # type-check, lint and tests for the interface; format, lint
 - **Replacing a key** means putting the new public key in the same place and shipping a new build. A launcher that carries the old key cannot be moved to a new one over the network, so players on the old build install the new one by hand.
 - **The installer:** `npm run tauri build` makes one NSIS setup under `<target dir>/release/bundle/nsis/` (set `CARGO_TARGET_DIR` to a folder on a fast local drive for the Rust build, and close any running `tauri dev` window first). It installs for the current user only, with no administrator prompt, in English, and registers `wotwmods://` for that user (removed again on uninstall).
 - **SmartScreen:** the setup is not code-signed yet, so Windows SmartScreen warns on the first run: More info, then Run anyway.
+
+## Linux
+
+- **Build prerequisites** (Debian and Ubuntu 22.04 or later; other distros have the same libraries under their own names): `build-essential curl wget file patchelf libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev`, plus Node and Rust. `xdg-utils` is needed at run time. See the [Tauri prerequisites](https://tauri.app/start/prerequisites/).
+- **Build:** `npm ci && npm run tauri build` makes a deb, an rpm and an AppImage under `src-tauri/target/release/bundle/`. `src-tauri/tauri.linux.conf.json` holds the Linux-only bundle settings and is merged over `tauri.conf.json` by Tauri on Linux, so the Windows build is unchanged. Package dependencies are the system web view (`webkit2gtk-4.1`) and GTK 3; `wotwmods://` is declared in the desktop entry from the deep-link plugin's scheme list.
+- **CI:** `.github/workflows/linux.yml` runs on a `v*` tag or by hand on `ubuntu-22.04`: `npm run check`, then the three packages, a Flatpak bundle and `SHA256SUMS`. A tag attaches them to a draft release; nothing is published automatically.
+- **Updates:** only the AppImage replaces itself (the signed manifest's `linux-appimage-x64` entry; the file named by `$APPIMAGE` is swapped on restart). deb, rpm, AUR and Flatpak installs are only told that a new version exists.
+- **Arch and CachyOS:** `packaging/arch/PKGBUILD` is the AUR package `redline-launcher-bin`, built from the release deb.
+- **Flatpak:** `packaging/flatpak/` has the manifest and what to test first (Steam libraries on other drives are hidden by the sandbox until granted).
+- How to publish the AUR package, and what the update manifest needs on the server, are in `packaging/README.md`.
 
 ## Diagnostics and file scanning
 

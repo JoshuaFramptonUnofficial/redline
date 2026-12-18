@@ -71,6 +71,48 @@ export interface SetupBridge {
   resetFirstRun?(): Promise<SetupSnapshot>;
 }
 
+/** How far looking for the game's Wine prefix and data folder got (Linux). */
+export type LinuxLayoutStatus = "found" | "neverRun" | "noPrefix" | "noGame" | "unsupported";
+
+/** What looking for the game on Linux found. `unsupported` is the answer on Windows. Paths are for display only. */
+export interface LinuxLayout {
+  status: LinuxLayoutStatus;
+  gameFolder: string | null;
+  source: "steam" | "manual" | null;
+  build: number | null;
+  prefix: string | null;
+  dataDir: string | null;
+  /** The data folder as Windows writes it, for following mod authors' steps. */
+  windowsPath: string | null;
+  /** The Steam launch options line that overlays need under Wine. */
+  launchOptions: string;
+}
+
+/** What the Wine prefix picker found. A found prefix is already remembered by Rust. */
+export type WinePrefixPickResult =
+  | { outcome: "cancelled" }
+  | { outcome: "notAPrefix"; folderDisplay: string }
+  | { outcome: "neverRun"; prefix: string }
+  | { outcome: "found"; prefix: string; dataDir: string; windowsPath: string | null };
+
+/** Where the game's files and Redline's own folders are (Settings, Linux). */
+export interface WhereThingsAre {
+  gameFolder: string | null;
+  modsFolder: string | null;
+  redlineConfigFolder: string | null;
+  redlineDataFolder: string | null;
+  windowsPath: string | null;
+  launchOptions: string;
+}
+
+/** The Linux-only calls. On Windows `detectLayout` answers `unsupported` and the rest are not used. */
+export interface LinuxBridge {
+  /** With `apply` true a data folder found is remembered; false only looks. Takes no path (F13). */
+  detectLayout(apply: boolean): Promise<LinuxLayout>;
+  pickWinePrefix(): Promise<WinePrefixPickResult>;
+  whereThingsAre(): Promise<WhereThingsAre>;
+}
+
 /** Persisted favourite mod IDs; commands take only a mod ID and boolean (F13). */
 export interface FavouritesBridge {
   list(): Promise<string[]>;
@@ -803,6 +845,8 @@ export interface Bridge {
   readonly support: SupportBridge;
   /** First-run terms, folder picker and game build detection. */
   readonly setup: SetupBridge;
+  /** Finding the game's Wine prefix and the Linux folders; Windows answers `unsupported`. */
+  readonly linux: LinuxBridge;
   /** Start page, frosted glass, cache auto-clean and crash reports (F12). */
   readonly settings: SettingsBridge;
   /** A listing's YouTube video: open in the browser, or the id for the in-Redline player. */

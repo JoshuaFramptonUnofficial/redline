@@ -25,6 +25,9 @@ import type {
   InstallModResult,
   InstallProgressEvent,
   LauncherSettings,
+  LinuxBridge,
+  LinuxLayout,
+  LinuxLayoutStatus,
   ListReportsFilter,
   MeTooResult,
   ModActionResult,
@@ -55,7 +58,9 @@ import type {
   UpdatePreferences,
   UpdaterBridge,
   VideoBridge,
+  WhereThingsAre,
   WindowBridge,
+  WinePrefixPickResult,
 } from "./types";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
@@ -781,6 +786,76 @@ function createMockCache(): CacheBridge {
   };
 }
 
+const MOCK_LAUNCH_OPTIONS = 'WINEDLLOVERRIDES="version=n,b;dxgi=n,b" %command%';
+const MOCK_LINUX_PREFIX =
+  "/home/player/.local/share/Steam/steamapps/compatdata/5266200/pfx";
+const MOCK_LINUX_DATA_DIR = `${MOCK_LINUX_PREFIX}/drive_c/users/steamuser/AppData/LocalLow/FlipSwitch Games/War of the Worlds`;
+const MOCK_LINUX_WINDOWS_PATH =
+  "C:\\users\\steamuser\\AppData\\LocalLow\\FlipSwitch Games\\War of the Worlds";
+
+/**
+ * The Linux calls. On the Windows stand-in the layout is `unsupported`, as the real one answers
+ * on Windows; the Linux stand-in finds a Steam and Proton install unless told another status.
+ */
+function createMockLinux(
+  platform: "linux" | "windows",
+  status: LinuxLayoutStatus,
+  winePrefixPicks: WinePrefixPickResult[],
+): LinuxBridge {
+  const picks = [...winePrefixPicks];
+  const empty: LinuxLayout = {
+    status: "unsupported",
+    gameFolder: null,
+    source: null,
+    build: null,
+    prefix: null,
+    dataDir: null,
+    windowsPath: null,
+    launchOptions: MOCK_LAUNCH_OPTIONS,
+  };
+  const gameFolder =
+    "/home/player/.local/share/Steam/steamapps/common/The War of the Worlds Red Horizon";
+
+  return {
+    async detectLayout(): Promise<LinuxLayout> {
+      if (platform !== "linux") return { ...empty };
+      const found = status === "found";
+      return {
+        status,
+        gameFolder: status === "noGame" ? null : gameFolder,
+        source: status === "noGame" ? null : "steam",
+        build: status === "noGame" ? null : 27174492,
+        prefix: found || status === "neverRun" ? MOCK_LINUX_PREFIX : null,
+        dataDir: found ? MOCK_LINUX_DATA_DIR : null,
+        windowsPath: found ? MOCK_LINUX_WINDOWS_PATH : null,
+        launchOptions: MOCK_LAUNCH_OPTIONS,
+      };
+    },
+    async pickWinePrefix(): Promise<WinePrefixPickResult> {
+      if (platform !== "linux") throw "Choosing a Wine prefix is only needed on Linux.";
+      return (
+        picks.shift() ?? {
+          outcome: "found",
+          prefix: MOCK_LINUX_PREFIX,
+          dataDir: MOCK_LINUX_DATA_DIR,
+          windowsPath: MOCK_LINUX_WINDOWS_PATH,
+        }
+      );
+    },
+    async whereThingsAre(): Promise<WhereThingsAre> {
+      const linux = platform === "linux";
+      return {
+        gameFolder: linux ? gameFolder : null,
+        modsFolder: linux ? `${MOCK_LINUX_DATA_DIR}/Mods` : null,
+        redlineConfigFolder: linux ? "/home/player/.config/redline" : null,
+        redlineDataFolder: linux ? "/home/player/.local/share/redline" : null,
+        windowsPath: linux ? MOCK_LINUX_WINDOWS_PATH : null,
+        launchOptions: MOCK_LAUNCH_OPTIONS,
+      };
+    },
+  };
+}
+
 const mockUpdater: UpdaterBridge = {
   check: async () => ({ state: "upToDate" }),
   download: async () => ({ outcome: "unavailable" }),
@@ -1359,6 +1434,12 @@ export function createMockBridge(
     onVideoOpened?: (youtubeId: string) => void;
     /** Called with the zoom the window would have been set to (tests only). */
     onUiScale?: (factor: number) => void;
+    /** Which system the stand-in pretends to be on; Windows unless said otherwise. */
+    platform?: "linux" | "windows";
+    /** What looking for the game on the Linux stand-in finds (default `found`). */
+    linuxStatus?: LinuxLayoutStatus;
+    /** Answers the Wine prefix picker gives in turn on the Linux stand-in (default: found). */
+    winePrefixPicks?: WinePrefixPickResult[];
   },
 ): Bridge {
   const settings = createMockSettings();
@@ -1394,6 +1475,11 @@ export function createMockBridge(
   return {
     kind: "mock",
     setup: createMockSetup(load),
+    linux: createMockLinux(
+      options?.platform ?? "windows",
+      options?.linuxStatus ?? "found",
+      options?.winePrefixPicks ?? [],
+    ),
     settings,
     video: createMockVideo(load, settings, options?.onVideoOpened),
     cache: createMockCache(),
@@ -1417,6 +1503,17 @@ async function loadFixture(): Promise<unknown> {
   return response.json();
 }
 
+// In a plain browser, ?platform=linux shows the Linux screens (add &linux=neverRun, noPrefix or
+// noGame for the others); without it the stand-in is Windows.
+const previewParams =
+  typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
+const previewStatus = previewParams.get("linux");
+
 export const mockBridge: Bridge = createMockBridge(loadFixture, {
   seedReports: MOCK_PREVIEW_SEED_REPORTS,
+  platform: previewParams.get("platform") === "linux" ? "linux" : "windows",
+  linuxStatus:
+    previewStatus === "neverRun" || previewStatus === "noPrefix" || previewStatus === "noGame"
+      ? previewStatus
+      : "found",
 });

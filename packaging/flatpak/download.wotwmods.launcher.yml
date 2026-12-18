@@ -1,0 +1,58 @@
+# flatpak-builder manifest for Redline. It wraps the .deb that `npm run tauri build` makes, so the
+# Flatpak holds exactly the binary of the other packages. CI copies the deb here as `redline.deb`
+# before building (.github/workflows/linux.yml); to build by hand, do the same (see README.md).
+#
+# The runtime must provide libwebkit2gtk-4.1 (Tauri 2). GNOME 46 and later do; check the version
+# below is still supported when you build (https://docs.flatpak.org/en/latest/available-runtimes.html).
+app-id: download.wotwmods.launcher
+runtime: org.gnome.Platform
+runtime-version: "49"
+sdk: org.gnome.Sdk
+command: redline
+
+finish-args:
+  # Window: Wayland, with X11 only when there is no Wayland session. GPU for the web view.
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # The mod site, the catalogue and the update check.
+  - --share=network
+  # Steam's own folders, read and write: the game's mods and profile live in the Proton prefix
+  # (steamapps/compatdata/5266200/pfx) beside the game. The Flatpak and Snap Steam keep theirs
+  # elsewhere. A folder that does not exist is skipped by Flatpak.
+  - --filesystem=~/.local/share/Steam:rw
+  - --filesystem=~/.steam:rw
+  - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
+  - --filesystem=~/snap/steam:rw
+  # Steam libraries on other drives are NOT visible until the player grants them, for example:
+  #   flatpak override --user --filesystem=/mnt/games download.wotwmods.launcher
+  # (or `flatpak override --user --filesystem=/run/media/$USER/GAMES ...` for a removable drive).
+  # Opening folders and links: xdg-open reaches the host through the OpenURI portal, which every
+  # Flatpak may use, so `steam://` and web links need nothing extra. Showing a file in the
+  # file manager asks FileManager1 on the session bus.
+  - --talk-name=org.freedesktop.FileManager1
+  # NOT granted, on purpose: --talk-name=org.freedesktop.Flatpak (flatpak-spawn --host) would let
+  # Redline run any command on the host. Add it only if testing shows a feature cannot work
+  # through the portals, and say so in the release notes.
+
+modules:
+  - name: redline
+    buildsystem: simple
+    build-commands:
+      # Tauri's deb holds data.tar.gz (gzip is Tauri's default compression).
+      - mkdir unpacked && ar p redline.deb data.tar.gz | tar -xz -C unpacked
+      - install -Dm755 unpacked/usr/bin/redline /app/bin/redline
+      - install -Dm644 download.wotwmods.launcher.desktop /app/share/applications/download.wotwmods.launcher.desktop
+      - install -Dm644 download.wotwmods.launcher.metainfo.xml /app/share/metainfo/download.wotwmods.launcher.metainfo.xml
+      - install -Dm644 icon-128.png /app/share/icons/hicolor/128x128/apps/download.wotwmods.launcher.png
+    sources:
+      - type: file
+        path: redline.deb
+      - type: file
+        path: download.wotwmods.launcher.desktop
+      - type: file
+        path: download.wotwmods.launcher.metainfo.xml
+      - type: file
+        path: ../../src-tauri/icons/128x128.png
+        dest-filename: icon-128.png

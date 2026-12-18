@@ -753,4 +753,47 @@ describe("the wotwmods:// link on the stand-in bridge", () => {
     const bridge = createMockBridge(load);
     expect(Object.keys(bridge.deepLink)).toEqual(["onOpenMod"]);
   });
+
+  it("answers unsupported on the Windows stand-in", async () => {
+    const bridge = createMockBridge(load);
+    const layout = await bridge.linux.detectLayout(true);
+    expect(layout.status).toBe("unsupported");
+    expect(layout.gameFolder).toBeNull();
+    expect((await bridge.linux.whereThingsAre()).modsFolder).toBeNull();
+    await expect(bridge.linux.pickWinePrefix()).rejects.toBeTruthy();
+  });
+
+  it("finds a Steam and Proton install on the Linux stand-in", async () => {
+    const bridge = createMockBridge(load, { platform: "linux" });
+    const layout = await bridge.linux.detectLayout(true);
+    expect(layout.status).toBe("found");
+    expect(layout.source).toBe("steam");
+    expect(layout.gameFolder).toContain("/steamapps/common/");
+    expect(layout.prefix).toContain("/compatdata/5266200/pfx");
+    expect(layout.windowsPath).toMatch(/^C:\\users\\/);
+    expect(layout.launchOptions).toContain("%command%");
+
+    const places = await bridge.linux.whereThingsAre();
+    expect(places.modsFolder).toMatch(/\/Mods$/);
+    expect(places.redlineConfigFolder).toContain(".config/redline");
+    expect(places.redlineDataFolder).toContain(".local/share/redline");
+    expect(places.launchOptions).toBe(layout.launchOptions);
+  });
+
+  it("can play each other status and the picker's answers on the Linux stand-in", async () => {
+    const bridge = createMockBridge(load, {
+      platform: "linux",
+      linuxStatus: "neverRun",
+      winePrefixPicks: [{ outcome: "cancelled" }, { outcome: "notAPrefix", folderDisplay: "/tmp" }],
+    });
+    const layout = await bridge.linux.detectLayout(false);
+    expect(layout.status).toBe("neverRun");
+    expect(layout.dataDir).toBeNull();
+    expect((await bridge.linux.pickWinePrefix()).outcome).toBe("cancelled");
+    expect((await bridge.linux.pickWinePrefix()).outcome).toBe("notAPrefix");
+    expect((await bridge.linux.pickWinePrefix()).outcome).toBe("found");
+
+    const noGame = createMockBridge(load, { platform: "linux", linuxStatus: "noGame" });
+    expect((await noGame.linux.detectLayout(false)).gameFolder).toBeNull();
+  });
 });

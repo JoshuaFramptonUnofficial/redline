@@ -5,8 +5,10 @@ import { isUiScaleSetting } from "@/lib/ui-scale";
 import {
   cacheGaugePercent,
   describeLauncherUpdate,
+  isPackagedUpdateReason,
   isStartPage,
   listModOverrides,
+  PACKAGED_UPDATE_TEXT,
   UI_SCALE_OPTIONS,
 } from "./settings-logic";
 
@@ -99,5 +101,30 @@ describe("UI_SCALE_OPTIONS", () => {
 
   it("holds only values the saved settings accept", () => {
     for (const option of UI_SCALE_OPTIONS) expect(isUiScaleSetting(option.id)).toBe(true);
+  });
+});
+
+describe("an update for a packaged install", () => {
+  const available = {
+    state: "available",
+    version: "1.2.0",
+    notes: "",
+    required: false,
+    downloaded: false,
+  } as const;
+
+  it("reads the Rust updater's refusal as a packaged install", () => {
+    expect(
+      isPackagedUpdateReason(
+        "This copy of Redline came from a package manager or Flatpak, so it cannot update itself. Update it the way you installed it.",
+      ),
+    ).toBe(true);
+    expect(isPackagedUpdateReason("The download failed.")).toBe(false);
+  });
+
+  it("is information, not an error", () => {
+    expect(PACKAGED_UPDATE_TEXT).toBe("A new version is out. Update it the way you installed Redline.");
+    expect(describeLauncherUpdate(available, "1.1.0", true)).toBe(PACKAGED_UPDATE_TEXT);
+    expect(describeLauncherUpdate(available, "1.1.0")).toBe("Redline 1.2.0 is available.");
   });
 });

@@ -1,0 +1,40 @@
+# Maintainer: fill in at the first upload to the AUR (name and address, as the AUR expects)
+#
+# Redline, the mod launcher for The War of the Worlds: Red Horizon, from the release .deb
+# (built by .github/workflows/linux.yml). Package name redline-launcher-bin on the AUR.
+#
+# BEFORE EACH UPLOAD: set pkgver to the release, then run `updpkgsums` (pacman-contrib) so the
+# sha256sums below are the real ones, and regenerate .SRCINFO with `makepkg --printsrcinfo`.
+# The sums here are placeholders on purpose: makepkg refuses them, so nothing can be built or
+# published from an unfilled file. The release's SHA256SUMS file lists the deb's sum.
+pkgname=redline-launcher-bin
+_name=Redline
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Mod launcher for The War of the Worlds: Red Horizon (unofficial community tool)"
+arch=('x86_64')
+url="https://wotwmods.download"
+license=('GPL-3.0-only')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'xdg-utils')
+provides=('redline-launcher')
+conflicts=('redline-launcher')
+options=('!strip' '!debug')
+_repo="https://github.com/JoshuaFramptonUnofficial/redline"
+source=("${_name}_${pkgver}_amd64.deb::${_repo}/releases/download/v${pkgver}/${_name}_${pkgver}_amd64.deb"
+        "LICENSE-${pkgver}::${_repo}/raw/v${pkgver}/LICENSE")
+# makepkg does not unpack a .deb itself; package() does.
+noextract=("${_name}_${pkgver}_amd64.deb")
+sha256sums=('FILL_IN_AT_RELEASE_WITH_updpkgsums'
+            'FILL_IN_AT_RELEASE_WITH_updpkgsums')
+
+package() {
+  cd "$srcdir"
+  # A .deb is an ar archive that holds data.tar.* (Tauri writes gzip).
+  bsdtar -xf "${_name}_${pkgver}_amd64.deb" data.tar.gz
+  bsdtar -xf data.tar.gz -C "$pkgdir"
+  install -Dm644 "LICENSE-${pkgver}" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # The deb carries no unwanted files, but make the modes sane whatever the archive said.
+  chmod 755 "$pkgdir/usr/bin/redline"
+  find "$pkgdir/usr/share" -type d -exec chmod 755 {} +
+  find "$pkgdir/usr/share" -type f -exec chmod 644 {} +
+}

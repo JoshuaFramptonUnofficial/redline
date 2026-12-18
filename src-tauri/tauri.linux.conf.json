@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "category": "Game",
+    "shortDescription": "Mod launcher for The War of the Worlds: Red Horizon",
+    "longDescription": "Redline installs, updates and launches mods for The War of the Worlds: Red Horizon, and opens wotwmods:// links from the mod site.",
+    "linux": {
+      "deb": {
+        "section": "games",
+        "depends": [
+          "xdg-utils"
+        ],
+        "recommends": [
+          "libayatana-appindicator3-1"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "xdg-utils"
+        ],
+        "recommends": [
+          "libayatana-appindicator-gtk3"
+        ]
+      }
+    }
+  }
+}
