@@ -46,6 +46,7 @@ const SCOPE_OPTIONS: RadioOption[] = [
   { id: "installed", label: "Installed" },
   { id: "mod", label: "One mod" },
   { id: "launcher", label: "Redline" },
+  { id: "suggestion", label: "Suggestions" },
 ];
 
 export interface ReportsBoardPageProps {
@@ -141,6 +142,7 @@ export function ReportsBoardPage({
   const boardHeading = useMemo(() => {
     if (myReportsOnly) return "My reports";
     if (scope === "launcher") return "Redline";
+    if (scope === "suggestion") return "Suggestions";
     if (scope === "installed") return "Installed mods";
     if (scope === "mod" && selectedModId) {
       return resolveModTitle(selectedModId, listings);
@@ -151,7 +153,11 @@ export function ReportsBoardPage({
   const newReportPreselectModId =
     scope === "mod" && selectedModId ? selectedModId : undefined;
   const newReportPreselectSubject: ReportSubject | undefined =
-    scope === "launcher" ? "launcher" : undefined;
+    scope === "launcher"
+      ? "launcher"
+      : scope === "suggestion"
+        ? "suggestion"
+        : undefined;
 
   async function handleCopyDiscordUrl() {
     const ok = await copyTextToClipboard(DISCORD_BUG_REPORTS_URL);
@@ -167,7 +173,9 @@ export function ReportsBoardPage({
     const hasCreatorReply =
       report.creatorReply !== null && report.creatorReply.trim().length > 0;
     const replyLabel =
-      report.subject === "launcher" ? "Admin replied" : "Creator replied";
+      report.subject === "launcher" || report.subject === "suggestion"
+        ? "Admin replied"
+        : "Creator replied";
 
     return (
       <button

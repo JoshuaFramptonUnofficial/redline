@@ -46,6 +46,7 @@ import {
   REPORT_DISCORD_MAX,
   REPORT_STEPS_MAX,
   REPORT_TITLE_MAX,
+  SUGGESTION_SUBJECT_ID,
   buildModPickerOptions,
   buildSubmitBugReportInput,
   copyTextToClipboard,
@@ -59,6 +60,7 @@ import {
   resolveDefaultLogAttachments,
   resolveDefaultModVersion,
   resolveModTitle,
+  resolveSubjectFromSelection,
   totalRedactions,
   hasUnsavedReportText,
   validateReportForm,
@@ -119,7 +121,11 @@ export function ReportFormPage({
   onDone,
 }: ReportFormPageProps) {
   const effectiveInitialSelection =
-    initialSubject === "launcher" ? REDLINE_SUBJECT_ID : initialModId;
+    initialSubject === "launcher"
+      ? REDLINE_SUBJECT_ID
+      : initialSubject === "suggestion"
+        ? SUGGESTION_SUBJECT_ID
+        : initialModId;
 
   const modPickerOptions = useMemo<SelectOption[]>(() => {
     const base = buildModPickerOptions(listings, installedMods);
@@ -127,6 +133,7 @@ export function ReportFormPage({
       effectiveInitialSelection &&
       effectiveInitialSelection !== NO_MOD_GAME_BUG_ID &&
       effectiveInitialSelection !== REDLINE_SUBJECT_ID &&
+      effectiveInitialSelection !== SUGGESTION_SUBJECT_ID &&
       !base.some((option) => option.id === effectiveInitialSelection)
     ) {
       return [
@@ -150,7 +157,8 @@ export function ReportFormPage({
   const [version, setVersion] = useState<string>(() =>
     effectiveInitialSelection &&
     effectiveInitialSelection !== NO_MOD_GAME_BUG_ID &&
-    effectiveInitialSelection !== REDLINE_SUBJECT_ID
+    effectiveInitialSelection !== REDLINE_SUBJECT_ID &&
+    effectiveInitialSelection !== SUGGESTION_SUBJECT_ID
       ? (resolveDefaultModVersion(
           effectiveInitialSelection,
           listings,
@@ -205,7 +213,9 @@ export function ReportFormPage({
 
   const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
   const isLauncher = selectedModId === REDLINE_SUBJECT_ID;
-  const currentSubject: ReportSubject = isLauncher ? "launcher" : "mod";
+  const isSuggestion = selectedModId === SUGGESTION_SUBJECT_ID;
+  const currentSubject: ReportSubject =
+    resolveSubjectFromSelection(selectedModId);
 
   // Keep latest callbacks and subject in refs so parent re-renders never cancel the
   // similar-report debounce timer or re-run log preparation.
@@ -330,7 +340,7 @@ export function ReportFormPage({
 
   useEffect(() => {
     const trimmed = title.trim();
-    if (!selectedModId || isGameBug || trimmed.length < 2) {
+    if (!selectedModId || isGameBug || isSuggestion || trimmed.length < 2) {
       setSimilarReports([]);
       setSimilarLoading(false);
       return;
@@ -364,16 +374,15 @@ export function ReportFormPage({
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [selectedModId, isGameBug, title]);
+  }, [selectedModId, isGameBug, isSuggestion, title]);
 
   const imageCount = attachments.filter((att) => att.kind === "image").length;
   const clipCount = attachments.filter((att) => att.kind === "clip").length;
 
   function handleModChange(nextId: string) {
     const prevSubject: ReportSubject =
-      selectedModId === REDLINE_SUBJECT_ID ? "launcher" : "mod";
-    const nextSubject: ReportSubject =
-      nextId === REDLINE_SUBJECT_ID ? "launcher" : "mod";
+      resolveSubjectFromSelection(selectedModId);
+    const nextSubject: ReportSubject = resolveSubjectFromSelection(nextId);
 
     setSelectedModId(nextId);
     setSubmitNotice(null);
@@ -384,7 +393,11 @@ export function ReportFormPage({
       return;
     }
 
-    if (nextSubject === "launcher") {
+    if (nextSubject === "suggestion") {
+      setNotWorkingOnBuild(false);
+      setVersion("");
+      setSteps("");
+    } else if (nextSubject === "launcher") {
       setNotWorkingOnBuild(false);
       setVersion("");
     } else {
@@ -486,7 +499,10 @@ export function ReportFormPage({
     }
 
     const parsedBuild = parseGameBuild(gameBuildInput);
-    if (!selectedModId || (!isLauncher && parsedBuild === null)) {
+    if (
+      !selectedModId ||
+      (!isLauncher && !isSuggestion && parsedBuild === null)
+    ) {
       setSubmitNotice({
         title: "Check the required fields",
         detail: "Choose a mod and a valid game build number before sending.",
@@ -559,10 +575,13 @@ export function ReportFormPage({
       }
 
       setSubmitNotice({
-        title: "Could not send report",
+        title: isSuggestion ? "Could not send suggestion" : "Could not send report",
         detail: result.requestId
           ? `${result.message} (Reference: ${result.requestId})`
-          : result.message || "Could not send your report. Your draft is still here.",
+          : result.message ||
+            (isSuggestion
+              ? "Could not send your suggestion. Your draft is still here."
+              : "Could not send your report. Your draft is still here."),
       });
     } catch (err) {
       const detail =
@@ -572,7 +591,7 @@ export function ReportFormPage({
             ? err.message
             : "Something went wrong while sending. Your draft is still here.";
       setSubmitNotice({
-        title: "Could not send report",
+        title: isSuggestion ? "Could not send suggestion" : "Could not send report",
         detail,
       });
     } finally {
@@ -722,10 +741,12 @@ export function ReportFormPage({
           <IconButton icon={ChevronLeft} label="Back" onClick={onBack} />
           <div className="flex flex-col gap-1">
             <h1 className="headline text-section leading-none text-text">
-              New report
+              {isSuggestion ? "Your suggestion" : "New report"}
             </h1>
             <p className="text-small text-second">
-              Anonymous public bug report. No sign-in required.
+              {isSuggestion
+                ? "Anonymous public suggestion. No sign-in required."
+                : "Anonymous public bug report. No sign-in required."}
             </p>
           </div>
         </div>
@@ -736,13 +757,13 @@ export function ReportFormPage({
         noValidate
         className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6"
       >
-        <Field label="Mod or Redline" required error={errors.modId}>
+        <Field label="Mod, Redline or suggestion" required error={errors.modId}>
           <Select
-            label="Mod or Redline"
+            label="Mod, Redline or suggestion"
             options={modPickerOptions}
             value={selectedModId}
             onChange={handleModChange}
-            placeholder="Choose a mod or Redline"
+            placeholder="Choose a mod, Redline or Suggestion"
             required
           />
         </Field>
@@ -785,7 +806,7 @@ export function ReportFormPage({
                   </Field>
                 )}
 
-                {gameBuild !== null ? (
+                {isSuggestion ? null : gameBuild !== null ? (
                   <Field label="Game build">
                     <div className="flex h-(--button-height) items-center rounded-lg border border-line bg-raised px-3 text-body text-text">
                       <span className="numeral">{gameBuild}</span>
@@ -835,7 +856,11 @@ export function ReportFormPage({
                         setErrors((prev) => ({ ...prev, title: undefined }));
                       }
                     }}
-                    placeholder="Short summary of the bug"
+                    placeholder={
+                      isSuggestion
+                        ? "What would you like to see?"
+                        : "Short summary of the bug"
+                    }
                     maxLength={REPORT_TITLE_MAX}
                   />
                 </Field>
@@ -889,7 +914,7 @@ export function ReportFormPage({
               </div>
 
               <Field
-                label="Description"
+                label={isSuggestion ? "Tell us more" : "Description"}
                 required
                 htmlFor="report-description"
                 error={errors.description}
@@ -906,33 +931,39 @@ export function ReportFormPage({
                       }));
                     }
                   }}
-                  placeholder="What happened, and what did you expect instead?"
+                  placeholder={
+                    isSuggestion
+                      ? "Describe your idea and how it would help."
+                      : "What happened, and what did you expect instead?"
+                  }
                   rows={5}
                   maxLength={REPORT_DESCRIPTION_MAX}
                 />
               </Field>
 
-              <Field
-                label="Steps to reproduce"
-                htmlFor="report-steps"
-                error={errors.steps}
-              >
-                <TextArea
-                  id="report-steps"
-                  value={steps}
-                  onChange={(next) => {
-                    setSteps(next);
-                    if (errors.steps) {
-                      setErrors((prev) => ({ ...prev, steps: undefined }));
-                    }
-                  }}
-                  placeholder="1. Start a match..."
-                  rows={4}
-                  maxLength={REPORT_STEPS_MAX}
-                />
-              </Field>
+              {!isSuggestion && (
+                <Field
+                  label="Steps to reproduce"
+                  htmlFor="report-steps"
+                  error={errors.steps}
+                >
+                  <TextArea
+                    id="report-steps"
+                    value={steps}
+                    onChange={(next) => {
+                      setSteps(next);
+                      if (errors.steps) {
+                        setErrors((prev) => ({ ...prev, steps: undefined }));
+                      }
+                    }}
+                    placeholder="1. Start a match..."
+                    rows={4}
+                    maxLength={REPORT_STEPS_MAX}
+                  />
+                </Field>
+              )}
 
-              {!isLauncher && (
+              {!isLauncher && !isSuggestion && (
                 <TickBox
                   checked={notWorkingOnBuild}
                   onChange={setNotWorkingOnBuild}
@@ -1046,20 +1077,22 @@ export function ReportFormPage({
                 )}
               </div>
 
-              <div className="flex flex-col gap-3 border-t border-line pt-5">
-                <SectionTitle>Logs</SectionTitle>
-                {isLauncher ? (
-                  <>
-                    {renderLauncherLogBlock()}
-                    {renderGameLogBlock()}
-                  </>
-                ) : (
-                  <>
-                    {renderGameLogBlock()}
-                    {renderLauncherLogBlock()}
-                  </>
-                )}
-              </div>
+              {!isSuggestion && (
+                <div className="flex flex-col gap-3 border-t border-line pt-5">
+                  <SectionTitle>Logs</SectionTitle>
+                  {isLauncher ? (
+                    <>
+                      {renderLauncherLogBlock()}
+                      {renderGameLogBlock()}
+                    </>
+                  ) : (
+                    <>
+                      {renderGameLogBlock()}
+                      {renderLauncherLogBlock()}
+                    </>
+                  )}
+                </div>
+              )}
 
               {submitNotice && (
                 <div
@@ -1095,15 +1128,19 @@ export function ReportFormPage({
                   variant="primary"
                   disabled={submitting || !selectedModId}
                 >
-                  {submitting ? "Sending" : "Submit report"}
+                  {submitting
+                    ? "Sending"
+                    : isSuggestion
+                      ? "Send suggestion"
+                      : "Submit report"}
                 </Button>
               </div>
           </>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
             <p className="text-small text-second">
-              Choose a mod or Redline above to fill in your report, or pick No
-              mod (game bug).
+              Choose a mod, Redline or Suggestion above to fill in your report, or
+              pick No mod (game bug).
             </p>
             <Button type="button" variant="plain" onClick={onBack}>
               Cancel

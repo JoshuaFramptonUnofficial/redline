@@ -237,6 +237,7 @@ pub enum ReportSubject {
     #[default]
     Mod,
     Launcher,
+    Suggestion,
 }
 
 impl ReportSubject {
@@ -244,7 +245,14 @@ impl ReportSubject {
         match self {
             Self::Mod => "mod",
             Self::Launcher => "launcher",
+            Self::Suggestion => "suggestion",
         }
+    }
+
+    /// True for the subjects that are about Redline itself rather than a mod
+    /// (no mod ID, carries the launcher version).
+    pub fn is_about_launcher(self) -> bool {
+        matches!(self, Self::Launcher | Self::Suggestion)
     }
 }
 
@@ -720,6 +728,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// - `Launcher`: forbids `mod_id`, forces `not_working_on_build = false`, fills
 ///   `launcher_version` from `Cargo.toml` when unset (1..=32 chars), and allows
 ///   optional positive `game_build`.
+/// - `Suggestion`: like `Launcher` (forbids `mod_id`, fills `launcher_version`), and
+///   also clears `steps`, `game_build`, `not_working_on_build` and both log flags.
 pub fn normalize_and_validate_submit_input(
     mut input: SubmitBugReportInput,
 ) -> Result<SubmitBugReportInput, String> {
@@ -774,6 +784,26 @@ pub fn normalize_and_validate_submit_input(
             input.version = None;
             input.launcher_version = Some(launcher_version);
             input.not_working_on_build = false;
+        }
+        ReportSubject::Suggestion => {
+            if trimmed_mod.is_some() {
+                return Err("A suggestion cannot name a mod.".to_string());
+            }
+            let launcher_version = trimmed_launcher_version
+                .unwrap_or_else(|| crate::logging::LAUNCHER_VERSION.to_string());
+            if launcher_version.is_empty() || launcher_version.len() > 32 {
+                return Err("Launcher version must be 1 to 32 characters.".to_string());
+            }
+            // A suggestion is only a title, a description and optional screenshots:
+            // drop everything that belongs to bug reports.
+            input.mod_id = None;
+            input.version = None;
+            input.game_build = None;
+            input.launcher_version = Some(launcher_version);
+            input.steps = String::new();
+            input.not_working_on_build = false;
+            input.attach_log = false;
+            input.attach_launcher_log = false;
         }
     }
 

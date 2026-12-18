@@ -107,10 +107,14 @@ struct CreateReportJsonBody<'a> {
     game_build: Option<u64>,
     title: &'a str,
     description: &'a str,
-    steps: &'a str,
+    /// Left out for suggestions, which carry no steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reporter_discord: Option<&'a str>,
-    not_working_on_build: bool,
+    /// Left out for suggestions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_working_on_build: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turnstile_token: Option<&'a str>,
 }
@@ -265,7 +269,7 @@ pub async fn list_reports(
     policy: ApiHostPolicy,
     filter: &ListReportsFilter,
 ) -> PagedBugReports {
-    let is_launcher_filter = filter.subject == Some(ReportSubject::Launcher);
+    let is_launcher_filter = filter.subject.is_some_and(ReportSubject::is_about_launcher);
     let single_mod = if is_launcher_filter {
         None
     } else {
@@ -406,6 +410,8 @@ pub async fn find_similar_reports(
     }
     let path = match subject {
         ReportSubject::Launcher => "/reports/redline/similar".to_string(),
+        // Suggestions have no similar-report search.
+        ReportSubject::Suggestion => return Vec::new(),
         ReportSubject::Mod => {
             let trimmed_mod = mod_id.map(str::trim).unwrap_or("");
             if !is_valid_mod_id(trimmed_mod) {
@@ -522,6 +528,7 @@ pub async fn send_bug_report(
         Err(reason) => return ApiSubmitReportOutcome::Unreachable(reason),
     };
 
+    let is_suggestion = normalized.subject == ReportSubject::Suggestion;
     let mod_id_opt = normalized.mod_id.as_deref();
     let launcher_version_opt = normalized.launcher_version.as_deref();
     let version_opt = normalized
@@ -549,9 +556,9 @@ pub async fn send_bug_report(
             game_build: normalized.game_build,
             title: &normalized.title,
             description: &normalized.description,
-            steps: &normalized.steps,
+            steps: (!is_suggestion).then_some(normalized.steps.as_str()),
             reporter_discord: discord_opt,
-            not_working_on_build: normalized.not_working_on_build,
+            not_working_on_build: (!is_suggestion).then_some(normalized.not_working_on_build),
             turnstile_token: turnstile_opt,
         };
         match serde_json::to_vec(&payload) {
@@ -577,19 +584,21 @@ pub async fn send_bug_report(
                 name: "description".to_string(),
                 value: normalized.description.clone(),
             },
-            MultipartField {
+        ];
+        if !is_suggestion {
+            fields.push(MultipartField {
                 name: "steps".to_string(),
                 value: normalized.steps.clone(),
-            },
-            MultipartField {
+            });
+            fields.push(MultipartField {
                 name: "notWorkingOnBuild".to_string(),
                 value: if normalized.not_working_on_build {
                     "true".to_string()
                 } else {
                     "false".to_string()
                 },
-            },
-        ];
+            });
+        }
         if let Some(mod_id) = mod_id_opt {
             fields.push(MultipartField {
                 name: "modId".to_string(),

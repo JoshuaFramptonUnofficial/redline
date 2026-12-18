@@ -17,6 +17,8 @@ import {
   REPORT_DISCORD_MAX,
   REPORT_STEPS_MAX,
   REPORT_TITLE_MAX,
+  SUGGESTION_SUBJECT_ID,
+  SUGGESTION_SUBJECT_LABEL,
   buildModPickerOptions,
   buildSubmitBugReportInput,
   filterReportsForBoard,
@@ -114,6 +116,7 @@ describe("reports constants & scope helpers", () => {
     expect(isReportScope("installed")).toBe(true);
     expect(isReportScope("mod")).toBe(true);
     expect(isReportScope("launcher")).toBe(true);
+    expect(isReportScope("suggestion")).toBe(true);
     expect(isReportScope("other")).toBe(false);
   });
 });
@@ -199,13 +202,18 @@ describe("mod resolution & picker options", () => {
     expect(resolveDefaultModVersion("unknown.mod", listings, installed)).toBeNull();
   });
 
-  it("lists Redline, then installed mods, then remaining catalogue mods, then game bug", () => {
+  it("lists Redline, Suggestion, then installed mods, then remaining catalogue mods, then game bug", () => {
     const options = buildModPickerOptions(listings, installed);
     expect(options).toEqual([
       {
         id: REDLINE_SUBJECT_ID,
         label: "Redline (the launcher)",
         kind: "launcher",
+      },
+      {
+        id: SUGGESTION_SUBJECT_ID,
+        label: "Suggestion",
+        kind: "suggestion",
       },
       {
         id: "local.only",
@@ -704,6 +712,244 @@ describe("Redline (launcher) reports: defaults, validation, filtering, and rende
     expect(detailMarkup).toContain("0.1.0");
     expect(detailMarkup).toContain("Admin reply");
     expect(detailMarkup).not.toContain("Build null");
+  });
+});
+
+describe("Suggestion reports: validation, payload, filtering, and rendering", () => {
+  const suggestionReport = makeReport({
+    id: "r-suggestion",
+    subject: "suggestion",
+    modId: null,
+    launcherVersion: "0.1.0",
+    version: null,
+    gameBuild: null,
+    title: "Let me sort my installed mods by name",
+    description: "A sort option would make a long list easier to scan.",
+    creatorReply: "We will look at this.",
+    creatorReplyAt: "2026-12-16T10:00:00Z",
+  });
+  const redlineReport = makeReport({
+    id: "r-redline",
+    subject: "launcher",
+    modId: null,
+    launcherVersion: "0.1.0",
+    version: null,
+  });
+  const modReport = makeReport({ id: "r-mod" });
+
+  const emptyLogSummary = {
+    available: false,
+    fileName: null,
+    sizeBytes: 0,
+    lineCount: 0,
+    truncated: false,
+    redactions: { usernames: 0, steamIds: 0, emails: 0, ips: 0 },
+    previewText: "",
+  };
+
+  it("validates a suggestion without a mod, game build or steps", () => {
+    const valid = validateReportForm({
+      modId: SUGGESTION_SUBJECT_ID,
+      gameBuildInput: "",
+      title: "Add a dark mode",
+      description: "It would be nice to switch the look.",
+      steps: "",
+      reporterDiscord: "",
+    });
+    expect(hasReportFormErrors(valid)).toBe(false);
+
+    // A stray game build value is ignored rather than reported.
+    expect(
+      hasReportFormErrors(
+        validateReportForm({
+          modId: SUGGESTION_SUBJECT_ID,
+          gameBuildInput: "abc",
+          title: "Add a dark mode",
+          description: "It would be nice to switch the look.",
+          steps: "",
+          reporterDiscord: "",
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps the title and description limits for suggestions", () => {
+    const base = {
+      modId: SUGGESTION_SUBJECT_ID,
+      gameBuildInput: "",
+      steps: "",
+      reporterDiscord: "",
+    };
+    expect(
+      validateReportForm({ ...base, title: "abcd", description: "long enough text" }).title,
+    ).toBeDefined();
+    expect(
+      validateReportForm({ ...base, title: "abcde", description: "long enough text" }).title,
+    ).toBeUndefined();
+    expect(
+      validateReportForm({
+        ...base,
+        title: "x".repeat(REPORT_TITLE_MAX + 1),
+        description: "long enough text",
+      }).title,
+    ).toBeDefined();
+    expect(
+      validateReportForm({ ...base, title: "A fine idea", description: "too short" })
+        .description,
+    ).toBeDefined();
+  });
+
+  it("builds a suggestion payload with the launcher version and no bug-report fields", () => {
+    const payload = buildSubmitBugReportInput({
+      selectedModId: SUGGESTION_SUBJECT_ID,
+      version: "9.9.9",
+      launcherVersion: "0.1.0",
+      gameBuildInput: "27174492",
+      title: "  Add a dark mode  ",
+      description: "  It would be nice to switch the look.  ",
+      steps: "1. Open Settings",
+      reporterDiscord: "",
+      notWorkingOnBuild: true,
+      attachmentIds: ["att-1"],
+      attachLog: true,
+      attachLauncherLog: true,
+    });
+
+    expect(payload).toEqual({
+      subject: "suggestion",
+      modId: null,
+      launcherVersion: "0.1.0",
+      version: null,
+      gameBuild: null,
+      title: "Add a dark mode",
+      description: "It would be nice to switch the look.",
+      steps: "",
+      reporterDiscord: null,
+      notWorkingOnBuild: false,
+      attachmentIds: ["att-1"],
+      attachLog: false,
+      attachLauncherLog: false,
+    });
+  });
+
+  it("attaches no logs by default for a suggestion", () => {
+    expect(resolveDefaultLogAttachments("suggestion", true, true)).toEqual({
+      attachLog: false,
+      attachLauncherLog: false,
+    });
+  });
+
+  it("filters the Suggestions scope without mixing in Redline or mod reports", () => {
+    const mixed = [suggestionReport, redlineReport, modReport];
+    const base = { selectedModId: null, installedModIds: [], showGameBugs: false };
+
+    expect(
+      filterReportsForBoard(mixed, { ...base, scope: "suggestion" }).map((r) => r.id),
+    ).toEqual(["r-suggestion"]);
+    expect(
+      filterReportsForBoard(mixed, { ...base, scope: "launcher" }).map((r) => r.id),
+    ).toEqual(["r-redline"]);
+    expect(
+      filterReportsForBoard(mixed, {
+        ...base,
+        scope: "installed",
+        installedModIds: ["legacy05.module3-active-26369083"],
+      }).map((r) => r.id),
+    ).toEqual(["r-mod"]);
+    expect(
+      filterReportsForBoard(mixed, { ...base, scope: "all" }).map((r) => r.id),
+    ).toEqual(["r-suggestion", "r-redline", "r-mod"]);
+  });
+
+  it("labels suggestions 'Suggestion' and shows the launcher version", () => {
+    expect(SUGGESTION_SUBJECT_LABEL).toBe("Suggestion");
+    expect(resolveReportSubjectTitle(suggestionReport, [])).toBe("Suggestion");
+    expect(resolveReportVersionLabel(suggestionReport)).toBe("0.1.0");
+  });
+
+  it("renders the suggestion form, the Suggestions board tab and the detail page", () => {
+    const formMarkup = renderToStaticMarkup(
+      createElement(ReportFormPage, {
+        listings: [],
+        installedMods: [],
+        gameBuild: 27174492,
+        launcherVersion: "0.1.0",
+        initialModId: null,
+        initialSubject: "suggestion",
+        onBack: () => {},
+        onFindSimilar: async () => [],
+        onOpenSimilarReport: () => {},
+        onPickAttachments: async () => ({ attachments: [], rejectedReason: null }),
+        onRemoveDraftAttachment: async () => [],
+        onClearDraftAttachments: async () => {},
+        onPrepareRecentLog: async () => emptyLogSummary,
+        onPrepareLauncherLog: async () => emptyLogSummary,
+        onSubmit: async () => ({
+          outcome: "submitted" as const,
+          id: "r-1",
+          status: "open" as const,
+          createdAt: "2026-12-18T17:00:00Z",
+        }),
+        onDone: () => {},
+      }),
+    );
+    expect(formMarkup).toContain("Your suggestion");
+    expect(formMarkup).toContain("What would you like to see?");
+    expect(formMarkup).toContain("Tell us more");
+    expect(formMarkup).toContain("Send suggestion");
+    expect(formMarkup).not.toContain("Steps to reproduce");
+    expect(formMarkup).not.toContain("Not working on this game build");
+    expect(formMarkup).not.toContain("Game build");
+    expect(formMarkup).not.toContain("Attach Redline log");
+    expect(formMarkup).not.toContain("Attach game log");
+    expect(formMarkup).not.toContain("Submit report");
+
+    const boardMarkup = renderToStaticMarkup(
+      createElement(ReportsBoardPage, {
+        listings: [],
+        installedModIds: [],
+        reports: [suggestionReport],
+        queuedReports: [],
+        loading: false,
+        offline: false,
+        scope: "suggestion",
+        selectedModId: null,
+        myReportsOnly: false,
+        showGameBugs: false,
+        onScopeChange: () => {},
+        onSelectedModIdChange: () => {},
+        onMyReportsOnlyChange: () => {},
+        onShowGameBugsChange: () => {},
+        onRefresh: () => {},
+        onNewReport: () => {},
+        onOpenReport: () => {},
+        onOpenSupport: () => {},
+        onFlushOutbox: () => {},
+        onCancelQueued: () => {},
+        flushingOutbox: false,
+      }),
+    );
+    expect(boardMarkup).toContain("Suggestions");
+    expect(boardMarkup).toContain("Let me sort my installed mods by name");
+    expect(boardMarkup).toContain("Suggestion");
+    expect(boardMarkup).toContain("Admin replied");
+
+    const detailMarkup = renderToStaticMarkup(
+      createElement(ReportDetailPage, {
+        report: suggestionReport,
+        modTitle: SUGGESTION_SUBJECT_LABEL,
+        alreadyMeToo: false,
+        alreadyFlagged: false,
+        onBack: () => {},
+        onMeToo: async () => {},
+        onFlag: async () => ({ outcome: "flagged" as const }),
+        onLoadAttachmentPreview: async () => null,
+        onSaveAttachment: async () => ({ outcome: "cancelled" as const }),
+      }),
+    );
+    expect(detailMarkup).toContain("Suggestion");
+    expect(detailMarkup).toContain("0.1.0");
+    expect(detailMarkup).toContain("Admin reply");
   });
 });
 

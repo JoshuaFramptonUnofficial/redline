@@ -499,7 +499,9 @@ export function ReportDetailPage({
         <section className="flex flex-col gap-4 rounded-2xl border border-line bg-card p-6">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <SectionTitle>
-              {report.subject === "launcher" ? "Admin reply" : "Creator reply"}
+              {report.subject === "launcher" || report.subject === "suggestion"
+                ? "Admin reply"
+                : "Creator reply"}
             </SectionTitle>
             {report.creatorReplyAt && (
               <span className="numeral text-small text-second">

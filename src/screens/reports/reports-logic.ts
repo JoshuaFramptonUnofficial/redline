@@ -30,6 +30,12 @@ export const REDLINE_SUBJECT_ID = "__redline__";
 /** Display label shown where a mod's name goes on Redline reports. */
 export const REDLINE_SUBJECT_LABEL = "Redline";
 
+/** Sentinel option value for "Suggestion" in the report form picker. */
+export const SUGGESTION_SUBJECT_ID = "__suggestion__";
+
+/** Display label shown where a mod's name goes on suggestions. */
+export const SUGGESTION_SUBJECT_LABEL = "Suggestion";
+
 /** Sentinel option value for "No mod (game bug)" in the report form mod picker. */
 export const NO_MOD_GAME_BUG_ID = "__game_bug__";
 
@@ -44,7 +50,12 @@ export const FLAG_REASON_MAX = 500;
 export const MAX_DRAFT_IMAGES = 4;
 export const MAX_DRAFT_CLIPS = 1;
 
-export type ReportScope = "all" | "installed" | "mod" | "launcher";
+export type ReportScope =
+  | "all"
+  | "installed"
+  | "mod"
+  | "launcher"
+  | "suggestion";
 
 export interface GroupedReports {
   open: BugReport[];
@@ -55,7 +66,7 @@ export interface GroupedReports {
 export interface ReportModPickerOption {
   id: string;
   label: string;
-  kind: "launcher" | "installed" | "catalogue" | "game_bug";
+  kind: "launcher" | "suggestion" | "installed" | "catalogue" | "game_bug";
 }
 
 export interface ReportFormDraft {
@@ -87,8 +98,18 @@ export function isReportScope(value: string): value is ReportScope {
     value === "all" ||
     value === "installed" ||
     value === "mod" ||
-    value === "launcher"
+    value === "launcher" ||
+    value === "suggestion"
   );
+}
+
+/** Maps the form picker's selected value to the report subject it sends. */
+export function resolveSubjectFromSelection(
+  selectedId: string | null,
+): ReportSubject {
+  if (selectedId === REDLINE_SUBJECT_ID) return "launcher";
+  if (selectedId === SUGGESTION_SUBJECT_ID) return "suggestion";
+  return "mod";
 }
 
 /** Resolves a mod ID to its catalogue title, installed display name, or raw ID fallback. */
@@ -114,12 +135,15 @@ export function resolveModTitle(
   return modId;
 }
 
-/** Resolves the display title for a bug report or queued report ("Redline" or mod title). */
+/** Resolves the display title for a bug report or queued report ("Redline", "Suggestion" or mod title). */
 export function resolveReportSubjectTitle(
   report: { subject: ReportSubject; modId: string | null },
   listings: readonly CatalogueListing[],
   installedMods?: readonly InstalledModInfo[],
 ): string {
+  if (report.subject === "suggestion") {
+    return SUGGESTION_SUBJECT_LABEL;
+  }
   if (report.subject === "launcher" || report.modId === null) {
     return REDLINE_SUBJECT_LABEL;
   }
@@ -133,7 +157,9 @@ export function resolveReportVersionLabel(report: {
   launcherVersion: string | null;
 }): string | null {
   const raw =
-    report.subject === "launcher" ? report.launcherVersion : report.version;
+    report.subject === "launcher" || report.subject === "suggestion"
+      ? report.launcherVersion
+      : report.version;
   const trimmed = raw?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
@@ -142,12 +168,16 @@ export function resolveReportVersionLabel(report: {
  * Default log checkbox state for the report form (D19):
  * - Redline report: launcher log ticked by default (if available), game log unticked.
  * - Mod report: game log ticked by default (if available), launcher log unticked.
+ * - Suggestion: no logs at all.
  */
 export function resolveDefaultLogAttachments(
   subject: ReportSubject,
   gameLogAvailable: boolean,
   launcherLogAvailable: boolean,
 ): { attachLog: boolean; attachLauncherLog: boolean } {
+  if (subject === "suggestion") {
+    return { attachLog: false, attachLauncherLog: false };
+  }
   if (subject === "launcher") {
     return {
       attachLog: false,
@@ -195,9 +225,10 @@ export function resolveDefaultModVersion(
 /**
  * Builds subject-picker options for the report form:
  * 1. "Redline (the launcher)"
- * 2. Installed mods (sorted by display title, marked "(Installed)")
- * 3. Remaining catalogue listings (sorted by title)
- * 4. "No mod (game bug)" at the end
+ * 2. "Suggestion"
+ * 3. Installed mods (sorted by display title, marked "(Installed)")
+ * 4. Remaining catalogue listings (sorted by title)
+ * 5. "No mod (game bug)" at the end
  */
 export function buildModPickerOptions(
   listings: readonly CatalogueListing[],
@@ -239,6 +270,11 @@ export function buildModPickerOptions(
       label: "Redline (the launcher)",
       kind: "launcher",
     },
+    {
+      id: SUGGESTION_SUBJECT_ID,
+      label: SUGGESTION_SUBJECT_LABEL,
+      kind: "suggestion",
+    },
     ...installedOptions,
     ...catalogueOptions,
     {
@@ -269,6 +305,10 @@ export function filterReportsForBoard(
 
     if (options.scope === "launcher") {
       return report.subject === "launcher";
+    }
+
+    if (options.scope === "suggestion") {
+      return report.subject === "suggestion";
     }
 
     if (options.scope === "installed" && installedSet) {
@@ -363,12 +403,15 @@ export function parseGameBuild(raw: string): number | null {
 export function validateReportForm(draft: ReportFormDraft): ReportFormErrors {
   const errors: ReportFormErrors = {};
   const isLauncher = draft.modId === REDLINE_SUBJECT_ID;
+  const isSuggestion = draft.modId === SUGGESTION_SUBJECT_ID;
 
   if (!draft.modId || draft.modId === NO_MOD_GAME_BUG_ID) {
-    errors.modId = "Choose a mod or Redline.";
+    errors.modId = "Choose a mod, Redline or Suggestion.";
   }
 
-  if (isLauncher) {
+  if (isSuggestion) {
+    // A suggestion has no game build and no steps.
+  } else if (isLauncher) {
     if (
       draft.gameBuildInput.trim().length > 0 &&
       parseGameBuild(draft.gameBuildInput) === null
@@ -394,7 +437,7 @@ export function validateReportForm(draft: ReportFormDraft): ReportFormErrors {
   }
 
   const steps = draft.steps.trim();
-  if (steps.length > REPORT_STEPS_MAX) {
+  if (!isSuggestion && steps.length > REPORT_STEPS_MAX) {
     errors.steps = `Steps must be ${REPORT_STEPS_MAX} characters or fewer.`;
   }
 
@@ -421,26 +464,29 @@ export function buildSubmitBugReportInput(params: {
   attachLog: boolean;
   attachLauncherLog: boolean;
 }): SubmitBugReportInput {
-  const isLauncher = params.selectedModId === REDLINE_SUBJECT_ID;
+  const subject = resolveSubjectFromSelection(params.selectedModId);
+  const isLauncher = subject === "launcher";
+  const isSuggestion = subject === "suggestion";
+  const aboutRedline = isLauncher || isSuggestion;
   const trimmedVersion = params.version.trim();
   const trimmedLauncherVersion = params.launcherVersion.trim();
   const trimmedDiscord = params.reporterDiscord.trim();
-  const parsedBuild = parseGameBuild(params.gameBuildInput);
+  const parsedBuild = isSuggestion ? null : parseGameBuild(params.gameBuildInput);
 
   return {
-    subject: isLauncher ? "launcher" : "mod",
-    modId: isLauncher ? null : params.selectedModId,
-    launcherVersion: isLauncher ? trimmedLauncherVersion || null : null,
-    version: isLauncher ? null : trimmedVersion.length > 0 ? trimmedVersion : null,
+    subject,
+    modId: aboutRedline ? null : params.selectedModId,
+    launcherVersion: aboutRedline ? trimmedLauncherVersion || null : null,
+    version: aboutRedline ? null : trimmedVersion.length > 0 ? trimmedVersion : null,
     gameBuild: parsedBuild,
     title: params.title.trim(),
     description: params.description.trim(),
-    steps: params.steps.trim(),
+    steps: isSuggestion ? "" : params.steps.trim(),
     reporterDiscord: trimmedDiscord.length > 0 ? trimmedDiscord : null,
-    notWorkingOnBuild: isLauncher ? false : params.notWorkingOnBuild,
+    notWorkingOnBuild: aboutRedline ? false : params.notWorkingOnBuild,
     attachmentIds: params.attachmentIds,
-    attachLog: params.attachLog,
-    attachLauncherLog: params.attachLauncherLog,
+    attachLog: isSuggestion ? false : params.attachLog,
+    attachLauncherLog: isSuggestion ? false : params.attachLauncherLog,
   };
 }
 

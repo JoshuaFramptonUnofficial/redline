@@ -1387,6 +1387,225 @@ fn redline_report_validation_wire_contract_and_backward_compat_cache_outbox() {
 }
 
 #[test]
+fn suggestion_is_validated_scrubbed_sent_queued_and_cached_like_a_launcher_report() {
+    use super::normalize_and_validate_submit_input;
+    use crate::logging;
+
+    let base = SubmitBugReportInput {
+        subject: ReportSubject::Suggestion,
+        mod_id: None,
+        launcher_version: None,
+        version: Some("9.9.9".to_string()),
+        game_build: Some(27_174_492),
+        title: "Add a dark mode toggle".to_string(),
+        description: "It would be nice to switch the look without restarting.".to_string(),
+        steps: "1. Open Settings".to_string(),
+        reporter_discord: None,
+        not_working_on_build: true,
+        attachment_ids: Vec::new(),
+        attach_log: true,
+        attach_launcher_log: true,
+        turnstile_token: None,
+    };
+
+    // The subject serializes as "suggestion" and round-trips.
+    assert_eq!(ReportSubject::Suggestion.as_str(), "suggestion");
+    assert_eq!(
+        serde_json::to_string(&ReportSubject::Suggestion).expect("serialize"),
+        "\"suggestion\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ReportSubject>("\"suggestion\"").expect("parse"),
+        ReportSubject::Suggestion
+    );
+    assert!(ReportSubject::Suggestion.is_about_launcher());
+    assert!(ReportSubject::Launcher.is_about_launcher());
+    assert!(!ReportSubject::Mod.is_about_launcher());
+
+    // Validation: no mod, launcher version filled in, bug-report fields scrubbed.
+    let normalized = normalize_and_validate_submit_input(base.clone()).expect("valid suggestion");
+    assert_eq!(normalized.subject, ReportSubject::Suggestion);
+    assert_eq!(normalized.mod_id, None);
+    assert_eq!(normalized.version, None);
+    assert_eq!(normalized.game_build, None);
+    assert_eq!(
+        normalized.launcher_version.as_deref(),
+        Some(logging::LAUNCHER_VERSION)
+    );
+    assert!(normalized.steps.is_empty());
+    assert!(!normalized.not_working_on_build);
+    assert!(!normalized.attach_log);
+    assert!(!normalized.attach_launcher_log);
+
+    let kept = normalize_and_validate_submit_input(SubmitBugReportInput {
+        launcher_version: Some("  0.2.0 ".to_string()),
+        ..base.clone()
+    })
+    .expect("explicit launcher version");
+    assert_eq!(kept.launcher_version.as_deref(), Some("0.2.0"));
+
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            mod_id: Some("legacy05.module3-active-26369083".to_string()),
+            ..base.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        normalize_and_validate_submit_input(SubmitBugReportInput {
+            launcher_version: Some("x".repeat(33)),
+            ..base.clone()
+        })
+        .is_err()
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("redline-suggestion");
+        let runtime = ReportsRuntime::default();
+
+        logging::log_event(
+            dir.path(),
+            "startup",
+            &[("version", logging::LAUNCHER_VERSION)],
+        );
+        let prepared =
+            logging::read_launcher_log_for_report_with_env(dir.path(), &runtime, None, None)
+                .expect("prepare launcher log");
+        assert!(prepared.available);
+
+        let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let offline_mode = Arc::new(Mutex::new(false));
+        let offline_clone = Arc::clone(&offline_mode);
+
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            captured_clone.lock().unwrap().push(req.clone());
+            if *offline_clone.lock().unwrap() {
+                return MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"req-down"}}"#,
+                );
+            }
+            if req.method == "POST" && req.target == "/reports" {
+                return MockResponse::json(
+                    201,
+                    r#"{"id":"rep-suggest-1","status":"open","createdAt":"2026-12-18T18:00:00Z"}"#,
+                );
+            }
+            MockResponse::json(
+                404,
+                r#"{"error":{"code":"NOT_FOUND","message":"Not found"}}"#,
+            )
+        }));
+
+        // Online: JSON body with no steps, no notWorkingOnBuild, no mod, no game build, no logs.
+        let res = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            base.clone(),
+        )
+        .await
+        .expect("submit suggestion");
+        assert!(matches!(
+            res,
+            SubmitBugReportResult::Submitted { ref id, .. } if id == "rep-suggest-1"
+        ));
+
+        {
+            let reqs = captured.lock().unwrap();
+            let post = reqs
+                .iter()
+                .find(|r| r.method == "POST" && r.target == "/reports")
+                .expect("POST /reports captured");
+            let body: serde_json::Value = serde_json::from_slice(&post.body).expect("json body");
+            assert_eq!(body["subject"], "suggestion");
+            assert_eq!(body["launcherVersion"], logging::LAUNCHER_VERSION);
+            assert_eq!(body["title"], "Add a dark mode toggle");
+            for key in [
+                "modId",
+                "steps",
+                "notWorkingOnBuild",
+                "gameBuild",
+                "version",
+            ] {
+                assert!(body.get(key).is_none(), "{key} must not be sent");
+            }
+            let text = String::from_utf8_lossy(&post.body);
+            assert!(!text.contains("launcherLog"));
+        }
+
+        // The accepted suggestion is cached as a launcher-style report.
+        let cached = super::cache::load_filtered_reports(
+            dir.path(),
+            &ListReportsFilter {
+                subject: Some(ReportSubject::Suggestion),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cached.items.len(), 1);
+        assert_eq!(cached.items[0].subject, ReportSubject::Suggestion);
+        assert_eq!(cached.items[0].mod_id, None);
+        assert!(cached.items[0].steps.is_empty());
+        assert!(!cached.items[0].not_working_on_build);
+        let launcher_only = super::cache::load_filtered_reports(
+            dir.path(),
+            &ListReportsFilter {
+                subject: Some(ReportSubject::Launcher),
+                ..Default::default()
+            },
+        );
+        assert!(launcher_only.items.is_empty());
+
+        // Similar search has no suggestion endpoint: empty, and no request is made.
+        let before = captured.lock().unwrap().len();
+        let similar = api::find_similar_reports(
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            ReportSubject::Suggestion,
+            None,
+            "dark mode",
+            Some(5),
+        )
+        .await;
+        assert!(similar.is_empty());
+        assert_eq!(captured.lock().unwrap().len(), before);
+
+        // Offline: queued with the suggestion subject and no logs, then flushed.
+        *offline_mode.lock().unwrap() = true;
+        let queued = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            base,
+        )
+        .await
+        .expect("queue suggestion");
+        assert!(matches!(queued, SubmitBugReportResult::Queued { .. }));
+
+        let outbox_snap = outbox::snapshot_outbox(dir.path());
+        assert_eq!(outbox_snap.reports.len(), 1);
+        assert_eq!(outbox_snap.reports[0].subject, ReportSubject::Suggestion);
+        assert_eq!(outbox_snap.reports[0].mod_id, None);
+        assert!(!outbox_snap.reports[0].has_launcher_log);
+        assert!(!outbox_snap.reports[0].has_log);
+
+        *offline_mode.lock().unwrap() = false;
+        let flushed =
+            outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(flushed.sent_reports, 1);
+        assert!(flushed.remaining_reports.is_empty());
+    });
+}
+
+#[test]
 fn scrub_removes_a_linux_home_folder_and_user_name() {
     let raw = "Opening /home/alice/.local/share/redline/Overlays failed for alice
                Wine prefix /home/alice/.steam/steam/steamapps/compatdata/5266200/pfx

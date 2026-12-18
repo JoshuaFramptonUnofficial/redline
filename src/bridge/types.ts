@@ -438,7 +438,7 @@ export interface DownloadCountSummary {
 
 export type DownloadCountsRecord = Record<string, DownloadCountSummary>;
 
-export type ReportSubject = "mod" | "launcher";
+export type ReportSubject = "mod" | "launcher" | "suggestion";
 export type ReportStatus = "open" | "known" | "fixed";
 export type ReportKnownKind = "accepted" | "wont_fix";
 export type ReportSort = "newest" | "oldest" | "me_too";
@@ -498,7 +498,7 @@ export interface SimilarBugReport {
 }
 
 export interface ListReportsFilter {
-  /** Filter by subject ("mod" or "launcher"). */
+  /** Filter by subject ("mod", "launcher" or "suggestion"). */
   subject?: ReportSubject | null;
   /** Single mod ID (mutually exclusive with `modIds`). */
   modId?: string | null;

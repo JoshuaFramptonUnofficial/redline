@@ -1611,9 +1611,11 @@ export default function App() {
         subject:
           reportScope === "launcher"
             ? "launcher"
-            : reportScope === "mod" || reportScope === "installed"
-              ? "mod"
-              : null,
+            : reportScope === "suggestion"
+              ? "suggestion"
+              : reportScope === "mod" || reportScope === "installed"
+                ? "mod"
+                : null,
         modId: reportScope === "mod" ? reportSelectedModId : null,
         modIds: reportScope === "installed" ? installedModIds : null,
         includeGameBugs: showGameBugs,
@@ -1749,7 +1751,7 @@ export default function App() {
       setOpenReport(null);
       setSupportOpen(false);
       setReportFormInitialSubject(subject);
-      setReportFormInitialModId(subject === "launcher" ? null : (modId ?? null));
+      setReportFormInitialModId(subject === "mod" ? (modId ?? null) : null);
       setReportFormKey((prev) => prev + 1);
       setReportFormOpen(true);
     },
@@ -1827,20 +1829,38 @@ export default function App() {
       if (outcome === "queued") {
         setMyReportsOnly(true);
         setReportsFlashNotice({
-          text: "Offline. Report saved to send when Redline reconnects.",
+          text:
+            subject === "suggestion"
+              ? "Offline. Suggestion saved to send when Redline reconnects."
+              : "Offline. Report saved to send when Redline reconnects.",
           queued: true,
         });
       } else {
         setMyReportsOnly(false);
         if (subject === "launcher") {
-          if (reportScope === "mod" || reportScope === "installed") {
+          if (
+            reportScope === "mod" ||
+            reportScope === "installed" ||
+            reportScope === "suggestion"
+          ) {
             setReportScope("launcher");
+          }
+        } else if (subject === "suggestion") {
+          if (
+            reportScope === "mod" ||
+            reportScope === "installed" ||
+            reportScope === "launcher"
+          ) {
+            setReportScope("suggestion");
           }
         } else if (reportScope === "mod" && modId) {
           setReportSelectedModId(modId);
         }
         setReportsFlashNotice({
-          text: "Report posted to the board.",
+          text:
+            subject === "suggestion"
+              ? "Thanks, your suggestion was sent"
+              : "Report posted to the board.",
           queued: false,
         });
       }

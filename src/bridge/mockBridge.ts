@@ -902,6 +902,30 @@ const MOCK_PREVIEW_SEED_REPORTS: BugReport[] = [
     updatedAt: "2026-12-14T15:00:00Z",
     attachments: [],
   },
+  {
+    id: "mock-suggestion-1",
+    subject: "suggestion",
+    modId: null,
+    launcherVersion: MOCK_LAUNCHER_VERSION,
+    version: null,
+    gameBuild: null,
+    title: "Let me sort my installed mods by name",
+    description:
+      "A sort option on the Library page would make a long list of installed mods easier to scan.",
+    steps: "",
+    reporterDiscord: null,
+    status: "open",
+    knownKind: null,
+    fixedInVersion: null,
+    isGameBug: false,
+    notWorkingOnBuild: false,
+    creatorReply: null,
+    creatorReplyAt: null,
+    meTooCount: 4,
+    createdAt: "2026-12-15T10:00:00Z",
+    updatedAt: "2026-12-15T10:00:00Z",
+    attachments: [],
+  },
 ];
 
 function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
@@ -1225,7 +1249,10 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
         if (input.modId?.trim()) {
           return {
             outcome: "failed",
-            message: "A Redline report cannot name a mod.",
+            message:
+              subject === "suggestion"
+                ? "A suggestion cannot name a mod."
+                : "A Redline report cannot name a mod.",
             requestId: null,
           };
         }
@@ -1281,14 +1308,14 @@ function createMockReportsAndSupport(seedReports: readonly BugReport[] = []): {
         subject,
         modId: subject === "mod" ? (input.modId?.trim() ?? null) : null,
         launcherVersion:
-          subject === "launcher"
+          subject !== "mod"
             ? (input.launcherVersion?.trim() || MOCK_LAUNCHER_VERSION)
             : null,
         version: subject === "mod" ? (input.version?.trim() || null) : null,
-        gameBuild: input.gameBuild,
+        gameBuild: subject === "suggestion" ? null : input.gameBuild,
         title,
         description,
-        steps: input.steps.trim(),
+        steps: subject === "suggestion" ? "" : input.steps.trim(),
         reporterDiscord: input.reporterDiscord?.trim() || null,
         status: "open",
         knownKind: null,
