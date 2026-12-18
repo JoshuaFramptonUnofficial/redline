@@ -531,7 +531,8 @@ fn build_updater_http_client(policy: UpdaterHostPolicy) -> Result<reqwest::Clien
     reqwest::Client::builder()
         .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        // A stalled connection fails after 60 s without data, but a slow download that keeps progressing is allowed to finish.
+        .read_timeout(Duration::from_secs(60))
         .user_agent(format!("Redline/{LAUNCHER_VERSION}"))
         .build()
         .map_err(|error| format!("Could not start update checker: {error}"))
