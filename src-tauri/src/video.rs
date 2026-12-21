@@ -81,6 +81,7 @@ mod tests {
                 parts: Vec::new(),
                 dependencies: Vec::new(),
                 pack_only: false,
+                testing: false,
                 addons: Vec::new(),
                 donation_link: None,
                 license: None,

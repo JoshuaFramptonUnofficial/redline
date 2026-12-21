@@ -78,6 +78,10 @@ function asListing(value: unknown, path: string): void {
   if (listing.packOnly !== undefined && typeof listing.packOnly !== "boolean") {
     fail(`${path}.packOnly`, "a boolean");
   }
+  // Optional: absence means not in testing, so an older catalogue still loads.
+  if (listing.testing !== undefined && typeof listing.testing !== "boolean") {
+    fail(`${path}.testing`, "a boolean");
+  }
   if (listing.dependencies !== undefined) {
     asArray(listing.dependencies, `${path}.dependencies`).forEach((item, index) =>
       asDependency(item, `${path}.dependencies[${index}]`),

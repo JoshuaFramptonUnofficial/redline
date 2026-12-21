@@ -206,6 +206,10 @@ pub struct Listing {
     /// still reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pack_only: bool,
+    /// True when the creator marked this listing as in testing. Left out when false, so an
+    /// older launcher or catalogue stays compatible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub testing: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<Dependency>,
     pub addons: Vec<serde_json::Value>,

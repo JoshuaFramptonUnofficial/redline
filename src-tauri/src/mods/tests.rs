@@ -230,6 +230,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             parts: Vec::new(),
             dependencies: Vec::new(),
             pack_only: false,
+            testing: false,
             addons: Vec::new(),
             donation_link: None,
             license: None,
@@ -2126,6 +2127,7 @@ fn pack_test_catalogue(
         parts,
         dependencies: Vec::new(),
         pack_only: false,
+        testing: false,
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -2163,6 +2165,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         parts: Vec::new(),
         dependencies: Vec::new(),
         pack_only: false,
+        testing: false,
         addons: Vec::new(),
         donation_link: None,
         license: None,
@@ -3411,6 +3414,120 @@ fn settings_without_an_interface_size_read_as_auto_and_odd_sizes_are_refused() {
         assert_eq!(super::normalize_ui_scale(bad), "auto");
     }
     assert_eq!(super::normalize_ui_scale("175"), "175");
+}
+
+#[test]
+fn disabling_a_pack_disables_all_parts_in_profile_and_stays_off_after_reconcile() {
+    let dir = TempDir::new("pack-disable");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    let mods_dir = mods_dir_for(&data_dir);
+    let profile_path = profile_path_for(&data_dir);
+    fs::create_dir_all(&mods_dir).expect("create Mods");
+
+    let part_tripod = "pack.tripod-part";
+    let part_sound = "pack.sound-part";
+    let part_missing_file = "pack.stale-part";
+    let other_tripod = "other.tripod-mod";
+
+    fs::write(
+        mods_dir.join(format!("{part_tripod}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(
+                r#"{{"formatVersion":1,"id":"{part_tripod}","version":"1.0.0","slot":"tripod"}}"#
+            ),
+            b"t",
+        ),
+    )
+    .expect("write tripod part");
+    fs::write(
+        mods_dir.join(format!("{part_sound}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(
+                r#"{{"formatVersion":4,"id":"{part_sound}","version":"1.0.0","slot":"sound"}}"#
+            ),
+            b"s",
+        ),
+    )
+    .expect("write sound part");
+    fs::write(
+        mods_dir.join(format!("{other_tripod}.wotwmod")),
+        build_wotwmod_bytes(
+            &format!(
+                r#"{{"formatVersion":1,"id":"{other_tripod}","version":"1.0.0","slot":"tripod"}}"#
+            ),
+            b"o",
+        ),
+    )
+    .expect("write other tripod");
+
+    // Enable the pack's parts (plus a stale enabled part whose file is no longer on disk).
+    let mut initial_profile = ModProfile {
+        enabled_tripod_mod_id: part_tripod.to_string(),
+        enabled_local_mod_ids: vec![part_sound.to_string(), part_missing_file.to_string()],
+        ..ModProfile::default()
+    };
+    initial_profile.enabled_local_mod_ids.sort();
+    write_profile(&profile_path, &initial_profile).expect("seed profile");
+
+    // Simulate pending keep_enabled_after_update markers from an earlier update.
+    let mut saved = state::load_state(&state_dir);
+    saved
+        .keep_enabled_after_update
+        .insert(part_tripod.to_string(), "1.0.0".to_string());
+    saved
+        .keep_enabled_after_update
+        .insert(part_sound.to_string(), "1.0.0".to_string());
+    state::save_state(&state_dir, &saved).expect("save state");
+
+    // Disable all pack parts at once.
+    let res = set_mods_enabled_in_dir(
+        &data_dir,
+        &state_dir,
+        &[
+            part_tripod.to_string(),
+            part_sound.to_string(),
+            part_missing_file.to_string(),
+        ],
+        false,
+        false,
+    )
+    .expect("disable pack parts");
+    match res {
+        ModActionResult::Ok { snapshot } => {
+            assert!(snapshot.mods.iter().all(|m| !m.enabled));
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // Every pack part — including the one missing on disk — is removed from profile.json.
+    let after_disable = read_profile(&profile_path).expect("read profile");
+    assert!(!after_disable.is_enabled(part_tripod));
+    assert!(!after_disable.is_enabled(part_sound));
+    assert!(!after_disable.is_enabled(part_missing_file));
+
+    // Reconcile must not re-enable any disabled pack part.
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false).expect("reconcile");
+    let after_reconcile = read_profile(&profile_path).expect("read profile after reconcile");
+    assert!(!after_reconcile.is_enabled(part_tripod));
+    assert!(!after_reconcile.is_enabled(part_sound));
+
+    // Also verify displacing an updated tripod mod clears its keep_enabled_after_update marker.
+    set_mod_enabled_in_dir(&data_dir, &state_dir, part_tripod, true, false)
+        .expect("re-enable pack tripod");
+    let mut saved = state::load_state(&state_dir);
+    saved
+        .keep_enabled_after_update
+        .insert(part_tripod.to_string(), "1.0.0".to_string());
+    state::save_state(&state_dir, &saved).expect("save marker");
+
+    set_mod_enabled_in_dir(&data_dir, &state_dir, other_tripod, true, false)
+        .expect("enable competing tripod");
+    reconcile_keep_enabled_in_dir(&data_dir, &state_dir, false)
+        .expect("reconcile after displacement");
+    let final_profile = read_profile(&profile_path).expect("read final profile");
+    assert!(final_profile.is_enabled(other_tripod));
+    assert!(!final_profile.is_enabled(part_tripod));
 }
 
 /// Linux: the compatdata folder is often a symlink (Steam Deck SD card). A link above the Wine

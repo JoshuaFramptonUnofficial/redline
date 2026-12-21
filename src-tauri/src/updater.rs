@@ -427,6 +427,15 @@ impl UpdaterRuntime {
     }
 }
 
+/// One dot-separated SemVer 2.0.0 prerelease identifier.
+///
+/// Numeric identifiers compare numerically and always sort below alphanumeric identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PrereleaseIdent {
+    Numeric(u128),
+    Alpha(String),
+}
+
 /// Parsed semver key for deterministic version ordering.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemverKey {
@@ -434,7 +443,7 @@ pub struct SemverKey {
     minor: u64,
     patch: u64,
     is_stable: bool,
-    prerelease: String,
+    prerelease: Vec<PrereleaseIdent>,
 }
 
 /// Parses `MAJOR.MINOR.PATCH` (with optional leading `v`, optional `-prerelease`,
@@ -464,12 +473,31 @@ pub fn parse_semver(raw: &str) -> Option<SemverKey> {
         return None;
     }
 
+    let prerelease = match pre {
+        Some(pre_str) => {
+            let mut idents = Vec::new();
+            for part in pre_str.split('.') {
+                if part.is_empty() {
+                    return None;
+                }
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    let num = part.parse::<u128>().ok()?;
+                    idents.push(PrereleaseIdent::Numeric(num));
+                } else {
+                    idents.push(PrereleaseIdent::Alpha(part.to_string()));
+                }
+            }
+            idents
+        }
+        None => Vec::new(),
+    };
+
     Some(SemverKey {
         major,
         minor,
         patch,
         is_stable: pre.is_none(),
-        prerelease: pre.unwrap_or_default().to_string(),
+        prerelease,
     })
 }
 
@@ -1225,6 +1253,57 @@ mod tests {
         assert!(!is_newer_version("1.0.0", "1.0.0-rc.1"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(!is_newer_version("0.1.0", "not-semver"));
+    }
+
+    #[test]
+    fn semver_prerelease_compares_numeric_identifiers_numerically_and_below_release() {
+        // Numeric identifiers compare numerically, not lexicographically.
+        assert!(is_newer_version("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(!is_newer_version("0.2.0-beta.10", "0.2.0-beta.2"));
+        assert!(is_newer_version("0.2.0-beta.9", "0.2.0-beta.10"));
+        assert!(is_newer_version("0.2.0-rc.2", "0.2.0-rc.11"));
+
+        // Any prerelease is strictly older than the matching stable release.
+        assert!(is_newer_version("0.2.0-beta.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-beta.10", "0.2.0"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-beta.1"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.99"));
+
+        // SemVer 2.0.0 precedence chain.
+        let ordered = [
+            "0.2.0-1",
+            "0.2.0-2",
+            "0.2.0-10",
+            "0.2.0-alpha",
+            "0.2.0-alpha.1",
+            "0.2.0-alpha.beta",
+            "0.2.0-beta",
+            "0.2.0-beta.2",
+            "0.2.0-beta.10",
+            "0.2.0-rc.1",
+            "0.2.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                is_newer_version(pair[0], pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                !is_newer_version(pair[1], pair[0]),
+                "expected {} not < {}",
+                pair[1],
+                pair[0]
+            );
+        }
+
+        // Empty prerelease segments are rejected.
+        assert!(parse_semver("0.2.0-").is_none());
+        assert!(parse_semver("0.2.0-.1").is_none());
+        assert!(parse_semver("0.2.0-beta..1").is_none());
+        assert!(parse_semver("0.2.0-beta.").is_none());
     }
 
     #[test]

@@ -89,6 +89,8 @@ struct SetupSnapshot {
     terms_version: u32,
     terms_accepted_version: u32,
     crash_reports: bool,
+    theme: String,
+    intent: Option<String>,
     game: GameStateSnapshot,
     known_builds: Vec<catalogue::GameBuild>,
 }
@@ -529,6 +531,8 @@ fn build_setup_snapshot(
         terms_version: state::CURRENT_TERMS_VERSION,
         terms_accepted_version: saved.terms_accepted_version,
         crash_reports: saved.crash_reports,
+        theme: mods::normalize_theme(&saved.theme),
+        intent: mods::normalize_intent(saved.intent.as_deref()),
         game: game_state,
         known_builds: builds,
     })
@@ -551,10 +555,50 @@ fn accept_terms(
     runtime: tauri::State<'_, SetupRuntime>,
 ) -> Result<SetupSnapshot, String> {
     let dir = state_dir(&app)?;
-    let mut saved = state::load_state(&dir);
-    saved.terms_accepted_version = state::CURRENT_TERMS_VERSION;
-    saved.crash_reports = crash_reports;
-    state::save_state(&dir, &saved)?;
+    {
+        let _write_guard = state::lock_state_writes();
+        let mut saved = state::load_state(&dir);
+        saved.terms_accepted_version = state::CURRENT_TERMS_VERSION;
+        saved.crash_reports = crash_reports;
+        state::save_state(&dir, &saved)?;
+    }
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Saves the interface colour theme (`"dark"` or `"light"`) atomically in `state.json`.
+#[tauri::command]
+fn set_theme(
+    theme: String,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    mods::validate_theme(&theme)?;
+    let dir = state_dir(&app)?;
+    {
+        let _write_guard = state::lock_state_writes();
+        let mut saved = state::load_state(&dir);
+        saved.theme = theme;
+        state::save_state(&dir, &saved)?;
+    }
+    build_setup_snapshot(&app, &runtime)
+}
+
+/// Saves the local-only walkthrough intent (`"playing"`, `"creating"`, `"research"`, or `None`).
+/// Never sent to the server.
+#[tauri::command]
+fn set_intent(
+    intent: Option<String>,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, SetupRuntime>,
+) -> Result<SetupSnapshot, String> {
+    mods::validate_intent(intent.as_deref())?;
+    let dir = state_dir(&app)?;
+    {
+        let _write_guard = state::lock_state_writes();
+        let mut saved = state::load_state(&dir);
+        saved.intent = intent;
+        state::save_state(&dir, &saved)?;
+    }
     build_setup_snapshot(&app, &runtime)
 }
 
@@ -1905,6 +1949,8 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         cache_auto_clean: saved.cache_auto_clean,
         video_in_app: saved.video_in_app,
         ui_scale: mods::normalize_ui_scale(&saved.ui_scale),
+        theme: mods::normalize_theme(&saved.theme),
+        intent: mods::normalize_intent(saved.intent.as_deref()),
     }
 }
 
@@ -1925,7 +1971,10 @@ fn set_launcher_settings(
 ) -> Result<mods::LauncherSettings, String> {
     mods::validate_start_page(&settings.start_page)?;
     mods::validate_ui_scale(&settings.ui_scale)?;
+    mods::validate_theme(&settings.theme)?;
+    mods::validate_intent(settings.intent.as_deref())?;
     let dir = state_dir(&app)?;
+    let _write_guard = state::lock_state_writes();
     let mut saved = state::load_state(&dir);
     saved.start_page = settings.start_page.clone();
     saved.glass_enabled = settings.glass_enabled;
@@ -1933,6 +1982,8 @@ fn set_launcher_settings(
     saved.cache_auto_clean = settings.cache_auto_clean;
     saved.video_in_app = settings.video_in_app;
     saved.ui_scale = settings.ui_scale.clone();
+    saved.theme = settings.theme.clone();
+    saved.intent = settings.intent.clone();
     state::save_state(&dir, &saved)?;
     Ok(settings)
 }
@@ -2860,6 +2911,8 @@ pub fn run() {
         set_favourite,
         get_setup_state,
         accept_terms,
+        set_theme,
+        set_intent,
         pick_game_folder,
         confirm_game_folder,
         detect_linux_layout,
@@ -2938,6 +2991,8 @@ pub fn run() {
         set_favourite,
         get_setup_state,
         accept_terms,
+        set_theme,
+        set_intent,
         pick_game_folder,
         confirm_game_folder,
         detect_linux_layout,

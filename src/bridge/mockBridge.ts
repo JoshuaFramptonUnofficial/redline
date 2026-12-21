@@ -24,7 +24,9 @@ import type {
   InstalledToolInfo,
   InstallModResult,
   InstallProgressEvent,
+  LauncherIntent,
   LauncherSettings,
+  LauncherTheme,
   LinuxBridge,
   LinuxLayout,
   LinuxLayoutStatus,
@@ -614,7 +616,20 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
   };
 }
 
-function createMockSetup(load: () => Promise<unknown>): SetupBridge {
+interface MockPrefsState {
+  theme: LauncherTheme;
+  intent: LauncherIntent | null;
+}
+
+function isLauncherTheme(value: unknown): value is LauncherTheme {
+  return value === "dark" || value === "light";
+}
+
+function isLauncherIntent(value: unknown): value is LauncherIntent | null {
+  return value === null || value === "playing" || value === "creating" || value === "research";
+}
+
+function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): SetupBridge {
   let termsAcceptedVersion = 0;
   let crashReports = false;
   let confirmed:
@@ -657,9 +672,11 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
 
   async function snapshot(): Promise<SetupSnapshot> {
     return {
-      termsVersion: 1,
+      termsVersion: 2,
       termsAcceptedVersion,
       crashReports,
+      theme: prefs.theme,
+      intent: prefs.intent,
       game: confirmed
         ? { status: "ready", ...confirmed }
         : { status: "unset", suggested },
@@ -670,8 +687,22 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
   return {
     state: snapshot,
     async acceptTerms(nextCrashReports: boolean): Promise<SetupSnapshot> {
-      termsAcceptedVersion = 1;
+      termsAcceptedVersion = 2;
       crashReports = nextCrashReports;
+      return snapshot();
+    },
+    async setTheme(nextTheme: LauncherTheme): Promise<SetupSnapshot> {
+      if (!isLauncherTheme(nextTheme)) {
+        throw new Error("Choose Dark or Light mode.");
+      }
+      prefs.theme = nextTheme;
+      return snapshot();
+    },
+    async setIntent(nextIntent: LauncherIntent | null): Promise<SetupSnapshot> {
+      if (!isLauncherIntent(nextIntent)) {
+        throw new Error("Choose a valid setup option.");
+      }
+      prefs.intent = nextIntent;
       return snapshot();
     },
     async pickGameFolder(): Promise<FolderPickResult> {
@@ -691,6 +722,8 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
     async resetFirstRun(): Promise<SetupSnapshot> {
       termsAcceptedVersion = 0;
       crashReports = false;
+      prefs.theme = "dark";
+      prefs.intent = null;
       confirmed = null;
       pending = null;
       return snapshot();
@@ -698,7 +731,7 @@ function createMockSetup(load: () => Promise<unknown>): SetupBridge {
   };
 }
 
-function createMockSettings(): SettingsBridge {
+function createMockSettings(prefs: MockPrefsState): SettingsBridge {
   let current: LauncherSettings = {
     startPage: "home",
     glassEnabled: true,
@@ -706,17 +739,29 @@ function createMockSettings(): SettingsBridge {
     crashReports: false,
     videoInApp: true,
     uiScale: "auto",
+    theme: prefs.theme,
+    intent: prefs.intent,
   };
   return {
     async get() {
-      return { ...current };
+      return { ...current, theme: prefs.theme, intent: prefs.intent };
     },
     async set(next) {
       // Like Rust: only auto or a listed percentage is saved.
       if (!isUiScaleSetting(next.uiScale)) {
         throw new Error("Choose Auto or one of the listed interface sizes.");
       }
-      current = { ...next };
+      const nextTheme = next.theme ?? prefs.theme;
+      if (!isLauncherTheme(nextTheme)) {
+        throw new Error("Choose Dark or Light mode.");
+      }
+      const nextIntent = next.intent === undefined ? prefs.intent : next.intent;
+      if (!isLauncherIntent(nextIntent)) {
+        throw new Error("Choose a valid setup option.");
+      }
+      prefs.theme = nextTheme;
+      prefs.intent = nextIntent;
+      current = { ...next, theme: nextTheme, intent: nextIntent };
       return { ...current };
     },
   };
@@ -1544,7 +1589,8 @@ export function createMockBridge(
     winePrefixPicks?: WinePrefixPickResult[];
   },
 ): Bridge {
-  const settings = createMockSettings();
+  const prefs: MockPrefsState = { theme: "dark", intent: null };
+  const settings = createMockSettings(prefs);
   const { reports, support } = createMockReportsAndSupport({
     seedReports: options?.seedReports,
     seedQueuedReports: options?.seedQueuedReports,
@@ -1581,7 +1627,7 @@ export function createMockBridge(
 
   return {
     kind: "mock",
-    setup: createMockSetup(load),
+    setup: createMockSetup(load, prefs),
     linux: createMockLinux(
       options?.platform ?? "windows",
       options?.linuxStatus ?? "found",

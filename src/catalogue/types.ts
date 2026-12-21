@@ -91,6 +91,8 @@ export interface CatalogueListing {
    * links, availability and dependency checks still work on it.
    */
   packOnly?: boolean;
+  /** True when the creator marked this listing as in testing. Omitted when false. */
+  testing?: boolean;
   /** Optional required/recommended listing dependencies (empty/omitted when none). */
   dependencies?: CatalogueDependency[];
   /** Always empty for now; its items are not defined yet. */

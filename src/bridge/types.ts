@@ -44,11 +44,16 @@ export type GameState =
   | { status: "missing"; folderDisplay: string }
   | ({ status: "ready" } & GameFolderValid);
 
+export type LauncherTheme = "dark" | "light";
+export type LauncherIntent = "playing" | "creating" | "research";
+
 /** Everything the interface needs to decide between First Run and the main window. */
 export interface SetupSnapshot {
   termsVersion: number;
   termsAcceptedVersion: number;
   crashReports: boolean;
+  theme?: LauncherTheme;
+  intent?: LauncherIntent | null;
   game: GameState;
   /** Known game builds from the verified signed catalogue, newest first. */
   knownBuilds: GameBuild[];
@@ -64,6 +69,8 @@ export type FolderPickResult =
 export interface SetupBridge {
   state(): Promise<SetupSnapshot>;
   acceptTerms(crashReports: boolean): Promise<SetupSnapshot>;
+  setTheme(theme: LauncherTheme): Promise<SetupSnapshot>;
+  setIntent(intent: LauncherIntent | null): Promise<SetupSnapshot>;
   pickGameFolder(): Promise<FolderPickResult>;
   confirmGameFolder(manualBuild: number | null): Promise<SetupSnapshot>;
   recheckGame(): Promise<SetupSnapshot>;
@@ -797,6 +804,10 @@ export interface LauncherSettings {
    * 90, 100, 110, 125, 150, 175, 200. A settings file without it reads as auto.
    */
   uiScale: UiScaleSetting;
+  /** Interface colour theme (`"dark"` or `"light"`). Defaults to `"dark"`. */
+  theme?: LauncherTheme;
+  /** Local-only walkthrough answer (`"playing"`, `"creating"`, `"research"`, or `null`). */
+  intent?: LauncherIntent | null;
 }
 
 export interface SettingsBridge {

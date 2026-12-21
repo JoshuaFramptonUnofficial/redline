@@ -387,10 +387,52 @@ pub struct LauncherSettings {
     /// Interface size: `auto` or one of `UI_SCALE_CHOICES` as text. Absent means auto.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: String,
+    /// Interface colour theme: `"dark"` or `"light"`. Absent means `"dark"`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Local-only walkthrough answer: `"playing"`, `"creating"`, `"research"`, or `None`.
+    #[serde(default)]
+    pub intent: Option<String>,
 }
 
 fn default_ui_scale() -> String {
     "auto".to_string()
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+/// Turns a saved theme into a valid choice (`"dark"` or `"light"`).
+pub fn normalize_theme(value: &str) -> String {
+    match value {
+        "dark" | "light" => value.to_string(),
+        _ => default_theme(),
+    }
+}
+
+/// Refuses a theme other than `"dark"` or `"light"`.
+pub fn validate_theme(value: &str) -> Result<(), String> {
+    match value {
+        "dark" | "light" => Ok(()),
+        _ => Err("Choose Dark or Light mode.".to_string()),
+    }
+}
+
+/// Turns a saved intent into a valid choice (`"playing"`, `"creating"`, `"research"`), or `None`.
+pub fn normalize_intent(value: Option<&str>) -> Option<String> {
+    match value {
+        Some("playing" | "creating" | "research") => value.map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Refuses an intent other than `None`, `"playing"`, `"creating"`, or `"research"`.
+pub fn validate_intent(value: Option<&str>) -> Result<(), String> {
+    match value {
+        None | Some("playing" | "creating" | "research") => Ok(()),
+        Some(_) => Err("Choose a valid setup option.".to_string()),
+    }
 }
 
 /// The fixed interface sizes in Settings, in percent. `auto` is the other choice.
@@ -572,6 +614,7 @@ pub fn reconcile_keep_enabled_in_dir(
         return Ok(());
     }
 
+    let _state_guard = state::lock_state_writes();
     let mut saved = state::load_state(state_dir);
     if saved.keep_enabled_after_update.is_empty() {
         return Ok(());
@@ -615,10 +658,42 @@ pub fn reconcile_keep_enabled_in_dir(
     Ok(())
 }
 
+/// Returns every mod id currently enabled in any slot of `profile`.
+fn enabled_ids_in_profile(profile: &profile::ModProfile) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if !profile.enabled_tripod_mod_id.is_empty() {
+        ids.insert(profile.enabled_tripod_mod_id.clone());
+    }
+    ids.extend(profile.enabled_creature_mod_ids.iter().cloned());
+    ids.extend(profile.enabled_content_mod_ids.iter().cloned());
+    ids.extend(profile.enabled_local_mod_ids.iter().cloned());
+    ids
+}
+
+/// Clears `keep_enabled_after_update` markers for `cleared_ids` under the state write lock
+/// so background hashing or reconciliation can never resurrect them.
+fn clear_keep_enabled_markers<'a>(
+    state_dir: &Path,
+    cleared_ids: impl IntoIterator<Item = &'a str>,
+) -> LauncherState {
+    let _state_guard = state::lock_state_writes();
+    let mut saved = state::load_state(state_dir);
+    let mut state_changed = false;
+    for mod_id in cleared_ids {
+        if saved.keep_enabled_after_update.remove(mod_id).is_some() {
+            state_changed = true;
+        }
+    }
+    if state_changed {
+        let _ = state::save_state(state_dir, &saved);
+    }
+    saved
+}
+
 /// Toggles an installed mod on or off in `WotWMods\profile.json`.
 ///
-/// Explicitly turning a mod off clears any pending `keep_enabled_after_update`
-/// restore marker so Redline never fights the player's own choice.
+/// Explicitly turning a mod off (or displacing another mod in an exclusive slot) clears any
+/// pending `keep_enabled_after_update` restore marker so Redline never fights the player's choice.
 pub fn set_mod_enabled_in_dir(
     data_dir: &Path,
     state_dir: &Path,
@@ -629,7 +704,7 @@ pub fn set_mod_enabled_in_dir(
     if !is_valid_mod_id(mod_id) {
         return Err("Invalid mod id.".to_string());
     }
-    let mut saved = state::load_state(state_dir);
+    let saved = state::load_state(state_dir);
     if game_running {
         let snapshot = build_installed_snapshot(data_dir, &saved, true)?;
         return Ok(ModActionResult::GameRunning { snapshot });
@@ -655,21 +730,36 @@ pub fn set_mod_enabled_in_dir(
         }
     };
 
+    let before_enabled = enabled_ids_in_profile(&profile);
     apply_set_enabled(&mut profile, target, enabled, &manifests);
     if let Err(reason) = write_profile(&profile_path, &profile) {
         let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
         return Ok(ModActionResult::Error { reason, snapshot });
     }
 
-    if !enabled && saved.keep_enabled_after_update.remove(mod_id).is_some() {
-        let _ = state::save_state(state_dir, &saved);
+    let mut markers_to_clear: Vec<String> = before_enabled
+        .into_iter()
+        .filter(|id| !profile.is_enabled(id))
+        .collect();
+    if !enabled {
+        markers_to_clear.push(mod_id.to_string());
     }
+    let updated_state = if markers_to_clear.is_empty() {
+        saved
+    } else {
+        clear_keep_enabled_markers(state_dir, markers_to_clear.iter().map(String::as_str))
+    };
 
-    let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+    let snapshot = build_installed_snapshot(data_dir, &updated_state, false)?;
     Ok(ModActionResult::Ok { snapshot })
 }
 
 /// Toggles multiple installed mods on or off in a single atomic `profile.json` write.
+///
+/// When disabling (`enabled == false`), every requested mod ID is removed from every slot in
+/// `profile.json` even if its archive is no longer on disk, and all pending
+/// `keep_enabled_after_update` markers for disabled or displaced mods are cleared under the
+/// state write lock so disabled pack parts stay off.
 pub fn set_mods_enabled_in_dir(
     data_dir: &Path,
     state_dir: &Path,
@@ -682,7 +772,7 @@ pub fn set_mods_enabled_in_dir(
             return Err("Invalid mod id.".to_string());
         }
     }
-    let mut saved = state::load_state(state_dir);
+    let saved = state::load_state(state_dir);
     if mod_ids.is_empty() {
         let snapshot = build_installed_snapshot(data_dir, &saved, game_running)?;
         return Ok(ModActionResult::Ok { snapshot });
@@ -705,32 +795,45 @@ pub fn set_mods_enabled_in_dir(
         }
     };
 
+    let before_profile = profile.clone();
+    let before_enabled = enabled_ids_in_profile(&profile);
     let mut any_applied = false;
     for mod_id in mod_ids {
-        if let Some(target) = manifests.iter().find(|m| m.id == *mod_id) {
-            apply_set_enabled(&mut profile, target, enabled, &manifests);
-            any_applied = true;
+        if enabled {
+            if let Some(target) = manifests.iter().find(|m| m.id == *mod_id) {
+                apply_set_enabled(&mut profile, target, true, &manifests);
+                any_applied = true;
+            }
+        } else {
+            let was_enabled = profile.is_enabled(mod_id);
+            apply_disable_id(&mut profile, mod_id);
+            if was_enabled || manifests.iter().any(|m| m.id == *mod_id) {
+                any_applied = true;
+            }
         }
     }
 
-    if any_applied && let Err(reason) = write_profile(&profile_path, &profile) {
+    if (any_applied || profile != before_profile)
+        && let Err(reason) = write_profile(&profile_path, &profile)
+    {
         let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
         return Ok(ModActionResult::Error { reason, snapshot });
     }
 
+    let mut markers_to_clear: Vec<String> = before_enabled
+        .into_iter()
+        .filter(|id| !profile.is_enabled(id))
+        .collect();
     if !enabled {
-        let mut state_changed = false;
-        for mod_id in mod_ids {
-            if saved.keep_enabled_after_update.remove(mod_id).is_some() {
-                state_changed = true;
-            }
-        }
-        if state_changed {
-            let _ = state::save_state(state_dir, &saved);
-        }
+        markers_to_clear.extend(mod_ids.iter().cloned());
     }
+    let updated_state = if markers_to_clear.is_empty() {
+        saved
+    } else {
+        clear_keep_enabled_markers(state_dir, markers_to_clear.iter().map(String::as_str))
+    };
 
-    let snapshot = build_installed_snapshot(data_dir, &saved, false)?;
+    let snapshot = build_installed_snapshot(data_dir, &updated_state, false)?;
     Ok(ModActionResult::Ok { snapshot })
 }
 

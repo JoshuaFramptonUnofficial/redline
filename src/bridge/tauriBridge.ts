@@ -257,6 +257,8 @@ export const tauriBridge: Bridge = {
     state: () => invoke<SetupSnapshot>("get_setup_state"),
     acceptTerms: (crashReports) =>
       invoke<SetupSnapshot>("accept_terms", { crashReports }),
+    setTheme: (theme) => invoke<SetupSnapshot>("set_theme", { theme }),
+    setIntent: (intent) => invoke<SetupSnapshot>("set_intent", { intent }),
     pickGameFolder: () => invoke<FolderPickResult>("pick_game_folder"),
     confirmGameFolder: (manualBuild) =>
       invoke<SetupSnapshot>("confirm_game_folder", { manualBuild }),

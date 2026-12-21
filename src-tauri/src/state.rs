@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 /// The version of the terms text bundled in this launcher.
-pub const CURRENT_TERMS_VERSION: u32 = 1;
+pub const CURRENT_TERMS_VERSION: u32 = 2;
 
 /// Name of the JSON file inside Redline's local config directory.
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -50,6 +50,10 @@ fn default_ui_scale() -> String {
 
 fn default_start_page() -> String {
     "home".to_string()
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
 }
 
 /// Fingerprint of an installed `.wotwmod` file that Windows Defender checked clean on this PC.
@@ -173,6 +177,14 @@ pub struct LauncherState {
     /// `mods::UI_SCALE_CHOICES`. A state file that never held the field reads as auto.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: String,
+    /// Interface colour theme: `"dark"` or `"light"`. A state file that never held the field
+    /// reads as `"dark"`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Local-only walkthrough answer (`"playing"`, `"creating"`, or `"research"`). Never sent
+    /// to the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     #[serde(default)]
     pub previous_mod_hashes: BTreeMap<String, String>,
     #[serde(default)]
@@ -215,6 +227,8 @@ impl Default for LauncherState {
             cache_auto_clean: false,
             video_in_app: true,
             ui_scale: default_ui_scale(),
+            theme: default_theme(),
+            intent: None,
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -461,6 +475,8 @@ mod tests {
             cache_auto_clean: true,
             video_in_app: true,
             ui_scale: "125".to_string(),
+            theme: "light".to_string(),
+            intent: Some("creating".to_string()),
             previous_mod_hashes: BTreeMap::new(),
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
@@ -512,6 +528,29 @@ mod tests {
         let chosen = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "uiScale": "150" }"#;
         fs::write(dir.path().join(STATE_FILE_NAME), chosen).expect("write state");
         assert_eq!(load_state(dir.path()).ui_scale, "150");
+    }
+
+    #[test]
+    fn theme_and_intent_default_for_old_state_files_and_round_trip() {
+        let dir = TempDir::new("theme-intent");
+        let old_json = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 1, "gameFolder": "C:\\Games\\Red Horizon" }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+        let loaded = load_state(dir.path());
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.intent, None);
+        assert_eq!(loaded.terms_accepted_version, 1);
+        assert_eq!(loaded.game_folder.as_deref(), Some(r"C:\Games\Red Horizon"));
+        assert!(loaded.terms_accepted_version < CURRENT_TERMS_VERSION);
+
+        let updated = LauncherState {
+            theme: "light".to_string(),
+            intent: Some("research".to_string()),
+            ..loaded
+        };
+        save_state(dir.path(), &updated).expect("save updated state");
+        let reloaded = load_state(dir.path());
+        assert_eq!(reloaded.theme, "light");
+        assert_eq!(reloaded.intent.as_deref(), Some("research"));
     }
 
     #[test]
