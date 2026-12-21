@@ -67,7 +67,9 @@ use super::remove_mod_in_dir;
 use super::remove_mods_in_dir;
 use super::scanner::ModManifest;
 use super::scanner::collect_duplicate_ids;
+#[cfg(windows)]
 use super::scanner::ensure_not_reparse_point;
+#[cfg(windows)]
 use super::scanner::is_reparse_point;
 use super::scanner::mods_dir_for;
 use super::scanner::profile_path_for;

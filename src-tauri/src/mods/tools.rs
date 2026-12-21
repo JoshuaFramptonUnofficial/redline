@@ -659,7 +659,7 @@ pub fn open_installed_tool(tools_root: &Path, record: &InstalledToolRecord) -> R
     }
     #[cfg(not(windows))]
     {
-        let _ = (target, parent);
+        let _ = (&target, parent);
         Err(TOOLS_WINDOWS_ONLY_MESSAGE.to_string())
     }
 }
