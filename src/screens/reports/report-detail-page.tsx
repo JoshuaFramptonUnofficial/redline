@@ -266,8 +266,15 @@ export function ReportDetailPage({
   const versionLabel = resolveReportVersionLabel(report);
   const enlargedPreview = enlargedImage ? previews[enlargedImage.id] : null;
   const hasSteps = report.steps.trim().length > 0;
-  const hasCreatorReply =
-    report.creatorReply !== null && report.creatorReply.trim().length > 0;
+  const isAdminReport =
+    report.subject === "launcher" || report.subject === "suggestion";
+  const replyText = isAdminReport
+    ? (report.adminReply ?? report.creatorReply)
+    : report.creatorReply;
+  const replyAt = isAdminReport
+    ? (report.adminReplyAt ?? report.creatorReplyAt)
+    : report.creatorReplyAt;
+  const hasCreatorReply = replyText !== null && replyText.trim().length > 0;
 
   return (
     <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3 pb-16">
@@ -499,18 +506,16 @@ export function ReportDetailPage({
         <section className="flex flex-col gap-4 rounded-2xl border border-line bg-card p-6">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <SectionTitle>
-              {report.subject === "launcher" || report.subject === "suggestion"
-                ? "Admin reply"
-                : "Creator reply"}
+              {isAdminReport ? "Admin reply" : "Creator reply"}
             </SectionTitle>
-            {report.creatorReplyAt && (
+            {replyAt && (
               <span className="numeral text-small text-second">
-                {formatShortDate(report.creatorReplyAt)}
+                {formatShortDate(replyAt)}
               </span>
             )}
           </div>
           <p className="max-w-[720px] text-body whitespace-pre-wrap break-words text-text">
-            {report.creatorReply}
+            {replyText}
           </p>
         </section>
       )}

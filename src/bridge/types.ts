@@ -474,6 +474,8 @@ export interface BugReport {
   notWorkingOnBuild: boolean;
   creatorReply: string | null;
   creatorReplyAt: string | null;
+  adminReply?: string | null;
+  adminReplyAt?: string | null;
   meTooCount: number;
   createdAt: string;
   updatedAt: string;

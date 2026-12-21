@@ -358,6 +358,10 @@ pub struct BugReport {
     #[serde(default)]
     pub creator_reply_at: Option<String>,
     #[serde(default)]
+    pub admin_reply: Option<String>,
+    #[serde(default)]
+    pub admin_reply_at: Option<String>,
+    #[serde(default)]
     pub me_too_count: u64,
     pub created_at: String,
     pub updated_at: String,
@@ -890,6 +894,8 @@ pub async fn submit_bug_report_with_outbox(
                     not_working_on_build: input.not_working_on_build,
                     creator_reply: None,
                     creator_reply_at: None,
+                    admin_reply: None,
+                    admin_reply_at: None,
                     me_too_count: 0,
                     created_at: created_at.clone(),
                     updated_at: created_at.clone(),

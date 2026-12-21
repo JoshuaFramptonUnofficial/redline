@@ -573,6 +573,8 @@ async fn deliver_report(
                     not_working_on_build: item.not_working_on_build,
                     creator_reply: None,
                     creator_reply_at: None,
+                    admin_reply: None,
+                    admin_reply_at: None,
                     me_too_count: 0,
                     created_at: created_at.clone(),
                     updated_at: created_at,

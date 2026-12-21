@@ -183,12 +183,13 @@ export function ReportsBoardPage({
     const subjectTitle = resolveReportSubjectTitle(report, listings);
     const versionLabel = resolveReportVersionLabel(report);
     const subLabel = formatReportCardSubLabel(report);
-    const hasCreatorReply =
-      report.creatorReply !== null && report.creatorReply.trim().length > 0;
-    const replyLabel =
-      report.subject === "launcher" || report.subject === "suggestion"
-        ? "Admin replied"
-        : "Creator replied";
+    const isAdminReport =
+      report.subject === "launcher" || report.subject === "suggestion";
+    const replyText = isAdminReport
+      ? (report.adminReply ?? report.creatorReply)
+      : report.creatorReply;
+    const hasCreatorReply = replyText !== null && replyText.trim().length > 0;
+    const replyLabel = isAdminReport ? "Admin replied" : "Creator replied";
 
     return (
       <button
