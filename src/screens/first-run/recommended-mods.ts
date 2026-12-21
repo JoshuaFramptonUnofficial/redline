@@ -28,7 +28,7 @@ const RECOMMENDED_SPECS: readonly RecommendedModSpec[] = [
   {
     key: "birds-eye-view",
     fallbackTitle: "Bird's Eye View",
-    fallbackTagline: "Free overhead camera perspective across the map.",
+    fallbackTagline: "Enhance your modding experience with custom ReShade styles for each era.",
     matches: (listing) =>
       listing.id === "kybercrow.birds-eye-view" ||
       listing.title.toLowerCase().includes("bird's eye view"),
