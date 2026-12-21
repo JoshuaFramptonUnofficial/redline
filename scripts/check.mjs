@@ -1,7 +1,7 @@
 // Runs every check of the client in order and stops at the first that fails:
 // the interface's type-check, lint and tests, then the Rust format, lint and tests.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,9 @@ const steps = [
   ["Interface: type-check", fromPackage("typescript", "tsc", []), root],
   ["Interface: lint", fromPackage("eslint", "eslint", ["."]), root],
   ["Interface: tests", fromPackage("vitest", "vitest", ["run"]), root],
+  ...(existsSync(join(root, "dist"))
+    ? []
+    : [["Interface: build (missing dist for release lint)", fromPackage("vite", "vite", ["build"]), root]]),
   ["Rust: format", { command: findCargo(), args: ["fmt", "--check"] }, tauri],
   ["Rust: lint", { command: findCargo(), args: ["clippy", "--all-targets", "--", "-D", "warnings"] }, tauri],
   // A release build is compiled without the developer flag, so the paths only it has
