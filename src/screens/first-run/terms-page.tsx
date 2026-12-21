@@ -1,9 +1,10 @@
 import { useState } from "react";
+import { ExternalLink } from "lucide-react";
 import { Button, TickBox } from "@/parts/controls";
 import { Wordmark } from "@/parts/frame";
 import {
   CRASH_REPORT_FIELDS,
-  FULL_TERMS_ADDRESS,
+  LEGAL_NOTICE_LINKS,
   TERMS_SECTIONS,
 } from "./terms-content";
 
@@ -41,9 +42,20 @@ export function TermsPage({
             <p className="text-body text-text">{section.body}</p>
           </div>
         ))}
-        <p className="border-t border-line pt-3 text-small text-second">
-          Full terms: {FULL_TERMS_ADDRESS}
-        </p>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line pt-3">
+          {LEGAL_NOTICE_LINKS.map((link) => (
+            <a
+              key={link.href}
+              href={link.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-small text-second underline-offset-4 transition-colors duration-(--time-state) hover:text-text hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{link.label}</span>
+              <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+            </a>
+          ))}
+        </div>
       </div>
 
       <div className="flex flex-col gap-3">

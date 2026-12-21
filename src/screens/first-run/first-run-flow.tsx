@@ -1,22 +1,30 @@
 import { useState } from "react";
 import type {
   FolderPickResult,
+  LauncherIntent,
+  LauncherTheme,
   LinuxLayout,
   SetupSnapshot,
   WinePrefixPickResult,
 } from "@/bridge/types";
+import type { CatalogueListing } from "@/catalogue/types";
 import { SetupFrame } from "@/parts/frame";
 import { DonePage } from "./done-page";
 import { GameFolderPage } from "./game-folder-page";
+import { PreferencesPage } from "./preferences-page";
 import { TermsPage } from "./terms-page";
 
 export interface FirstRunFlowProps {
   snapshot: SetupSnapshot;
   mode?: "first-run" | "change-folder";
+  listings?: readonly CatalogueListing[];
+  initialTheme?: LauncherTheme;
   onAcceptTerms: (crashReports: boolean) => Promise<SetupSnapshot>;
   onPickFolder: () => Promise<FolderPickResult>;
   onConfirmFolder: (manualBuild: number | null) => Promise<SetupSnapshot>;
-  onComplete: (snapshot: SetupSnapshot) => void;
+  onSetTheme?: (theme: LauncherTheme) => Promise<SetupSnapshot>;
+  onSetIntent?: (intent: LauncherIntent | null) => Promise<SetupSnapshot>;
+  onComplete: (snapshot: SetupSnapshot, openModId?: string) => void;
   onCancelChange?: () => void;
   /** Linux only: looking for the game and its Wine prefix. */
   linux?: {
@@ -25,7 +33,7 @@ export interface FirstRunFlowProps {
   };
 }
 
-type Step = "terms" | "folder" | "done";
+type Step = "terms" | "folder" | "preferences" | "done";
 
 function initialStepFor(
   snapshot: SetupSnapshot,
@@ -40,14 +48,21 @@ function initialStepFor(
 export function FirstRunFlow({
   snapshot,
   mode = "first-run",
+  listings = [],
+  initialTheme,
   onAcceptTerms,
   onPickFolder,
   onConfirmFolder,
+  onSetTheme,
+  onSetIntent,
   onComplete,
   onCancelChange,
   linux,
 }: FirstRunFlowProps) {
   const [current, setCurrent] = useState<SetupSnapshot>(snapshot);
+  const [theme, setTheme] = useState<LauncherTheme>(
+    initialTheme ?? snapshot.theme ?? "dark",
+  );
   const [step, setStep] = useState<Step>(() => initialStepFor(snapshot, mode));
   const [termsBusy, setTermsBusy] = useState(false);
   const [termsError, setTermsError] = useState<string | null>(null);
@@ -58,8 +73,11 @@ export function FirstRunFlow({
     try {
       const updated = await onAcceptTerms(crashReports);
       setCurrent(updated);
+      if (updated.theme === "dark" || updated.theme === "light") {
+        setTheme(updated.theme);
+      }
       if (updated.game.status === "ready") {
-        onComplete(updated);
+        setStep("preferences");
       } else {
         setStep("folder");
       }
@@ -79,8 +97,30 @@ export function FirstRunFlow({
     if (mode === "change-folder") {
       onComplete(updated);
     } else {
-      setStep("done");
+      setStep("preferences");
     }
+  }
+
+  async function handleChangeTheme(nextTheme: LauncherTheme) {
+    setTheme(nextTheme);
+    document.documentElement.dataset.theme = nextTheme;
+    if (onSetTheme) {
+      const updated = await onSetTheme(nextTheme);
+      setCurrent(updated);
+      if (updated.theme === "dark" || updated.theme === "light") {
+        setTheme(updated.theme);
+      }
+    }
+  }
+
+  async function handleSaveIntent(intent: LauncherIntent | null) {
+    if (onSetIntent) {
+      const updated = await onSetIntent(intent);
+      setCurrent(updated);
+    } else {
+      setCurrent((prev) => ({ ...prev, intent }));
+    }
+    setStep("done");
   }
 
   return (
@@ -102,12 +142,21 @@ export function FirstRunFlow({
           onBack={mode === "change-folder" ? onCancelChange : undefined}
           linux={linux}
         />
+      ) : step === "preferences" ? (
+        <PreferencesPage
+          initialIntent={current.intent ?? null}
+          theme={theme}
+          onChangeTheme={handleChangeTheme}
+          onContinue={handleSaveIntent}
+        />
       ) : current.game.status === "ready" ? (
         <DonePage
           game={current.game}
           knownBuilds={current.knownBuilds}
           crashReports={current.crashReports}
+          listings={listings}
           onFinish={() => onComplete(current)}
+          onOpenMod={(modId) => onComplete(current, modId)}
         />
       ) : null}
     </SetupFrame>

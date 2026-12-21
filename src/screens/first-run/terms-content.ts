@@ -4,7 +4,19 @@ export interface TermsSection {
   readonly body: string;
 }
 
+export interface LegalLink {
+  readonly label: string;
+  readonly href: string;
+}
+
 export const FULL_TERMS_ADDRESS = "wotwmods.download/terms";
+
+export const LEGAL_NOTICE_LINKS: readonly LegalLink[] = [
+  { label: "Terms of use", href: "https://wotwmods.download/terms/" },
+  { label: "Privacy policy", href: "https://wotwmods.download/privacy/" },
+  { label: "Creator terms", href: "https://wotwmods.download/creators/terms/" },
+  { label: "Copyright & DMCA", href: "https://wotwmods.download/dmca/" },
+];
 
 export const CRASH_REPORT_FIELDS =
   "launcher version, game build, error and stack";
@@ -13,17 +25,17 @@ export const TERMS_SECTIONS: readonly TermsSection[] = [
   {
     id: "writes",
     heading: "What Redline writes",
-    body: "Saves its settings in %APPDATA%\\Redline, puts installed .wotwmod files in the game's Mods folder, and edits WotWMods\\profile.json when you switch mods on or off. Never modifies the game's own files.",
+    body: "Saves its settings in %APPDATA%\\Redline, puts installed .wotwmod files in the game's Mods folder, and edits WotWMods\\profile.json when you switch mods on or off. Game-folder overlays write only the files they declare; Redline never modifies the game's own files.",
   },
   {
     id: "mods-and-tools",
-    heading: "Mods and tools",
-    body: "Mods are made by players and are not promised safe, working or lawful. A tool is a program made by players and is used at your own risk. A Defender scan finds known malware only and is not a promise that a mod is safe.",
+    heading: "Mods, overlays and tools",
+    body: "Mods, overlays and tools are made by players and are not promised safe, working or lawful. Tools and overlays are programs or game-folder add-ons used at your own risk. A Defender scan finds known malware only and is not a promise that a file is safe.",
   },
   {
     id: "network",
-    heading: "What leaves this PC",
-    body: "Fetches the signed mods list and downloads mods you choose. Bug reports and support messages are sent only when you submit them.",
+    heading: "What leaves this PC & privacy",
+    body: "Fetches the signed mods list and downloads files you choose. Bug reports and support messages are sent only when you submit them, using Cloudflare Turnstile to stop spam.",
   },
   {
     id: "younger-players",

@@ -2742,16 +2742,33 @@ export default function App() {
         key={`first-run-${snapshot.termsAcceptedVersion}-${snapshot.game.status}`}
         snapshot={snapshot}
         mode="first-run"
+        listings={allListings}
+        initialTheme={activeTheme}
         onAcceptTerms={(crashReports) => bridge.setup.acceptTerms(crashReports)}
         onPickFolder={() => bridge.setup.pickGameFolder()}
         onConfirmFolder={(manualBuild) => bridge.setup.confirmGameFolder(manualBuild)}
+        onSetTheme={async (theme) => {
+          document.documentElement.dataset.theme = theme;
+          setSettings((prev) => ({ ...prev, theme }));
+          return bridge.setup.setTheme(theme);
+        }}
+        onSetIntent={(intent) => bridge.setup.setIntent(intent)}
         linux={LINUX_FIRST_RUN}
-        onComplete={(updated) => {
+        onComplete={(updated, openModId) => {
           setSnapshot(updated);
+          if (updated.theme === "dark" || updated.theme === "light") {
+            document.documentElement.dataset.theme = updated.theme;
+            setSettings((prev) => ({ ...prev, theme: updated.theme }));
+          }
           setChangingFolder(false);
-          setOpenListingId(null);
           setOpenNewsId(null);
-          setActivePage("home");
+          if (openModId) {
+            setActivePage("browse");
+            setOpenListingId(openModId);
+          } else {
+            setOpenListingId(null);
+            setActivePage("home");
+          }
           void refreshMods();
         }}
       />
