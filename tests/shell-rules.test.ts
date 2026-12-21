@@ -99,6 +99,7 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
       "style-src": ["'self'", "'unsafe-inline'"],
       "img-src": ["'self'", "asset:", "http://asset.localhost", "data:", "https://files.wotwmods.download"],
       "font-src": ["'self'", "data:"],
+      "media-src": ["'self'", "blob:"],
       "object-src": ["'none'"],
       "base-uri": ["'self'"],
       "form-action": ["'self'"],
@@ -118,7 +119,19 @@ describe("the shell rules (FIRST-BUILD-SPEC F13)", () => {
     for (const policy of [csp, devCsp]) {
       expect(policy.endsWith("frame-src https://www.youtube-nocookie.com https://wotwmods.download")).toBe(true);
       expect(policy).not.toContain("frame-src 'none'");
-      expect(policy).not.toMatch(/child-src|worker-src|media-src/);
+      expect(policy).not.toMatch(/child-src|worker-src/);
+    }
+  });
+
+  it("allow media only from self and blob URLs, never remote hosts or data URIs", () => {
+    const { csp, devCsp } = tauri.app.security;
+    for (const policy of [csp, devCsp]) {
+      const directives = parseCsp(policy);
+      expect(directives["media-src"]).toEqual(["'self'", "blob:"]);
+      expect(directives["media-src"]).not.toContain("data:");
+      for (const source of directives["media-src"]) {
+        expect(source).not.toMatch(/^https?:/i);
+      }
     }
   });
 

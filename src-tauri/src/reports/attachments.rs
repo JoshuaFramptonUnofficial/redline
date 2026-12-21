@@ -28,6 +28,9 @@ pub const MAX_REPORT_CLIPS: usize = 1;
 /// Maximum size of a single image attachment (5 MiB).
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
+/// Maximum size of a clip poster thumbnail (1 MiB).
+pub const MAX_POSTER_BYTES: usize = 1024 * 1024;
+
 /// Maximum size of a single clip attachment (15 MiB).
 pub const MAX_CLIP_BYTES: usize = 15 * 1024 * 1024;
 
@@ -179,6 +182,11 @@ pub fn detect_clip_format(bytes: &[u8]) -> Option<ClipFormat> {
 /// under the locked F13 Content Security Policy.
 pub fn encode_data_url(content_type: &str, bytes: &[u8]) -> String {
     format!("data:{content_type};base64,{}", BASE64.encode(bytes))
+}
+
+/// Encodes validated binary bytes as standard base64 for Tauri IPC transfer.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
 }
 
 /// Sanitizes an untrusted filename to a safe single-segment ASCII name with

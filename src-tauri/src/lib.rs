@@ -1781,6 +1781,25 @@ async fn get_report_attachment_preview(
     reports::api::fetch_attachment_preview(&api_base, policy, &attachment_id).await
 }
 
+/// Fetches a sanitized clip's poster thumbnail via Rust, validates magic bytes + 1 MiB
+/// limit, and returns a `data:` URI so posters render safely under the locked F13 CSP.
+#[tauri::command]
+async fn load_report_attachment_poster(
+    attachment_id: String,
+) -> Option<reports::AttachmentPreviewResult> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::api::fetch_attachment_poster(&api_base, policy, &attachment_id).await
+}
+
+/// Fetches a sanitized public clip via Rust (`<= 15 MiB`, strict host policy, no
+/// redirects, verified `video/mp4`/`video/webm` header + magic bytes) for safe
+/// click-to-play `blob:` playback inside the WebView.
+#[tauri::command]
+async fn load_report_clip(attachment_id: String) -> Option<reports::ClipMediaPayload> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    reports::api::fetch_sanitized_clip(&api_base, policy, &attachment_id).await
+}
+
 /// Downloads a public attachment (<= 15 MiB) and opens a native Save As dialog
 /// modal to the window so no local path ever crosses the WebView boundary (F13).
 #[tauri::command]
@@ -2950,6 +2969,8 @@ pub fn run() {
         me_too_report,
         flag_report,
         get_report_attachment_preview,
+        load_report_attachment_poster,
+        load_report_clip,
         save_report_attachment,
         flush_queued_submissions,
         cancel_queued_submission,
@@ -3029,6 +3050,8 @@ pub fn run() {
         me_too_report,
         flag_report,
         get_report_attachment_preview,
+        load_report_attachment_poster,
+        load_report_clip,
         save_report_attachment,
         flush_queued_submissions,
         cancel_queued_submission,

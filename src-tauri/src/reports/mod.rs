@@ -324,6 +324,10 @@ pub struct PublicReportAttachment {
     pub content_type: String,
     pub size_bytes: u64,
     pub url: String,
+    #[serde(default)]
+    pub sanitized: bool,
+    #[serde(default)]
+    pub poster_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,6 +543,13 @@ pub enum FlagReportResult {
 pub struct AttachmentPreviewResult {
     pub content_type: String,
     pub data_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipMediaPayload {
+    pub mime_type: String,
+    pub base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

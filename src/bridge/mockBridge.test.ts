@@ -403,6 +403,18 @@ describe("createMockBridge", () => {
       expect(saved.outcome).toBe("saved");
     }
 
+    const firstClipAtt = listed.items[0].attachments.find((att) => att.kind === "clip");
+    expect(firstClipAtt).toBeDefined();
+    if (firstClipAtt) {
+      expect(firstClipAtt.sanitized).toBe(true);
+      expect(firstClipAtt.posterUrl).toBe(`/attachments/${firstClipAtt.id}/poster`);
+      const poster = await bridge.reports.loadAttachmentPoster(firstClipAtt.id);
+      expect(poster?.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+      const clip = await bridge.reports.loadClip(firstClipAtt.id);
+      expect(clip?.mimeType).toBe("video/mp4");
+      expect(clip?.bytes.byteLength).toBeGreaterThan(8);
+    }
+
     const similar = await bridge.reports.findSimilar(
       { subject: "mod", modId: "legacy05.module3-active-26369083" },
       "tripod horn",

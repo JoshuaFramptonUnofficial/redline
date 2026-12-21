@@ -461,6 +461,10 @@ export interface PublicReportAttachment {
   contentType: string;
   sizeBytes: number;
   url: string;
+  /** True when the server has re-encoded and sanitized the attachment for safe inline playback. */
+  sanitized?: boolean;
+  /** Optional relative poster thumbnail route (`"/attachments/:id/poster"`) for sanitized clips. */
+  posterUrl?: string | null;
 }
 
 export interface BugReport {
@@ -621,6 +625,11 @@ export interface AttachmentPreviewResult {
   dataUrl: string;
 }
 
+export interface ClipMediaResult {
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
 export type SaveAttachmentResult =
   | { outcome: "saved"; fileName: string }
   | { outcome: "cancelled" }
@@ -759,6 +768,8 @@ export interface ReportsBridge {
   meToo(reportId: string): Promise<MeTooResult>;
   flag(reportId: string, reason: string): Promise<FlagReportResult>;
   getAttachmentPreview(attachmentId: string): Promise<AttachmentPreviewResult | null>;
+  loadAttachmentPoster(attachmentId: string): Promise<AttachmentPreviewResult | null>;
+  loadClip(attachmentId: string): Promise<ClipMediaResult | null>;
   saveAttachment(attachmentId: string): Promise<SaveAttachmentResult>;
   flushOutbox(): Promise<FlushOutboxResult>;
   cancelQueued(queueId: string): Promise<QueuedSubmissionsSnapshot>;

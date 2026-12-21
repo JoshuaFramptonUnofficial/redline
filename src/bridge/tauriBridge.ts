@@ -8,6 +8,7 @@ import type {
   CacheStatus,
   CatalogueStatus,
   CleanCacheResult,
+  ClipMediaResult,
   CloseGameResult,
   DefenderExceptionResult,
   DefenderPreference,
@@ -84,6 +85,15 @@ function startLinkDelivery(): void {
 
 // Asked for when it is used, not when this file loads: in a browser there is no window.
 const own = () => getCurrentWindow();
+
+function decodeBase64ToBytes(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 async function fetchCatalogueCommand(
   command: "get_catalogue" | "refresh_catalogue",
@@ -236,6 +246,28 @@ export const tauriBridge: Bridge = {
       invoke<AttachmentPreviewResult | null>("get_report_attachment_preview", {
         attachmentId,
       }).catch(() => null),
+    loadAttachmentPoster: (attachmentId) =>
+      invoke<AttachmentPreviewResult | null>("load_report_attachment_poster", {
+        attachmentId,
+      }).catch(() => null),
+    loadClip: (attachmentId) =>
+      invoke<{ mimeType: string; base64: string } | null>("load_report_clip", {
+        attachmentId,
+      })
+        .then((payload): ClipMediaResult | null => {
+          if (
+            !payload ||
+            typeof payload.mimeType !== "string" ||
+            typeof payload.base64 !== "string"
+          ) {
+            return null;
+          }
+          return {
+            mimeType: payload.mimeType,
+            bytes: decodeBase64ToBytes(payload.base64),
+          };
+        })
+        .catch(() => null),
     saveAttachment: (attachmentId) =>
       invoke<SaveAttachmentResult>("save_report_attachment", { attachmentId }),
     flushOutbox: () => invoke<FlushOutboxResult>("flush_queued_submissions"),

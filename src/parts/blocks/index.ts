@@ -15,6 +15,23 @@ export {
   type GalleryVideo,
   type PictureGalleryProps,
 } from "./picture-gallery";
+export {
+  ReportClipCard,
+  ReportClipPlayerModal,
+  ReportImageLightbox,
+  type ReportClipCardProps,
+  type ReportClipModalTarget,
+  type ReportClipPlayerModalProps,
+  type ReportImageLightboxProps,
+  type ReportLightboxImage,
+} from "./report-media-viewer";
+export {
+  UNSANITIZED_CLIP_NOTICE,
+  formatLightboxCounter,
+  isPlayableSanitizedClip,
+  lightboxStepIndex,
+  shouldAutoLoadClipPoster,
+} from "./report-media-viewer-logic";
 export { PlayBadge, VideoTile, type VideoTileProps } from "./video-tile";
 export {
   embedSrc,

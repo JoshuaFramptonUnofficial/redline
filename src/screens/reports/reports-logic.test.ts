@@ -705,6 +705,8 @@ describe("Redline (launcher) reports: defaults, validation, filtering, and rende
         onMeToo: async () => {},
         onFlag: async () => ({ outcome: "flagged" as const }),
         onLoadAttachmentPreview: async () => null,
+        onLoadAttachmentPoster: async () => null,
+        onLoadClip: async () => null,
         onSaveAttachment: async () => ({ outcome: "cancelled" as const }),
       }),
     );
@@ -944,6 +946,8 @@ describe("Suggestion reports: validation, payload, filtering, and rendering", ()
         onMeToo: async () => {},
         onFlag: async () => ({ outcome: "flagged" as const }),
         onLoadAttachmentPreview: async () => null,
+        onLoadAttachmentPoster: async () => null,
+        onLoadClip: async () => null,
         onSaveAttachment: async () => ({ outcome: "cancelled" as const }),
       }),
     );

@@ -3,7 +3,6 @@ import {
   Check,
   ChevronLeft,
   Download,
-  Film,
   Flag,
   ImageOff,
   TriangleAlert,
@@ -12,17 +11,26 @@ import {
 import type {
   AttachmentPreviewResult,
   BugReport,
+  ClipMediaResult,
   FlagReportResult,
   PublicReportAttachment,
   SaveAttachmentResult,
 } from "@/bridge/types";
-import { SectionTitle } from "@/parts/blocks";
+import {
+  ReportClipCard,
+  ReportClipPlayerModal,
+  ReportImageLightbox,
+  SectionTitle,
+  isPlayableSanitizedClip,
+  shouldAutoLoadClipPoster,
+  type ReportClipModalTarget,
+  type ReportLightboxImage,
+} from "@/parts/blocks";
 import {
   Button,
   Confirm,
   Field,
   IconButton,
-  Sheet,
   TextArea,
 } from "@/parts/controls";
 import {
@@ -47,6 +55,10 @@ export interface ReportDetailPageProps {
   onLoadAttachmentPreview: (
     attachmentId: string,
   ) => Promise<AttachmentPreviewResult | null>;
+  onLoadAttachmentPoster: (
+    attachmentId: string,
+  ) => Promise<AttachmentPreviewResult | null>;
+  onLoadClip: (attachmentId: string) => Promise<ClipMediaResult | null>;
   onSaveAttachment: (attachmentId: string) => Promise<SaveAttachmentResult>;
 }
 
@@ -64,6 +76,8 @@ export function ReportDetailPage({
   onMeToo,
   onFlag,
   onLoadAttachmentPreview,
+  onLoadAttachmentPoster,
+  onLoadClip,
   onSaveAttachment,
 }: ReportDetailPageProps) {
   const [meTooBusy, setMeTooBusy] = useState(false);
@@ -75,8 +89,9 @@ export function ReportDetailPage({
   const [flagSubmitting, setFlagSubmitting] = useState(false);
 
   const [previews, setPreviews] = useState<Record<string, PreviewState>>({});
-  const [enlargedImage, setEnlargedImage] =
-    useState<PublicReportAttachment | null>(null);
+  const [posters, setPosters] = useState<Record<string, PreviewState>>({});
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [playingClipId, setPlayingClipId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<
     Record<string, { text: string; isError: boolean }>
@@ -97,10 +112,21 @@ export function ReportDetailPage({
     [imageAttachments],
   );
 
+  const posterClipIdsKey = useMemo(
+    () =>
+      clipAttachments
+        .filter((att) => shouldAutoLoadClipPoster(att))
+        .map((att) => att.id)
+        .join(","),
+    [clipAttachments],
+  );
+
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   const onLoadAttachmentPreviewRef = useRef(onLoadAttachmentPreview);
   onLoadAttachmentPreviewRef.current = onLoadAttachmentPreview;
+  const onLoadAttachmentPosterRef = useRef(onLoadAttachmentPoster);
+  onLoadAttachmentPosterRef.current = onLoadAttachmentPoster;
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -178,6 +204,52 @@ export function ReportDetailPage({
       cancelled = true;
     };
   }, [report.id, imageAttachmentIdsKey]);
+
+  useEffect(() => {
+    setLightboxIndex(null);
+    setPlayingClipId(null);
+  }, [report.id]);
+
+  // Load ONLY lightweight WebP poster thumbnails for sanitized clips that have one.
+  // Never auto-fetch or auto-play clip video bytes until the user clicks Play.
+  useEffect(() => {
+    let cancelled = false;
+    const ids = posterClipIdsKey ? posterClipIdsKey.split(",") : [];
+
+    setPosters(() => {
+      const initial: Record<string, PreviewState> = {};
+      for (const id of ids) {
+        initial[id] = { status: "loading" };
+      }
+      return initial;
+    });
+
+    for (const id of ids) {
+      void onLoadAttachmentPosterRef
+        .current(id)
+        .then((result) => {
+          if (cancelled) return;
+          setPosters((prev) => ({
+            ...prev,
+            [id]:
+              result && result.dataUrl
+                ? { status: "ready", dataUrl: result.dataUrl }
+                : { status: "unavailable" },
+          }));
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setPosters((prev) => ({
+            ...prev,
+            [id]: { status: "unavailable" },
+          }));
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [report.id, posterClipIdsKey]);
 
   async function handleMeToo() {
     if (meTooBusy || alreadyMeToo) return;
@@ -264,7 +336,33 @@ export function ReportDetailPage({
 
   const statusLabel = formatReportStatusLabel(report);
   const versionLabel = resolveReportVersionLabel(report);
-  const enlargedPreview = enlargedImage ? previews[enlargedImage.id] : null;
+  const lightboxImages: ReportLightboxImage[] = useMemo(
+    () =>
+      imageAttachments.map((att) => {
+        const preview = previews[att.id];
+        return {
+          id: att.id,
+          fileName: att.fileName,
+          sizeLabel: formatBytes(att.sizeBytes),
+          dataUrl: preview?.status === "ready" ? preview.dataUrl : null,
+        };
+      }),
+    [imageAttachments, previews],
+  );
+  const activeClipTarget: ReportClipModalTarget | null = useMemo(() => {
+    if (!playingClipId) return null;
+    const clip = clipAttachments.find(
+      (att) => att.id === playingClipId && isPlayableSanitizedClip(att),
+    );
+    if (!clip) return null;
+    const poster = posters[clip.id];
+    return {
+      id: clip.id,
+      fileName: clip.fileName,
+      sizeLabel: formatBytes(clip.sizeBytes),
+      posterDataUrl: poster?.status === "ready" ? poster.dataUrl : null,
+    };
+  }, [playingClipId, clipAttachments, posters]);
   const hasSteps = report.steps.trim().length > 0;
   const isAdminReport =
     report.subject === "launcher" || report.subject === "suggestion";
@@ -392,7 +490,7 @@ export function ReportDetailPage({
 
           {imageAttachments.length > 0 && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {imageAttachments.map((att) => {
+              {imageAttachments.map((att, index) => {
                 const state = previews[att.id] ?? { status: "loading" };
                 const feedback = saveFeedback[att.id];
 
@@ -404,14 +502,14 @@ export function ReportDetailPage({
                     {state.status === "ready" ? (
                       <button
                         type="button"
-                        onClick={() => setEnlargedImage(att)}
+                        onClick={() => setLightboxIndex(index)}
                         className="group relative aspect-video w-full cursor-pointer overflow-hidden rounded-lg border border-line bg-window focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
                         aria-label={`View ${att.fileName}`}
                       >
                         <img
                           src={state.dataUrl}
                           alt={att.fileName}
-                          className="size-full object-contain"
+                          className="size-full object-contain transition-transform duration-(--time-state) group-hover:scale-[1.02]"
                         />
                       </button>
                     ) : state.status === "loading" ? (
@@ -460,41 +558,28 @@ export function ReportDetailPage({
             <div className="flex flex-col gap-3">
               {clipAttachments.map((att) => {
                 const feedback = saveFeedback[att.id];
+                const posterState = posters[att.id];
+                const playable = isPlayableSanitizedClip(att);
 
                 return (
-                  <div
+                  <ReportClipCard
                     key={att.id}
-                    className="flex flex-col gap-2 rounded-xl border border-line bg-raised p-4"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-card text-second">
-                          <Film className="size-4" aria-hidden="true" />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-body text-text">
-                            {att.fileName}
-                          </p>
-                          <p className="numeral text-small text-second">
-                            {formatBytes(att.sizeBytes)}
-                          </p>
-                        </div>
-                      </div>
-
-                      <Button
-                        variant="plain"
-                        icon={Download}
-                        onClick={() => handleSaveAttachment(att)}
-                        disabled={savingId === att.id}
-                      >
-                        Save clip
-                      </Button>
-                    </div>
-
-                    {feedback && (
-                      <p className="text-small text-second">{feedback.text}</p>
-                    )}
-                  </div>
+                    fileName={att.fileName}
+                    sizeLabel={formatBytes(att.sizeBytes)}
+                    sanitized={playable}
+                    posterDataUrl={
+                      posterState?.status === "ready"
+                        ? posterState.dataUrl
+                        : null
+                    }
+                    posterLoading={posterState?.status === "loading"}
+                    saving={savingId === att.id}
+                    feedbackText={feedback?.text ?? null}
+                    onPlay={() => {
+                      if (playable) setPlayingClipId(att.id);
+                    }}
+                    onSave={() => handleSaveAttachment(att)}
+                  />
                 );
               })}
             </div>
@@ -557,44 +642,27 @@ export function ReportDetailPage({
         This sends the report to moderation for review.
       </Confirm>
 
-      <Sheet
-        title={enlargedImage?.fileName ?? "Screenshot"}
-        open={enlargedImage !== null}
-        onClose={() => setEnlargedImage(null)}
-        footer={
-          enlargedImage ? (
-            <Button
-              variant="plain"
-              icon={Download}
-              onClick={() => handleSaveAttachment(enlargedImage)}
-              disabled={savingId === enlargedImage.id}
-            >
-              Save image
-            </Button>
-          ) : undefined
-        }
-      >
-        <div className="flex h-full flex-col gap-3 p-6 pt-12">
-          {enlargedImage && (
-            <p className="truncate text-small text-second">
-              {enlargedImage.fileName}
-            </p>
-          )}
-          {enlargedPreview && enlargedPreview.status === "ready" && enlargedImage ? (
-            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-line bg-window p-2">
-              <img
-                src={enlargedPreview.dataUrl}
-                alt={enlargedImage.fileName}
-                className="max-h-full max-w-full object-contain"
-              />
-            </div>
-          ) : (
-            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-line bg-window text-small text-second">
-              Preview unavailable
-            </div>
-          )}
-        </div>
-      </Sheet>
+      <ReportImageLightbox
+        images={lightboxImages}
+        activeIndex={lightboxIndex}
+        onIndexChange={setLightboxIndex}
+        savingId={savingId}
+        onSave={(attachmentId) => {
+          const target = imageAttachments.find((att) => att.id === attachmentId);
+          if (target) void handleSaveAttachment(target);
+        }}
+      />
+
+      <ReportClipPlayerModal
+        clip={activeClipTarget}
+        onClose={() => setPlayingClipId(null)}
+        onLoadClip={onLoadClip}
+        saving={savingId !== null && savingId === activeClipTarget?.id}
+        onSave={(attachmentId) => {
+          const target = clipAttachments.find((att) => att.id === attachmentId);
+          if (target) void handleSaveAttachment(target);
+        }}
+      />
     </div>
   );
 }

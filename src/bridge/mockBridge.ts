@@ -8,6 +8,7 @@ import type {
   CacheStatus,
   CatalogueStatus,
   CleanCacheResult,
+  ClipMediaResult,
   CloseGameResult,
   DeepLinkBridge,
   DefenderChoice,
@@ -912,6 +913,10 @@ const mockUpdater: UpdaterBridge = {
 const MOCK_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S0AAAAASUVORK5CYII=";
 
+const MOCK_MP4_BYTES = new Uint8Array([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+]);
+
 function normalizeQueryTokens(text: string): string[] {
   const cleaned = text
     .toLowerCase()
@@ -1002,8 +1007,30 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
   const draftAttachments: DraftAttachment[] = [];
   const publicAttachments = new Map<
     string,
-    { kind: "image" | "clip"; fileName: string; contentType: string; dataUrl: string | null }
+    {
+      kind: "image" | "clip";
+      fileName: string;
+      contentType: string;
+      dataUrl: string | null;
+      posterDataUrl: string | null;
+      clipBytes: Uint8Array | null;
+      sanitized: boolean;
+    }
   >();
+
+  for (const report of reportsList) {
+    for (const att of report.attachments) {
+      publicAttachments.set(att.id, {
+        kind: att.kind,
+        fileName: att.fileName,
+        contentType: att.contentType,
+        dataUrl: att.kind === "image" ? MOCK_PNG_DATA_URL : null,
+        posterDataUrl: att.kind === "clip" && att.posterUrl ? MOCK_PNG_DATA_URL : null,
+        clipBytes: att.kind === "clip" && att.sanitized ? MOCK_MP4_BYTES : null,
+        sanitized: Boolean(att.sanitized),
+      });
+    }
+  }
 
   let nextReportSeq = 1;
   let nextSupportSeq = 1;
@@ -1389,6 +1416,7 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
         const draft = draftAttachments.find((item) => item.id === draftId);
         if (!draft) continue;
         const attId = `mock-att-${nextAttachmentSeq++}`;
+        const posterUrl = draft.kind === "clip" ? `/attachments/${attId}/poster` : null;
         attached.push({
           id: attId,
           kind: draft.kind,
@@ -1396,12 +1424,17 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
           contentType: draft.contentType,
           sizeBytes: draft.sizeBytes,
           url: `/attachments/${attId}`,
+          sanitized: true,
+          posterUrl,
         });
         publicAttachments.set(attId, {
           kind: draft.kind,
           fileName: draft.fileName,
           contentType: draft.contentType,
           dataUrl: draft.previewDataUrl,
+          posterDataUrl: draft.kind === "clip" ? MOCK_PNG_DATA_URL : null,
+          clipBytes: draft.kind === "clip" ? MOCK_MP4_BYTES : null,
+          sanitized: true,
         });
       }
 
@@ -1482,6 +1515,21 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
       const stored = publicAttachments.get(attachmentId);
       if (!stored || stored.kind !== "image" || !stored.dataUrl) return null;
       return { contentType: stored.contentType, dataUrl: stored.dataUrl };
+    },
+
+    async loadAttachmentPoster(attachmentId: string): Promise<AttachmentPreviewResult | null> {
+      const stored = publicAttachments.get(attachmentId);
+      if (!stored || stored.kind !== "clip" || !stored.posterDataUrl) return null;
+      return { contentType: "image/png", dataUrl: stored.posterDataUrl };
+    },
+
+    async loadClip(attachmentId: string): Promise<ClipMediaResult | null> {
+      const stored = publicAttachments.get(attachmentId);
+      if (!stored || stored.kind !== "clip" || !stored.sanitized || !stored.clipBytes) return null;
+      return {
+        mimeType: stored.contentType || "video/mp4",
+        bytes: new Uint8Array(stored.clipBytes),
+      };
     },
 
     async saveAttachment(attachmentId: string): Promise<SaveAttachmentResult> {

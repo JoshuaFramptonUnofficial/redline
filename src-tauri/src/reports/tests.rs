@@ -1911,3 +1911,188 @@ fn scrub_removes_a_linux_home_folder_and_user_name() {
     assert!(!result.text.contains("alice"));
     assert!(result.text.contains("compatdata/5266200/pfx"));
 }
+
+#[test]
+fn public_report_attachment_defaults_sanitized_and_poster_url_for_legacy_json() {
+    use super::PublicReportAttachment;
+
+    let legacy_json = r#"{
+        "id": "att-legacy",
+        "kind": "clip",
+        "fileName": "old.mp4",
+        "contentType": "video/mp4",
+        "sizeBytes": 1234,
+        "url": "/attachments/att-legacy"
+    }"#;
+    let legacy: PublicReportAttachment =
+        serde_json::from_str(legacy_json).expect("parse legacy attachment");
+    assert!(!legacy.sanitized);
+    assert_eq!(legacy.poster_url, None);
+
+    let sanitized_json = r#"{
+        "id": "att-new",
+        "kind": "clip",
+        "fileName": "clean.mp4",
+        "contentType": "video/mp4",
+        "sizeBytes": 5678,
+        "url": "/attachments/att-new",
+        "sanitized": true,
+        "posterUrl": "/attachments/att-new/poster"
+    }"#;
+    let modern: PublicReportAttachment =
+        serde_json::from_str(sanitized_json).expect("parse sanitized attachment");
+    assert!(modern.sanitized);
+    assert_eq!(
+        modern.poster_url.as_deref(),
+        Some("/attachments/att-new/poster")
+    );
+}
+
+#[test]
+fn attachment_poster_and_sanitized_clip_validate_magic_content_type_size_and_redirects() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let oversized_poster = {
+            let mut buf = sample_webp_bytes();
+            buf.resize(attachments::MAX_POSTER_BYTES + 1, 0);
+            buf
+        };
+
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/attachments/clip-ok/poster") => {
+                    MockResponse::bytes(200, "image/webp", sample_webp_bytes())
+                }
+                ("GET", "/attachments/poster-bad-magic/poster") => {
+                    MockResponse::bytes(200, "image/webp", b"<html>not an image</html>".to_vec())
+                }
+                ("GET", "/attachments/poster-too-big/poster") => {
+                    MockResponse::bytes(200, "image/webp", oversized_poster.clone())
+                }
+                ("GET", "/attachments/poster-redirect/poster") => {
+                    MockResponse::bytes(302, "text/plain", Vec::new())
+                        .with_header("Location", "https://evil.example/poster.webp")
+                }
+                ("GET", "/attachments/clip-ok") => {
+                    MockResponse::bytes(200, "video/mp4", sample_mp4_bytes())
+                }
+                ("GET", "/attachments/clip-webm") => {
+                    MockResponse::bytes(200, "video/webm; codecs=vp9", sample_webm_bytes())
+                }
+                ("GET", "/attachments/clip-wrong-mime") => {
+                    MockResponse::bytes(200, "application/octet-stream", sample_mp4_bytes())
+                }
+                ("GET", "/attachments/clip-bad-magic") => {
+                    MockResponse::bytes(200, "video/mp4", b"<html>not a video</html>".to_vec())
+                }
+                ("GET", "/attachments/clip-mismatch") => {
+                    MockResponse::bytes(200, "video/mp4", sample_webm_bytes())
+                }
+                ("GET", "/attachments/clip-redirect") => {
+                    MockResponse::bytes(302, "text/plain", Vec::new())
+                        .with_header("Location", "https://evil.example/video.mp4")
+                }
+                _ => {
+                    MockResponse::json(404, r#"{"error":{"code":"NOT_FOUND","message":"Missing"}}"#)
+                }
+            }
+        }));
+
+        // Valid WebP poster returns a safe data URL.
+        let poster =
+            api::fetch_attachment_poster(&base_url, ApiHostPolicy::LoopbackOnly, "clip-ok")
+                .await
+                .expect("valid poster");
+        assert_eq!(poster.content_type, "image/webp");
+        assert!(poster.data_url.starts_with("data:image/webp;base64,"));
+
+        // Invalid magic bytes, oversized poster, redirects, and invalid IDs are rejected.
+        assert!(
+            api::fetch_attachment_poster(
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "poster-bad-magic"
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            api::fetch_attachment_poster(&base_url, ApiHostPolicy::LoopbackOnly, "poster-too-big")
+                .await
+                .is_none()
+        );
+        assert!(
+            api::fetch_attachment_poster(&base_url, ApiHostPolicy::LoopbackOnly, "poster-redirect")
+                .await
+                .is_none()
+        );
+        assert!(
+            api::fetch_attachment_poster(&base_url, ApiHostPolicy::LoopbackOnly, "../etc/passwd")
+                .await
+                .is_none()
+        );
+
+        // Valid MP4 and WebM clips pass both Content-Type and container magic validation.
+        let mp4 =
+            api::fetch_sanitized_clip_bytes(&base_url, ApiHostPolicy::LoopbackOnly, "clip-ok")
+                .await
+                .expect("valid mp4");
+        assert_eq!(mp4.mime_type, "video/mp4");
+        assert_eq!(mp4.bytes, sample_mp4_bytes());
+
+        let payload = api::fetch_sanitized_clip(&base_url, ApiHostPolicy::LoopbackOnly, "clip-ok")
+            .await
+            .expect("encoded mp4 payload");
+        assert_eq!(payload.mime_type, "video/mp4");
+        assert!(!payload.base64.is_empty());
+
+        let webm =
+            api::fetch_sanitized_clip_bytes(&base_url, ApiHostPolicy::LoopbackOnly, "clip-webm")
+                .await
+                .expect("valid webm");
+        assert_eq!(webm.mime_type, "video/webm");
+        assert_eq!(webm.bytes, sample_webm_bytes());
+
+        // Wrong Content-Type, invalid magic bytes, MIME/container mismatch, and redirects are rejected.
+        assert!(
+            api::fetch_sanitized_clip_bytes(
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "clip-wrong-mime"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            api::fetch_sanitized_clip_bytes(
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "clip-bad-magic"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            api::fetch_sanitized_clip_bytes(
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "clip-mismatch"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            api::fetch_sanitized_clip_bytes(
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "clip-redirect"
+            )
+            .await
+            .is_err()
+        );
+    });
+}

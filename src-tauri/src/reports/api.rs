@@ -20,6 +20,7 @@ use crate::catalogue::is_valid_mod_id;
 
 use super::AttachmentPreviewResult;
 use super::BugReport;
+use super::ClipMediaPayload;
 use super::FlagReportResult;
 use super::ListReportsFilter;
 use super::MeTooResult;
@@ -31,10 +32,12 @@ use super::SubmitBugReportInput;
 use super::SubmitSupportInput;
 use super::attachments::MAX_CLIP_BYTES;
 use super::attachments::MAX_IMAGE_BYTES;
+use super::attachments::MAX_POSTER_BYTES;
 use super::attachments::MultipartField;
 use super::attachments::MultipartFile;
 use super::attachments::detect_clip_format;
 use super::attachments::detect_image_format;
+use super::attachments::encode_base64;
 use super::attachments::encode_data_url;
 use super::attachments::encode_multipart_form_data;
 use super::attachments::sanitize_file_name;
@@ -185,6 +188,13 @@ pub struct FetchedAttachment {
     pub bytes: Vec<u8>,
     pub content_type: String,
     pub file_name: String,
+}
+
+/// Validated video clip bytes downloaded from `GET /attachments/:id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedClip {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -890,6 +900,81 @@ pub async fn fetch_attachment_preview(
     Some(AttachmentPreviewResult {
         content_type,
         data_url,
+    })
+}
+
+/// Fetches a public clip poster thumbnail via `GET /attachments/:id/poster` with
+/// strict host policy, no redirects, a 1 MiB cap, and image magic-byte validation
+/// (WebP/PNG/JPEG), returning a safe `data:<mime>;base64,...` URI.
+pub async fn fetch_attachment_poster(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    attachment_id: &str,
+) -> Option<AttachmentPreviewResult> {
+    let trimmed = attachment_id.trim();
+    if !is_valid_resource_id(trimmed) {
+        return None;
+    }
+    let endpoint =
+        build_api_endpoint(api_base, &format!("/attachments/{trimmed}/poster"), policy).ok()?;
+    let client = build_http_client(ATTACHMENT_TIMEOUT).ok()?;
+    let response = client.get(endpoint).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_capped_bytes(response, MAX_POSTER_BYTES).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let fmt = detect_image_format(&bytes)?;
+    let content_type = fmt.content_type().to_string();
+    let data_url = encode_data_url(&content_type, &bytes);
+    Some(AttachmentPreviewResult {
+        content_type,
+        data_url,
+    })
+}
+
+/// Fetches a sanitized public clip via `GET /attachments/:id` with strict host
+/// policy, no redirects, a hard 15 MiB cap, `Content-Type` verification
+/// (`video/mp4` or `video/webm`), and container magic-byte verification.
+pub async fn fetch_sanitized_clip_bytes(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    attachment_id: &str,
+) -> Result<FetchedClip, String> {
+    let fetched = fetch_attachment_bytes(api_base, policy, attachment_id, MAX_CLIP_BYTES).await?;
+    let is_video_mime = fetched.content_type.eq_ignore_ascii_case("video/mp4")
+        || fetched.content_type.eq_ignore_ascii_case("video/webm");
+    if !is_video_mime {
+        return Err("Clip has an unsupported media type.".to_string());
+    }
+    let fmt = detect_clip_format(&fetched.bytes)
+        .ok_or_else(|| "Clip failed container validation.".to_string())?;
+    if !fetched
+        .content_type
+        .eq_ignore_ascii_case(fmt.content_type())
+    {
+        return Err("Clip media type does not match its file format.".to_string());
+    }
+    Ok(FetchedClip {
+        mime_type: fmt.content_type().to_string(),
+        bytes: fetched.bytes,
+    })
+}
+
+/// Fetches and validates a sanitized clip and encodes it for Tauri IPC transfer.
+pub async fn fetch_sanitized_clip(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    attachment_id: &str,
+) -> Option<ClipMediaPayload> {
+    let clip = fetch_sanitized_clip_bytes(api_base, policy, attachment_id)
+        .await
+        .ok()?;
+    Some(ClipMediaPayload {
+        mime_type: clip.mime_type,
+        base64: encode_base64(&clip.bytes),
     })
 }
 

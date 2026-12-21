@@ -1923,6 +1923,16 @@ export default function App() {
     [],
   );
 
+  const handleLoadReportAttachmentPoster = useCallback(
+    (attachmentId: string) => bridge.reports.loadAttachmentPoster(attachmentId),
+    [],
+  );
+
+  const handleLoadReportClip = useCallback(
+    (attachmentId: string) => bridge.reports.loadClip(attachmentId),
+    [],
+  );
+
   const handleSaveReportAttachment = useCallback(
     (attachmentId: string) => bridge.reports.saveAttachment(attachmentId),
     [],
@@ -3002,6 +3012,8 @@ export default function App() {
         onMeToo={handleMeTooReport}
         onFlag={handleFlagReport}
         onLoadAttachmentPreview={handleLoadReportAttachmentPreview}
+        onLoadAttachmentPoster={handleLoadReportAttachmentPoster}
+        onLoadClip={handleLoadReportClip}
         onSaveAttachment={handleSaveReportAttachment}
       />
     ) : reportFormOpen ? (
