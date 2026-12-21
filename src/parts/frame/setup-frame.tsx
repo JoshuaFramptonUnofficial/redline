@@ -32,7 +32,7 @@ export function SetupFrame({ glass = true, className, children }: SetupFrameProp
           alt=""
           aria-hidden="true"
           draggable={false}
-          className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none"
+          className="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none [[data-theme='light']_&]:opacity-0"
         />
       ) : null}
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Home, LayoutGrid, MessageSquare } from "lucide-react";
+import { Compass, Cpu, Home, LayoutGrid, MessageSquare } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
@@ -14,6 +14,7 @@ import type {
   InstalledModsSnapshot,
   InstallProgressEvent,
   LauncherSettings,
+  LauncherTheme,
   LauncherUpdateStatus,
   LinuxLayout,
   ModActionResult,
@@ -113,6 +114,7 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   crashReports: false,
   videoInApp: true,
   uiScale: "auto",
+  theme: "dark",
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -290,9 +292,18 @@ export default function App() {
   useEffect(() => {
     void bridge.settings
       .get()
-      .then((saved) => setUiScaleSetting((current) => current ?? saved.uiScale))
+      .then((saved) => {
+        setUiScaleSetting((current) => current ?? saved.uiScale);
+        if (saved.theme === "light" || saved.theme === "dark") {
+          document.documentElement.dataset.theme = saved.theme;
+        }
+      })
       .catch(() => setUiScaleSetting((current) => current ?? "auto"));
   }, []);
+  const activeTheme: LauncherTheme = settings.theme ?? snapshot?.theme ?? "dark";
+  useEffect(() => {
+    document.documentElement.dataset.theme = activeTheme;
+  }, [activeTheme]);
   const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null);
   const [cleaningCache, setCleaningCache] = useState(false);
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
@@ -1955,6 +1966,13 @@ export default function App() {
       },
       { id: "browse", name: "Browse", icon: Compass },
       { id: "reports", name: "Reports", icon: MessageSquare },
+      {
+        id: "openrh",
+        name: "OpenRH",
+        icon: Cpu,
+        disabled: true,
+        tooltip: "OpenRH — Coming soon",
+      },
     ];
     return base;
   }, [waitingUpdateCount]);
@@ -2548,13 +2566,21 @@ export default function App() {
   const handleChangeSettings = useCallback((next: LauncherSettings) => {
     setSettings(next);
     setUiScaleSetting(next.uiScale);
-    setSnapshot((prev) => (prev ? { ...prev, crashReports: next.crashReports } : prev));
+    setSnapshot((prev) =>
+      prev
+        ? { ...prev, crashReports: next.crashReports, theme: next.theme ?? prev.theme }
+        : prev,
+    );
     void bridge.settings
       .set(next)
       .then((saved) => {
         setSettings(saved);
         setUiScaleSetting(saved.uiScale);
-        setSnapshot((prev) => (prev ? { ...prev, crashReports: saved.crashReports } : prev));
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, crashReports: saved.crashReports, theme: saved.theme ?? prev.theme }
+            : prev,
+        );
       })
       .catch(() => {
         void bridge.settings

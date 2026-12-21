@@ -383,6 +383,7 @@ export function BrowsePage({
                   creator={listing.creator}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
+                  testing={Boolean(listing.testing)}
                   state={state}
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}
@@ -404,6 +405,7 @@ export function BrowsePage({
                   creator={listing.creator}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
+                  testing={Boolean(listing.testing)}
                   state={state}
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}

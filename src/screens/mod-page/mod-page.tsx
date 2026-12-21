@@ -39,6 +39,7 @@ import {
   ProgressRing,
   Switch,
   Tabs,
+  TestingPill,
   TickBox,
   type MenuItemOption,
   type TabOption,
@@ -924,9 +925,12 @@ export function ModPage({
             />
 
             <div className="flex min-w-0 flex-1 flex-col gap-2">
-              <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
-                {listing.title}
-              </h1>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
+                  {listing.title}
+                </h1>
+                {listing.testing && <TestingPill />}
+              </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
                 <span className="text-body text-text">{listing.creator}</span>

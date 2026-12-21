@@ -8,6 +8,7 @@
    part never holds a colour or a size of its own, so a new look is a new set
    of values here. Dark only in the first build. */
 :root {
+  color-scheme: dark;
   /* 3.1 Colour. Each colour has one meaning and keeps it. */
   --window: #0b0c0e;
   --card: #141518;
@@ -20,6 +21,12 @@
   --on-red: #ffffff;
   --amber: #f5a524;
   --green: #46c08a;
+  --testing-bg: rgb(56 189 248 / 14%);
+  --testing-border: rgb(56 189 248 / 32%);
+  --testing-text: #7dd3fc;
+  --testing-pill-bg: rgb(12 25 38 / 82%);
+  --testing-pill-border: rgb(125 211 252 / 42%);
+  --testing-pill-text: #bae6fd;
   --off-picture: brightness(0.45) saturate(0.6);
 
   /* What a surface becomes when the pointer is on it, and when it is pressed. Matte: no glow. */
@@ -31,6 +38,7 @@
   /* Overlays: the hover of something with no surface of its own, and the dimmed window under a sheet. */
   --hover: rgb(255 255 255 / 6%);
   --dim: rgb(0 0 0 / 60%);
+  --scrollbar: rgb(255 255 255 / 18%);
 
   /* 3.2 Type. Headline is built into Windows; Reading and Number are bundled. */
   --headline: Bahnschrift, "Barlow Condensed", "Arial Narrow", sans-serif;
@@ -70,6 +78,41 @@
   --glass-sheet: rgb(20 21 24 / 92%);
 }
 
+/* Light theme: crisp neutral surfaces with Redline's signature red accent. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --window: #eef0f3;
+  --card: #ffffff;
+  --raised: #f4f5f7;
+  --line: rgb(15 23 42 / 11%);
+  --text: #14161a;
+  --second: #5a616e;
+  --red: #d9383d;
+  --red-on-picture: #ff4d4d;
+  --on-red: #ffffff;
+  --amber: #b4690e;
+  --green: #168755;
+  --testing-bg: rgb(2 132 199 / 10%);
+  --testing-border: rgb(2 132 199 / 28%);
+  --testing-text: #0369a1;
+
+  --raised-hover: color-mix(in oklab, var(--raised), black 5%);
+  --raised-press: color-mix(in oklab, var(--raised), black 11%);
+  --red-hover: color-mix(in oklab, var(--red), black 8%);
+  --red-press: color-mix(in oklab, var(--red), black 16%);
+
+  --hover: rgb(15 23 42 / 6%);
+  --dim: rgb(15 23 42 / 42%);
+  --scrollbar: rgb(15 23 42 / 22%);
+
+  --glass-bar: rgb(238 240 243 / 82%);
+  --glass-strip: rgb(238 240 243 / 82%);
+  --glass-pill: rgb(255 255 255 / 90%);
+  --glass-hover-strip: rgb(255 255 255 / 86%);
+  --glass-menu: rgb(255 255 255 / 96%);
+  --glass-sheet: rgb(255 255 255 / 95%);
+}
+
 /* "Frosted glass" switched off: the same layout, flat. The frame writes the
    setting on the root element; it is saved from Plan 11 on. */
 :root[data-glass="off"] {
@@ -80,6 +123,10 @@
   --glass-hover-strip: rgb(11 12 14 / 92%);
   --glass-menu: var(--raised);
   --glass-sheet: var(--card);
+}
+
+:root[data-theme="light"][data-glass="off"] {
+  --glass-hover-strip: rgb(255 255 255 / 95%);
 }
 
 /* The kit's palette is taken out, so a part can only use the colours above. */
@@ -111,6 +158,12 @@
   --color-on-red: var(--on-red);
   --color-amber: var(--amber);
   --color-green: var(--green);
+  --color-testing-bg: var(--testing-bg);
+  --color-testing-border: var(--testing-border);
+  --color-testing-text: var(--testing-text);
+  --color-testing-pill-bg: var(--testing-pill-bg);
+  --color-testing-pill-border: var(--testing-pill-border);
+  --color-testing-pill-text: var(--testing-pill-text);
   --color-raised-hover: var(--raised-hover);
   --color-raised-press: var(--raised-press);
   --color-red-hover: var(--red-hover);
@@ -271,7 +324,7 @@ body,
   * {
     @apply border-border outline-ring/50;
     scrollbar-width: thin;
-    scrollbar-color: rgb(255 255 255 / 18%) transparent;
+    scrollbar-color: var(--scrollbar) transparent;
   }
   html {
     font-family: var(--reading);

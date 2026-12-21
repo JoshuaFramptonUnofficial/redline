@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils";
-import { ProgressRing, Switch } from "@/parts/controls";
+import { ProgressRing, Switch, TestingPill } from "@/parts/controls";
 import type { TileProps } from "./tile";
 import {
   CautionTape,
@@ -17,6 +17,7 @@ export function TileRow({
   creator,
   picture,
   version,
+  testing = false,
   state,
   onOpen,
   onToggle,
@@ -69,6 +70,12 @@ export function TileRow({
         <div className="truncate text-body leading-[18px] font-semibold text-text">{title}</div>
         <div className="truncate text-small leading-[16px] text-second">{creator}</div>
       </div>
+
+      {testing && (
+        <div className="relative z-10 shrink-0">
+          <TestingPill />
+        </div>
+      )}
 
       {rowMarks.length > 0 && (
         <div className="relative z-10 flex shrink-0 items-center gap-2">

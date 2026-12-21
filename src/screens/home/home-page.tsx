@@ -295,6 +295,7 @@ export function HomePage({
                       creator={entry.creator}
                       picture={entry.picture || LOCAL_MOD_PICTURE}
                       version={entry.version || undefined}
+                      testing={Boolean(entry.listing?.testing)}
                       state={entryTileState(entry, gameRunning)}
                       onOpen={() => onOpenListing(entry.openId)}
                       onUpdate={
@@ -394,6 +395,7 @@ export function HomePage({
                       creator={listing.creator}
                       picture={resolvePictureUrl(listing.screenshots[0])}
                       version={version}
+                      testing={Boolean(listing.testing)}
                       state={state}
                       onOpen={() => onOpenListing(listing.id)}
                       onToggle={onToggle}

@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils";
-import { ProgressRing, Switch } from "@/parts/controls";
+import { ProgressRing, Switch, TestingPill } from "@/parts/controls";
 import {
   CautionTape,
   clampPercent,
@@ -16,6 +16,7 @@ export interface TileProps {
   creator: string;
   picture: string;
   version?: string;
+  testing?: boolean;
   state: TileState;
   size?: "normal" | "small";
   onOpen(): void;
@@ -30,6 +31,7 @@ export function Tile({
   creator,
   picture,
   version,
+  testing = false,
   state,
   size = "normal",
   onOpen,
@@ -90,17 +92,17 @@ export function Tile({
             size={size === "small" ? 28 : undefined}
             label={`Installing ${percent}%`}
           />
-          <span className="numeral text-body text-text">{percent}%</span>
+          <span className="numeral text-body text-white">{percent}%</span>
         </div>
       )}
 
       {size === "normal" ? (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between gap-2 px-3 pt-2">
           <div className="min-w-0 flex-1">
-            <div className="truncate text-body leading-[18px] font-semibold text-text">
+            <div className="truncate text-body leading-[18px] font-semibold text-white">
               {title}
             </div>
-            <div className="truncate text-small leading-[14px] text-second">{creator}</div>
+            <div className="truncate text-small leading-[14px] text-white/75">{creator}</div>
           </div>
 
           {(topMarks.length > 0 || showHeart) && (
@@ -125,7 +127,11 @@ export function Tile({
                         ),
                   )}
                 >
-                  <HeartButton favourite={state.favourite} onFavourite={onFavourite} />
+                  <HeartButton
+                    favourite={state.favourite}
+                    onFavourite={onFavourite}
+                    className="text-white hover:bg-white/15"
+                  />
                 </span>
               )}
             </div>
@@ -138,10 +144,27 @@ export function Tile({
               <TileMarkIcon key={mark} mark={mark} onUpdate={onUpdate} />
             ))}
             {showHeart && onFavourite && (
-              <HeartButton favourite={state.favourite} onFavourite={onFavourite} />
+              <HeartButton
+                favourite={state.favourite}
+                onFavourite={onFavourite}
+                className="text-white hover:bg-white/15"
+              />
             )}
           </div>
         )
+      )}
+
+      {testing && (
+        <div
+          className={cn(
+            "pointer-events-auto absolute z-10",
+            size === "small" ? "bottom-1.5 left-1.5" : "bottom-2 left-3",
+            hasStrip &&
+              "transition-opacity duration-(--time-state) group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0",
+          )}
+        >
+          <TestingPill compact />
+        </div>
       )}
 
       {hasStrip && (

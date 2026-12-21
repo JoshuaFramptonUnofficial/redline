@@ -21,6 +21,11 @@ export { Select, type SelectOption, type SelectProps } from "./select";
 export { Sheet, type SheetProps } from "./sheet";
 export { Switch, type SwitchProps } from "./switch";
 export { Tabs, type TabOption, type TabsProps } from "./tabs";
+export {
+  TestingPill,
+  TESTING_PILL_HOVER,
+  type TestingPillProps,
+} from "./testing-pill";
 export { TextArea, type TextAreaProps } from "./text-area";
 export { TextField, type TextFieldProps } from "./text-field";
 export { TickBox, type TickBoxProps } from "./tick-box";

@@ -1,5 +1,13 @@
 import type { ReactNode } from "react";
-import { Download, HardDrive, LifeBuoy, RefreshCw, RotateCw, Trash2 } from "lucide-react";
+import {
+  Download,
+  ExternalLink,
+  HardDrive,
+  LifeBuoy,
+  RefreshCw,
+  RotateCw,
+  Trash2,
+} from "lucide-react";
 import type {
   CacheStatus,
   DefenderPreference,
@@ -20,9 +28,12 @@ import { WhereThingsAreContent, type WhereThingsAreProps } from "./where-things-
 import {
   cacheGaugePercent,
   describeLauncherUpdate,
+  isLauncherTheme,
   isStartPage,
+  LEGAL_LINKS,
   listModOverrides,
   START_PAGE_OPTIONS,
+  THEME_OPTIONS,
   UI_SCALE_OPTIONS,
 } from "./settings-logic";
 
@@ -159,7 +170,17 @@ export function SettingsSheet({
         />
 
         <Group title="Appearance">
-          <Row title="Start page" detail="Where Redline opens.">
+          <Row title="Theme" detail="Colour themes for supporters coming later.">
+            <Segmented
+              label="Theme"
+              options={THEME_OPTIONS}
+              value={settings.theme ?? "dark"}
+              onChange={(id) => {
+                if (isLauncherTheme(id)) onChangeSettings({ ...settings, theme: id });
+              }}
+            />
+          </Row>
+          <Row divided title="Start page" detail="Where Redline opens.">
             <Segmented
               label="Start page"
               options={START_PAGE_OPTIONS}
@@ -410,6 +431,22 @@ export function SettingsSheet({
             <Button variant="plain" icon={LifeBuoy} onClick={onContactSupport}>
               Contact support
             </Button>
+          </Row>
+          <Row divided title="Legal" detail="Policies and terms on wotwmods.download.">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              {LEGAL_LINKS.map((link) => (
+                <a
+                  key={link.href}
+                  href={link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-small text-second underline-offset-4 transition-colors duration-(--time-state) hover:text-text hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  <span>{link.label}</span>
+                  <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                </a>
+              ))}
+            </div>
           </Row>
           <Row divided title="About Redline" detail="A launcher for mods of The War of the Worlds: Red Horizon.">
             <span className="numeral text-small text-second">

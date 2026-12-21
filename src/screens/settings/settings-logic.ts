@@ -1,11 +1,28 @@
 import type {
   CacheStatus,
+  LauncherTheme,
   LauncherUpdateStatus,
   StartPage,
   UpdatePreferences,
 } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { UI_SCALE_PERCENTS, type UiScaleSetting } from "@/lib/ui-scale";
+
+export const THEME_OPTIONS: { id: LauncherTheme; label: string }[] = [
+  { id: "dark", label: "Dark" },
+  { id: "light", label: "Light" },
+];
+
+export function isLauncherTheme(value: string): value is LauncherTheme {
+  return value === "dark" || value === "light";
+}
+
+export const LEGAL_LINKS: readonly { label: string; href: string }[] = [
+  { label: "Terms of use", href: "https://wotwmods.download/terms/" },
+  { label: "Privacy policy", href: "https://wotwmods.download/privacy/" },
+  { label: "Creator terms", href: "https://wotwmods.download/creators/terms/" },
+  { label: "Copyright & DMCA", href: "https://wotwmods.download/dmca/" },
+];
 
 export const START_PAGE_OPTIONS: { id: StartPage; label: string }[] = [
   { id: "home", label: "Home" },
