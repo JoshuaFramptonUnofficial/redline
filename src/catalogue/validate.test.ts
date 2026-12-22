@@ -262,6 +262,30 @@ describe("validateCatalogue", () => {
     }
   });
 
+  it("accepts optional labels as an array of non-empty strings, and a catalogue without them", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    expect(validateCatalogue(sample).listings[0].labels).toBeUndefined();
+
+    listing.labels = ["featured", "testing", "updated", "future-badge"];
+    expect(validateCatalogue(sample).listings[0].labels).toEqual([
+      "featured",
+      "testing",
+      "updated",
+      "future-badge",
+    ]);
+
+    listing.labels = [];
+    expect(validateCatalogue(sample).listings[0].labels).toEqual([]);
+
+    for (const bad of ["featured", 123, null, [""], ["   "], ["featured", ""], [42]]) {
+      listing.labels = bad;
+      expect(() => validateCatalogue(sample), JSON.stringify(bad)).toThrowError(
+        /listings\[0\]\.labels/,
+      );
+    }
+  });
+
   it("accepts a listing video, with or without a thumbnail, and a catalogue without one", () => {
     const sample = sampleCatalogue() as unknown as Record<string, unknown>;
     const listing = (sample.listings as Record<string, unknown>[])[0];

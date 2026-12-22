@@ -82,6 +82,15 @@ function asListing(value: unknown, path: string): void {
   if (listing.testing !== undefined && typeof listing.testing !== "boolean") {
     fail(`${path}.testing`, "a boolean");
   }
+  // Optional: absence means no labels (older catalogues fall back to `testing`), so older catalogues still load.
+  if (listing.labels !== undefined) {
+    const labels = asStringArray(listing.labels, `${path}.labels`);
+    labels.forEach((item, index) => {
+      if ((item as string).trim().length === 0) {
+        fail(`${path}.labels[${index}]`, "a non-empty string");
+      }
+    });
+  }
   if (listing.dependencies !== undefined) {
     asArray(listing.dependencies, `${path}.dependencies`).forEach((item, index) =>
       asDependency(item, `${path}.dependencies[${index}]`),

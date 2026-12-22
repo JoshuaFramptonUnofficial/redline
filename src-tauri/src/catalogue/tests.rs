@@ -793,3 +793,37 @@ fn release_keys_refuse_a_catalogue_authorised_by_a_different_master() {
     );
     assert!(matches!(result, Err(CatalogueError::BadSignature)));
 }
+
+#[test]
+fn listing_labels_default_to_empty_and_reject_blank_entries() {
+    let signing = SigningKey::from_bytes(&[9u8; 32]);
+    let trusted = trusted_key_for(&signing);
+
+    // Older catalogues omit `labels` altogether.
+    let base_payload = full_payload_text();
+    let base_envelope = signed_envelope(&signing, &base_payload, "dev");
+    let base = parse_and_verify(base_envelope.as_bytes(), &trusted, None).unwrap();
+    assert!(base.listings[0].labels.is_empty());
+
+    // Present `labels` are deserialized cleanly.
+    let mut with_labels: serde_json::Value = serde_json::from_str(&base_payload).unwrap();
+    with_labels["listings"][0]["labels"] = serde_json::json!(["featured", "testing", "updated"]);
+    let with_labels_text = serde_json::to_string(&with_labels).unwrap();
+    let envelope = signed_envelope(&signing, &with_labels_text, "dev");
+    let parsed = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(
+        parsed.listings[0].labels,
+        vec![
+            "featured".to_string(),
+            "testing".to_string(),
+            "updated".to_string()
+        ]
+    );
+
+    // Empty/whitespace labels are rejected.
+    with_labels["listings"][0]["labels"] = serde_json::json!(["featured", "   "]);
+    let bad_text = serde_json::to_string(&with_labels).unwrap();
+    let bad_envelope = signed_envelope(&signing, &bad_text, "dev");
+    let bad_result = parse_and_verify(bad_envelope.as_bytes(), &trusted, None);
+    assert!(matches!(bad_result, Err(CatalogueError::Malformed(_))));
+}

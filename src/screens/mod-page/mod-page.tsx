@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import type { InstallProgressEvent, InstalledModInfo } from "@/bridge/types";
+import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import {
@@ -35,11 +36,11 @@ import {
   Confirm,
   HoverText,
   IconButton,
+  ListingLabelPills,
   Menu,
   ProgressRing,
   Switch,
   Tabs,
-  TestingPill,
   TickBox,
   type MenuItemOption,
   type TabOption,
@@ -929,7 +930,7 @@ export function ModPage({
                 <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
                   {listing.title}
                 </h1>
-                {listing.testing && <TestingPill />}
+                <ListingLabelPills labels={listingLabels(listing)} />
               </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">

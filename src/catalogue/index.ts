@@ -5,11 +5,18 @@ export type {
   CatalogueVersion,
   GameBuild,
   ListingKind,
+  ListingLabel,
   NewsPost,
   PulledReason,
   StatusLevel,
   StatusMessage,
 } from "./types";
+export {
+  isListingFeatured,
+  LISTING_LABEL_ORDER,
+  listingLabels,
+  normalizeListingLabels,
+} from "./labels";
 export {
   findDependentsOf,
   planRequiredDependencies,

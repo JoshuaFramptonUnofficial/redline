@@ -27,6 +27,8 @@ export interface GameBuild {
 
 export type ListingKind = "mod" | "pack" | "tool" | "overlay";
 
+export type ListingLabel = "featured" | "testing" | "updated";
+
 export type PulledReason = "unsafe" | "removed";
 
 export interface CataloguePart {
@@ -93,6 +95,8 @@ export interface CatalogueListing {
   packOnly?: boolean;
   /** True when the creator marked this listing as in testing. Omitted when false. */
   testing?: boolean;
+  /** Optional listing labels (e.g. "featured", "testing", "updated"). Omitted when empty. */
+  labels?: string[];
   /** Optional required/recommended listing dependencies (empty/omitted when none). */
   dependencies?: CatalogueDependency[];
   /** Always empty for now; its items are not defined yet. */

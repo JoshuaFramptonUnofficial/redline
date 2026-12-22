@@ -210,6 +210,10 @@ pub struct Listing {
     /// older launcher or catalogue stays compatible.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub testing: bool,
+    /// Optional listing labels (e.g. "featured", "testing", "updated"). Left out when empty,
+    /// so an older launcher or catalogue stays compatible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<Dependency>,
     pub addons: Vec<serde_json::Value>,
@@ -380,6 +384,7 @@ fn verify_payload_signature_and_parse(
 
     validate_signature_paths(&catalogue)?;
     validate_videos(&catalogue)?;
+    validate_labels(&catalogue)?;
 
     Ok(catalogue)
 }
@@ -437,6 +442,19 @@ fn validate_videos(catalogue: &Catalogue) -> Result<(), CatalogueError> {
         {
             return Err(CatalogueError::Malformed(format!(
                 "{}: video.thumbnail is not a picture on the Redline files host",
+                listing.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a catalogue whose listing labels contain an empty or whitespace-only entry.
+fn validate_labels(catalogue: &Catalogue) -> Result<(), CatalogueError> {
+    for listing in &catalogue.listings {
+        if listing.labels.iter().any(|label| label.trim().is_empty()) {
+            return Err(CatalogueError::Malformed(format!(
+                "{}: labels contains an empty string",
                 listing.id
             )));
         }

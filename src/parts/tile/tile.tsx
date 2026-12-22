@@ -1,5 +1,6 @@
+import { listingLabels } from "@/catalogue/labels";
 import { cn } from "@/lib/utils";
-import { ProgressRing, Switch, TestingPill } from "@/parts/controls";
+import { ListingLabelPills, ProgressRing, Switch } from "@/parts/controls";
 import {
   CautionTape,
   clampPercent,
@@ -17,6 +18,7 @@ export interface TileProps {
   picture: string;
   version?: string;
   testing?: boolean;
+  labels?: readonly string[];
   state: TileState;
   size?: "normal" | "small";
   onOpen(): void;
@@ -32,6 +34,7 @@ export function Tile({
   picture,
   version,
   testing = false,
+  labels,
   state,
   size = "normal",
   onOpen,
@@ -50,6 +53,10 @@ export function Tile({
   const hasStrip = size === "normal" && (look.strip !== "none" || hasVersion || hasUpdate);
   const showHeart = Boolean(onFavourite) && (size === "normal" || state.favourite);
   const percent = clampPercent(state.installing);
+  const activeLabels = listingLabels({
+    labels: labels ? [...labels] : undefined,
+    testing,
+  });
 
   return (
     <article
@@ -154,7 +161,7 @@ export function Tile({
         )
       )}
 
-      {testing && (
+      {activeLabels.length > 0 && (
         <div
           className={cn(
             "pointer-events-auto absolute z-10",
@@ -163,7 +170,7 @@ export function Tile({
               "transition-opacity duration-(--time-state) group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0",
           )}
         >
-          <TestingPill compact />
+          <ListingLabelPills labels={activeLabels} compact />
         </div>
       )}
 

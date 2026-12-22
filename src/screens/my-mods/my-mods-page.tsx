@@ -15,6 +15,7 @@ import type {
   InstalledModsSnapshot,
 } from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
+import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing } from "@/catalogue/types";
 import { CopyLine, EmptyState, NoticeBar, SectionTitle } from "@/parts/blocks";
 import { LAUNCH_OPTIONS_SENTENCE } from "@/screens/first-run/linux-logic";
@@ -279,6 +280,7 @@ export function MyModsPage({
                 creator={entry.creator}
                 picture={entry.picture || LOCAL_MOD_PICTURE}
                 version={entry.version || undefined}
+                labels={listingLabels(entry.listing)}
                 state={entryTileState(entry, snapshot.gameRunning)}
                 onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>
@@ -307,6 +309,7 @@ export function MyModsPage({
                 creator={entry.creator}
                 picture={entry.picture || LOCAL_MOD_PICTURE}
                 version={entry.version || undefined}
+                labels={listingLabels(entry.listing)}
                 state={entryTileState(entry, snapshot.gameRunning)}
                 onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>

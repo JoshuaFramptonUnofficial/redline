@@ -1,6 +1,6 @@
 [package]
 name = "redline"
-version = "0.2.1"
+version = "0.2.2"
 description = "Redline, the mod launcher for The War of the Worlds: Red Horizon"
 authors = ["JoshuaFramptonUnofficial"]
 edition = "2024"

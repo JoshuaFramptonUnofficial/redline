@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { CloudOff, LayoutGrid, LayoutList, RefreshCw, Search } from "lucide-react";
 import type { CatalogueStatus, InstallProgressEvent } from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
+import { listingLabels } from "@/catalogue/labels";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
 import {
   Button,
@@ -383,7 +384,7 @@ export function BrowsePage({
                   creator={listing.creator}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
-                  testing={Boolean(listing.testing)}
+                  labels={listingLabels(listing)}
                   state={state}
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}
@@ -405,7 +406,7 @@ export function BrowsePage({
                   creator={listing.creator}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
-                  testing={Boolean(listing.testing)}
+                  labels={listingLabels(listing)}
                   state={state}
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}

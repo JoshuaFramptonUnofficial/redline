@@ -823,3 +823,111 @@ describe("resolveDeepLink: what a wotwmods://mod/<id> link does", () => {
     expect(outcome.action === "open" && outcome.listingId).toBe(solo.id);
   });
 });
+
+describe("featured-first default Browse sorting", () => {
+  const featuredHigh = makeListing({
+    id: "featured.high",
+    title: "Featured High",
+    category: "creature",
+    labels: ["featured"],
+    versions: [makeVersion({ date: "2026-12-01" })],
+  });
+  const featuredLow = makeListing({
+    id: "featured.low",
+    title: "Featured Low",
+    category: "sound_pack",
+    labels: ["featured", "updated"],
+    versions: [makeVersion({ date: "2026-11-15" })],
+  });
+  const regularTop = makeListing({
+    id: "regular.top",
+    title: "Regular Top",
+    category: "creature",
+    versions: [makeVersion({ date: "2026-12-10" })],
+  });
+  const regularLow = makeListing({
+    id: "regular.low",
+    title: "Regular Low",
+    category: "sound_pack",
+    labels: ["testing"],
+    versions: [makeVersion({ date: "2026-11-01" })],
+  });
+
+  const listings = [regularTop, featuredLow, regularLow, featuredHigh];
+  const counts: DownloadCountsMap = {
+    "regular.top": { total: 5000, recent7d: 900 },
+    "featured.high": { total: 300, recent7d: 50 },
+    "featured.low": { total: 100, recent7d: 10 },
+    "regular.low": { total: 200, recent7d: 20 },
+  };
+
+  it("floats featured listings above non-featured listings in default Popular sort while preserving relative order", () => {
+    const results = filterAndSortListings(listings, DEFAULT_BROWSE_FILTERS, {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    });
+    expect(results.map((item) => item.listing.id)).toEqual([
+      "featured.high",
+      "featured.low",
+      "regular.top",
+      "regular.low",
+    ]);
+  });
+
+  it("keeps favourites pinned at the very top while floating featured within each group", () => {
+    const results = filterAndSortListings(listings, DEFAULT_BROWSE_FILTERS, {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(["regular.low", "featured.low"]),
+      downloadCounts: counts,
+    });
+    expect(results.map((item) => item.listing.id)).toEqual([
+      "featured.low",
+      "regular.low",
+      "featured.high",
+      "regular.top",
+    ]);
+  });
+
+  it("works seamlessly with search and kind filters", () => {
+    const creatures = filterAndSortListings(listings, filtersWith({ kinds: ["creature"] }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    });
+    expect(creatures.map((item) => item.listing.id)).toEqual(["featured.high", "regular.top"]);
+
+    const searched = filterAndSortListings(listings, filtersWith({ search: "low" }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    });
+    expect(searched.map((item) => item.listing.id)).toEqual(["featured.low", "regular.low"]);
+  });
+
+  it("preserves strict ordering for explicit non-default sorts (downloads, newest, updated)", () => {
+    const byDownloads = filterAndSortListings(listings, filtersWith({ sort: "downloads" }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    });
+    expect(byDownloads.map((item) => item.listing.id)).toEqual([
+      "regular.top",
+      "featured.high",
+      "regular.low",
+      "featured.low",
+    ]);
+
+    const byUpdated = filterAndSortListings(listings, filtersWith({ sort: "updated" }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+      downloadCounts: counts,
+    });
+    expect(byUpdated.map((item) => item.listing.id)).toEqual([
+      "regular.top",
+      "featured.high",
+      "featured.low",
+      "regular.low",
+    ]);
+  });
+});

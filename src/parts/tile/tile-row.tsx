@@ -1,5 +1,6 @@
+import { listingLabels } from "@/catalogue/labels";
 import { cn } from "@/lib/utils";
-import { ProgressRing, Switch, TestingPill } from "@/parts/controls";
+import { ListingLabelPills, ProgressRing, Switch } from "@/parts/controls";
 import type { TileProps } from "./tile";
 import {
   CautionTape,
@@ -18,6 +19,7 @@ export function TileRow({
   picture,
   version,
   testing = false,
+  labels,
   state,
   onOpen,
   onToggle,
@@ -32,6 +34,10 @@ export function TileRow({
   const hasVersion = look.showVersion && Boolean(version);
   const hasControls = Boolean(onFavourite) || look.strip !== "none" || hasVersion || hasUpdate;
   const percent = clampPercent(state.installing);
+  const activeLabels = listingLabels({
+    labels: labels ? [...labels] : undefined,
+    testing,
+  });
 
   return (
     <article
@@ -71,9 +77,9 @@ export function TileRow({
         <div className="truncate text-small leading-[16px] text-second">{creator}</div>
       </div>
 
-      {testing && (
+      {activeLabels.length > 0 && (
         <div className="relative z-10 shrink-0">
-          <TestingPill />
+          <ListingLabelPills labels={activeLabels} />
         </div>
       )}
 

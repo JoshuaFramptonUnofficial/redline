@@ -22,6 +22,13 @@ export { Sheet, type SheetProps } from "./sheet";
 export { Switch, type SwitchProps } from "./switch";
 export { Tabs, type TabOption, type TabsProps } from "./tabs";
 export {
+  LabelPill,
+  ListingLabelPills,
+  LABEL_PILL_HOVER,
+  type LabelPillProps,
+  type ListingLabelPillsProps,
+} from "./label-pill";
+export {
   TestingPill,
   TESTING_PILL_HOVER,
   type TestingPillProps,

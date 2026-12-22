@@ -1,3 +1,4 @@
+import { isListingFeatured } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { kindLabel } from "./kinds";
 
@@ -437,8 +438,9 @@ function matchesSearch(listing: CatalogueListing, query: string): boolean {
  * Filters and sorts catalogue listings for Browse.
  * Always hides `brokenForBuilds` listings and pack-only parts (a pack's own mods are reached
  * through the pack's page), and always pins favourites to the top while preserving the chosen
- * sort order within favourites and non-favourites. A pack sorts by the summed downloads of its
- * parts.
+ * sort order within favourites and non-favourites. In the default `popular` sort, listings with
+ * the `"featured"` label float above non-featured listings while preserving their relative order.
+ * A pack sorts by the summed downloads of its parts.
  */
 export function filterAndSortListings(
   listings: readonly CatalogueListing[],
@@ -470,6 +472,11 @@ export function filterAndSortListings(
 
     switch (filters.sort) {
       case "popular": {
+        const aFeatured = isListingFeatured(a.listing);
+        const bFeatured = isListingFeatured(b.listing);
+        if (aFeatured !== bFeatured) {
+          return aFeatured ? -1 : 1;
+        }
         const recentDiff = (counts[b.listing.id]?.recent7d ?? 0) - (counts[a.listing.id]?.recent7d ?? 0);
         if (recentDiff !== 0) return recentDiff;
         const dateDiff = compareDateDesc(
