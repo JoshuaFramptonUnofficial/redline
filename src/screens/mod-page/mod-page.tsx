@@ -136,9 +136,11 @@ export interface ModPageProps {
   videoInApp?: boolean;
   /** Gives the checked 11-character id for the frame. */
   loadVideoEmbedId?: () => Promise<string>;
+  /** Initial tab to display (defaults to "about"). */
+  initialTab?: ModTabId;
 }
 
-type ModTabId =
+export type ModTabId =
   | "about"
   | "pictures"
   | "patch-notes"
@@ -209,9 +211,10 @@ export function ModPage({
   onOpenVideo,
   videoInApp = false,
   loadVideoEmbedId,
+  initialTab = "about",
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
-  const [activeTab, setActiveTab] = useState<ModTabId>("about");
+  const [activeTab, setActiveTab] = useState<ModTabId>(initialTab);
   const [selectedPicture, setSelectedPicture] = useState(0);
   const [selectedOptional, setSelectedOptional] = useState<Set<string>>(() =>
     initialOptionalParts(listing.parts),
@@ -221,7 +224,7 @@ export function ModPage({
 
   if (trackedListingId !== listing.id) {
     setTrackedListingId(listing.id);
-    setActiveTab("about");
+    setActiveTab(initialTab);
     setSelectedPicture(0);
     setSelectedOptional(initialOptionalParts(listing.parts));
     setFailedPictures({});
@@ -1640,6 +1643,11 @@ export function ModPage({
                       )
                     : null;
                   const partTitle = partListing?.title ?? part.modId;
+                  const partCreator = partListing?.creator?.trim() ?? "";
+                  const showPartCreator =
+                    partCreator.length > 0 &&
+                    partCreator.toLowerCase() !==
+                      listing.creator.trim().toLowerCase();
                   const partVersionLabel = partInstalled
                     ? partInstalled.version.trim() ||
                       partAvailability?.recommendedVersion?.version ||
@@ -1667,6 +1675,11 @@ export function ModPage({
                             toggleOptionalPart(part.modId, next)
                           }
                         />
+                        {showPartCreator && (
+                          <span className="text-small text-second">
+                            by {partCreator}
+                          </span>
+                        )}
                         <span className="text-small text-second">
                           {part.required ? "Required" : "Optional"}
                         </span>

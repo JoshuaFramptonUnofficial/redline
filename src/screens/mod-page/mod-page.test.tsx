@@ -296,3 +296,39 @@ describe("a Tool on Linux", () => {
     );
   });
 });
+
+describe("cross-creator pack part attribution", () => {
+  const sameCreatorPart = listing({
+    id: "05-base",
+    title: "05 Base Model",
+    creator: "  creator a  ",
+    packOnly: true,
+  });
+  const otherCreatorPart = listing({
+    id: "05-cyan-hud",
+    title: "Cyan HUD",
+    creator: "ztmy",
+  });
+  const mixedPack = listing({
+    id: "05-faithful",
+    kind: "pack",
+    title: "05 Faithful",
+    creator: "Creator A",
+    parts: [
+      { modId: "05-base", required: true },
+      { modId: "05-cyan-hud", required: false },
+    ],
+  });
+
+  it("shows 'by <creator>' only when a part's creator differs from the pack's creator", () => {
+    const html = render({
+      listing: mixedPack,
+      allListings: [mixedPack, sameCreatorPart, otherCreatorPart],
+      initialTab: "pack",
+    });
+    expect(html).toContain("05 Base Model");
+    expect(html).toContain("Cyan HUD");
+    expect(html).toContain("by ztmy");
+    expect(html).not.toMatch(/by\s+creator a/i);
+  });
+});
