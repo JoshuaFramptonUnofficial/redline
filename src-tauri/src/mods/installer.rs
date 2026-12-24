@@ -933,7 +933,6 @@ where
     ensure_not_reparse_point(part_path).map_err(DownloadAttemptError::Transport)?;
     let file = if resume_offset > 0 {
         fs::OpenOptions::new()
-            .write(true)
             .append(true)
             .open(part_path)
             .map_err(|error| {

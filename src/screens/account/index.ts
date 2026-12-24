@@ -15,3 +15,4 @@ export {
   mergeFavourites,
   playerReportToBugReport,
 } from "./account-logic";
+export { useAccount, type UseAccountOptions } from "./use-account";

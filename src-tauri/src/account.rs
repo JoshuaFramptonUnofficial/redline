@@ -420,9 +420,9 @@ pub fn validate_authorize_url(raw: &str, policy: ApiHostPolicy) -> Result<String
     #[cfg(any(dev, test))]
     if policy == ApiHostPolicy::LoopbackOnly
         && parsed.scheme() == "http"
-        && parsed
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"))
+        && parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
+        })
     {
         return Ok(trimmed.to_string());
     }
@@ -626,7 +626,10 @@ pub async fn pull_sync(
         return Err("Your session expired. Sign in with Discord again.".to_string());
     }
     if !status.is_success() {
-        return Err(parse_error_message(&bytes, "Could not load cloud sync data."));
+        return Err(parse_error_message(
+            &bytes,
+            "Could not load cloud sync data.",
+        ));
     }
     serde_json::from_slice::<CloudSyncData>(&bytes)
         .map_err(|_| "The server returned unexpected cloud sync data.".to_string())
@@ -642,8 +645,8 @@ pub async fn push_sync(
     let token = require_bearer_token(config_dir)?;
     let endpoint = build_api_endpoint(api_base, "/api/player/sync", policy)?;
     let client = build_http_client()?;
-    let body = serde_json::to_vec(payload)
-        .map_err(|_| "Could not encode cloud sync data.".to_string())?;
+    let body =
+        serde_json::to_vec(payload).map_err(|_| "Could not encode cloud sync data.".to_string())?;
     let response = client
         .put(endpoint)
         .bearer_auth(&token)
@@ -659,7 +662,10 @@ pub async fn push_sync(
         return Err("Your session expired. Sign in with Discord again.".to_string());
     }
     if !status.is_success() {
-        return Err(parse_error_message(&bytes, "Could not save cloud sync data."));
+        return Err(parse_error_message(
+            &bytes,
+            "Could not save cloud sync data.",
+        ));
     }
     serde_json::from_slice::<CloudSyncData>(&bytes)
         .map_err(|_| "The server returned unexpected cloud sync data.".to_string())
@@ -707,11 +713,10 @@ pub async fn edit_report(
         return Err("Invalid report ID.".to_string());
     }
     let token = require_bearer_token(config_dir)?;
-    let endpoint =
-        build_api_endpoint(api_base, &format!("/api/player/reports/{trimmed}"), policy)?;
+    let endpoint = build_api_endpoint(api_base, &format!("/api/player/reports/{trimmed}"), policy)?;
     let client = build_http_client()?;
-    let body = serde_json::to_vec(patch)
-        .map_err(|_| "Could not encode report edits.".to_string())?;
+    let body =
+        serde_json::to_vec(patch).map_err(|_| "Could not encode report edits.".to_string())?;
     let response = client
         .patch(endpoint)
         .bearer_auth(&token)
@@ -746,8 +751,7 @@ pub async fn delete_report(
         return Err("Invalid report ID.".to_string());
     }
     let token = require_bearer_token(config_dir)?;
-    let endpoint =
-        build_api_endpoint(api_base, &format!("/api/player/reports/{trimmed}"), policy)?;
+    let endpoint = build_api_endpoint(api_base, &format!("/api/player/reports/{trimmed}"), policy)?;
     let client = build_http_client()?;
     let response = client
         .delete(endpoint)
@@ -762,7 +766,10 @@ pub async fn delete_report(
         return Err("Your session expired. Sign in with Discord again.".to_string());
     }
     if !status.is_success() {
-        return Err(parse_error_message(&bytes, "Could not withdraw that report."));
+        return Err(parse_error_message(
+            &bytes,
+            "Could not withdraw that report.",
+        ));
     }
     Ok(())
 }
@@ -811,8 +818,7 @@ pub async fn get_support_thread(
         return Err("Invalid support ticket ID.".to_string());
     }
     let token = require_bearer_token(config_dir)?;
-    let endpoint =
-        build_api_endpoint(api_base, &format!("/api/player/support/{trimmed}"), policy)?;
+    let endpoint = build_api_endpoint(api_base, &format!("/api/player/support/{trimmed}"), policy)?;
     let client = build_http_client()?;
     let response = client
         .get(endpoint)
@@ -903,7 +909,8 @@ mod tests {
         fn new(label: &str) -> Self {
             let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
-            let path = std::env::temp_dir().join(format!("redline-account-test-{label}-{pid}-{id}"));
+            let path =
+                std::env::temp_dir().join(format!("redline-account-test-{label}-{pid}-{id}"));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp dir");
             Self { path }
@@ -1077,10 +1084,10 @@ mod tests {
                     let lower = line.to_ascii_lowercase();
                     if let Some(rest) = lower.strip_prefix("content-length:") {
                         content_length = rest.trim().parse().unwrap_or(0);
-                    } else if lower.starts_with("authorization:") {
-                        if let Some((_, val)) = line.split_once(':') {
-                            auth_header = Some(val.trim().to_string());
-                        }
+                    } else if lower.starts_with("authorization:")
+                        && let Some((_, val)) = line.split_once(':')
+                    {
+                        auth_header = Some(val.trim().to_string());
                     }
                 }
                 let mut body_bytes = vec![0u8; content_length];
@@ -1123,7 +1130,10 @@ mod tests {
 
         let (base_url, _server) = spawn_mock_server(move |method, path, auth, body| {
             if let Some(h) = auth {
-                saw_auth_clone.lock().unwrap().push(format!("{method} {path} -> {h}"));
+                saw_auth_clone
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path} -> {h}"));
             }
             match (method, path) {
                 ("POST", "/auth/launcher/discord/start") => (
@@ -1175,7 +1185,11 @@ mod tests {
             let started = start_discord_login(&base_url, ApiHostPolicy::LoopbackOnly)
                 .await
                 .expect("start");
-            assert!(started.authorize_url.starts_with("https://discord.com/oauth2/authorize"));
+            assert!(
+                started
+                    .authorize_url
+                    .starts_with("https://discord.com/oauth2/authorize")
+            );
 
             let acct = complete_login(
                 dir.path(),

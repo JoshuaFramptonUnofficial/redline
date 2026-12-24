@@ -204,3 +204,51 @@ export function playerReportToBugReport(item: PlayerReportSummary): BugReport {
     attachments: [],
   };
 }
+
+/** What this PC and the cloud agreed on after the last sync; kept per account. */
+export interface SyncBase {
+  favourites: string[];
+  /** This PC's preferences at that sync, so a later change here can be told apart. */
+  preferences: CloudPreferences;
+}
+
+/** Order-independent equality for the flat preferences object. */
+export function samePreferences(a: CloudPreferences, b: CloudPreferences): boolean {
+  const flat = (prefs: CloudPreferences) =>
+    JSON.stringify(
+      Object.entries(prefs)
+        .filter(([, value]) => value !== undefined && value !== null)
+        .sort(([left], [right]) => left.localeCompare(right)),
+    );
+  return flat(a) === flat(b);
+}
+
+/**
+ * Three-way favourites merge: an id added on either side is kept, and one removed on either side
+ * since the last sync stays removed. With no earlier sync it is a plain union.
+ */
+export function mergeFavouritesSinceSync(
+  local: readonly string[],
+  cloud: readonly string[],
+  base: readonly string[] | null,
+): string[] {
+  const union = mergeFavourites(local, cloud);
+  if (!base) return union;
+  const here = new Set(local);
+  const there = new Set(cloud);
+  const known = new Set(base);
+  return union.filter((id) => !known.has(id) || (here.has(id) && there.has(id)));
+}
+
+/**
+ * Which preferences the automatic sync stores in the cloud. This PC's win only once they were
+ * changed here after a sync, so signing in on a new PC never overwrites the saved ones.
+ */
+export function choosePreferencesToStore(
+  local: CloudPreferences,
+  cloud: CloudPreferences,
+  base: CloudPreferences | null,
+): CloudPreferences {
+  if (Object.keys(cloud).length === 0) return local;
+  return base && !samePreferences(local, base) ? local : cloud;
+}

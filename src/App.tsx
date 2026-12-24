@@ -3,6 +3,8 @@ import { Compass, Cpu, Home, LayoutGrid, MessageSquare } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
+  CloudLoadout,
+  EditReportInput,
   CacheStatus,
   CatalogueStatus,
   DefenderChoice,
@@ -60,6 +62,13 @@ import {
   showLaunchOptionsNotice,
 } from "@/screens/first-run";
 import { HomePage, NewsPage } from "@/screens/home";
+import {
+  AccountPromoDialog,
+  AccountSheet,
+  playerReportToBugReport,
+  useAccount,
+  type ApplyLoadoutResult,
+} from "@/screens/account";
 import {
   buildEnableChain,
   buildInstallChain,
@@ -2821,6 +2830,101 @@ export default function App() {
       });
   }, []);
 
+  const account = useAccount({
+    ready: settingsLoaded,
+    settings,
+    updatePrefs,
+    favourites: favouritesList,
+    onFavouritesChanged: setFavouritesList,
+    onChangeSettings: handleChangeSettings,
+    onChangeUpdatePrefs: persistUpdatePrefs,
+  });
+  const accountId = account.account?.id ?? null;
+
+  // Signing in or out changes which board reports are the player's own.
+  useEffect(() => {
+    setReportsRefreshTick((prev) => prev + 1);
+  }, [accountId]);
+
+  // Loadouts hold catalogue ids only. Tools have no on/off switch, so they are never part of one.
+  const enabledCatalogueModIds = useMemo(
+    () =>
+      installedItems.flatMap((item) =>
+        item.listingId !== null && item.enabled && extraKindsRef.current.get(item.id) !== "tool"
+          ? [item.listingId]
+          : [],
+      ),
+    [installedItems],
+  );
+
+  const handleApplyLoadout = useCallback(
+    async (loadout: CloudLoadout): Promise<ApplyLoadoutResult> => {
+      const wanted = new Set(loadout.enabledModIds);
+      const switchable = displacementRef.current.items.filter(
+        (item) => item.listingId !== null && extraKindsRef.current.get(item.id) !== "tool",
+      );
+      const missingModIds = loadout.enabledModIds
+        .filter((id) => !switchable.some((item) => item.listingId === id))
+        .map((id) => allListings.find((entry) => entry.id === id)?.title ?? id);
+      const changes = [
+        ...switchable.filter((item) => item.enabled && !wanted.has(item.listingId ?? "")),
+        ...switchable.filter((item) => !item.enabled && wanted.has(item.listingId ?? "")),
+      ];
+      const fail = (error: string) => ({ appliedCount: 0, missingModIds, error });
+      try {
+        for (const item of changes) {
+          const result = await setEnabledById(item.id, !item.enabled);
+          if (result.outcome === "gameRunning") {
+            return fail("Close the game first, then apply the loadout again.");
+          }
+          if (result.outcome === "conflict" || result.outcome === "error") {
+            return fail(result.reason);
+          }
+        }
+      } catch (error) {
+        void refreshMods();
+        return fail(typeof error === "string" ? error : "Could not apply that loadout.");
+      }
+      return { appliedCount: wanted.size - missingModIds.length, missingModIds };
+    },
+    [allListings, setEnabledById, refreshMods],
+  );
+
+  const handleEditReport = useCallback(
+    async (reportId: string, patch: EditReportInput): Promise<BugReport> => {
+      const updated = await account.editReport(reportId, patch);
+      const merge = (item: BugReport): BugReport =>
+        item.id === reportId
+          ? {
+              ...item,
+              title: updated.title,
+              description: updated.description,
+              steps: updated.steps,
+              authorDisplayName: updated.authorDisplayName,
+              editedAt: updated.editedAt,
+              updatedAt: updated.updatedAt,
+            }
+          : item;
+      setOpenReport((prev) => (prev ? merge(prev) : prev));
+      setBoardReports((prev) => prev.map(merge));
+      setMyReportsSnapshot((prev) => ({ ...prev, reports: prev.reports.map(merge) }));
+      return playerReportToBugReport(updated);
+    },
+    [account.editReport],
+  );
+
+  const handleDeleteReport = useCallback(
+    async (reportId: string) => {
+      await account.deleteReport(reportId);
+      const others = (item: BugReport) => item.id !== reportId;
+      setOpenReport((prev) => (prev?.id === reportId ? null : prev));
+      setBoardReports((prev) => prev.filter(others));
+      setMyReportsSnapshot((prev) => ({ ...prev, reports: prev.reports.filter(others) }));
+      setReportsRefreshTick((prev) => prev + 1);
+    },
+    [account.deleteReport],
+  );
+
   const handleDismissNotice = useCallback((id: string) => {
     setDismissedNoticeIds((prev) => new Set(prev).add(id));
   }, []);
@@ -3298,10 +3402,13 @@ export default function App() {
         onLoadAttachmentPoster={handleLoadReportAttachmentPoster}
         onLoadClip={handleLoadReportClip}
         onSaveAttachment={handleSaveReportAttachment}
+        onEditReport={accountId ? handleEditReport : undefined}
+        onDeleteReport={accountId ? handleDeleteReport : undefined}
       />
     ) : reportFormOpen ? (
       <ReportFormPage
         key={reportFormKey}
+        signedInAccount={account.account}
         listings={allListings}
         installedMods={reportableItems}
         gameBuild={readyGame.build}
@@ -3474,6 +3581,12 @@ export default function App() {
           setSettingsOpen(true);
           void refreshCache();
         }}
+        onAccount={account.openSheet}
+        account={
+          account.account
+            ? { displayName: account.account.displayName, signedIn: true }
+            : null
+        }
         notices={frameNotices}
         onDismissNotice={handleDismissNotice}
         offline={isOfflineIndicator}
@@ -3669,6 +3782,69 @@ export default function App() {
               }
             : undefined
         }
+      />
+
+      <AccountSheet
+        open={account.sheetOpen}
+        onClose={account.closeSheet}
+        account={account.account}
+        authBusy={account.authBusy}
+        waitingForBrowser={account.waitingForBrowser}
+        authError={account.authError}
+        authSuccessMessage={account.authSuccessMessage}
+        onStartDiscordLogin={account.startLogin}
+        onCompleteLogin={account.completeLogin}
+        onLogout={account.logout}
+        syncData={account.syncData}
+        syncing={account.syncing}
+        syncMessage={account.syncMessage}
+        localFavouritesCount={favouritesList.length}
+        enabledCatalogueModIds={enabledCatalogueModIds}
+        listings={allListings}
+        onSyncNow={account.syncNow}
+        onRestoreFromCloud={account.restoreFromCloud}
+        onSaveLoadout={(name) => account.saveLoadout(name, enabledCatalogueModIds)}
+        onApplyLoadout={handleApplyLoadout}
+        onDeleteLoadout={account.deleteLoadout}
+        supportTickets={account.supportTickets}
+        supportLoading={account.supportLoading}
+        supportError={account.supportError}
+        onRefreshSupport={account.refreshSupport}
+        onLoadSupportThread={account.loadSupportThread}
+        onReplySupport={account.replySupport}
+        onNewSupportRequest={() => {
+          account.closeSheet();
+          handleOpenSupport();
+        }}
+        playerReports={account.playerReports}
+        reportsLoading={account.reportsLoading}
+        reportsError={account.reportsError}
+        onRefreshReports={account.refreshReports}
+        onOpenReport={(report) => {
+          account.closeSheet();
+          setSupportOpen(false);
+          setOpenReport(playerReportToBugReport(report));
+        }}
+        onWithdrawReport={async (reportId) => {
+          try {
+            await handleDeleteReport(reportId);
+          } catch (error) {
+            account.setReportsError(
+              typeof error === "string" ? error : "Could not withdraw that report.",
+            );
+          }
+        }}
+      />
+
+      <AccountPromoDialog
+        open={account.showPrompt}
+        busy={account.authBusy}
+        onDismiss={account.dismissPrompt}
+        onSignIn={() => {
+          account.dismissPrompt();
+          account.openSheet();
+          void account.startLogin();
+        }}
       />
 
       {/* Dependencies: what an install or switch-on needs, or what a switch-off or removal affects. */}
