@@ -119,6 +119,8 @@ struct CreateReportJsonBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     not_working_on_build: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    show_author_name: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     turnstile_token: Option<&'a str>,
 }
 
@@ -279,6 +281,17 @@ pub async fn list_reports(
     policy: ApiHostPolicy,
     filter: &ListReportsFilter,
 ) -> PagedBugReports {
+    list_reports_with_auth(api_base, policy, filter, None).await
+}
+
+/// Fetches public bug reports via `GET /reports` or `GET /reports/:modId`, attaching
+/// an optional player Bearer token so responses include `isMine`.
+pub async fn list_reports_with_auth(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    filter: &ListReportsFilter,
+    bearer_token: Option<&str>,
+) -> PagedBugReports {
     let is_launcher_filter = filter.subject.is_some_and(ReportSubject::is_about_launcher);
     let single_mod = if is_launcher_filter {
         None
@@ -362,7 +375,11 @@ pub async fn list_reports(
     let Ok(client) = build_http_client(READ_TIMEOUT) else {
         return offline_page(filter);
     };
-    let Ok(response) = client.get(endpoint).send().await else {
+    let mut req = client.get(endpoint);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let Ok(response) = req.send().await else {
         return offline_page(filter);
     };
     if !response.status().is_success() {
@@ -465,6 +482,16 @@ pub async fn fetch_reports_batch(
     policy: ApiHostPolicy,
     ids: &[String],
 ) -> Result<Vec<BugReport>, String> {
+    fetch_reports_batch_with_auth(api_base, policy, ids, None).await
+}
+
+/// Fetches live bug report details via `GET /reports/batch?ids=...` with optional player auth.
+pub async fn fetch_reports_batch_with_auth(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    ids: &[String],
+    bearer_token: Option<&str>,
+) -> Result<Vec<BugReport>, String> {
     let mut unique_ids: Vec<String> = Vec::new();
     for raw in ids {
         let trimmed = raw.trim();
@@ -486,8 +513,11 @@ pub async fn fetch_reports_batch(
             pairs.append_pair("ids", &chunk.join(","));
         }
 
-        let response = client
-            .get(endpoint)
+        let mut req = client.get(endpoint);
+        if let Some(token) = bearer_token {
+            req = req.bearer_auth(token);
+        }
+        let response = req
             .send()
             .await
             .map_err(|_| "Can't reach the bug reports server.".to_string())?;
@@ -518,6 +548,17 @@ pub async fn send_bug_report(
     policy: ApiHostPolicy,
     input: &SubmitBugReportInput,
     files: &[MultipartFile],
+) -> ApiSubmitReportOutcome {
+    send_bug_report_with_auth(api_base, policy, input, files, None).await
+}
+
+/// Sends a bug report to `POST /reports` with optional player Bearer authentication.
+pub async fn send_bug_report_with_auth(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    input: &SubmitBugReportInput,
+    files: &[MultipartFile],
+    bearer_token: Option<&str>,
 ) -> ApiSubmitReportOutcome {
     let normalized = match normalize_and_validate_submit_input(input.clone()) {
         Ok(valid) => valid,
@@ -569,6 +610,7 @@ pub async fn send_bug_report(
             steps: (!is_suggestion).then_some(normalized.steps.as_str()),
             reporter_discord: discord_opt,
             not_working_on_build: (!is_suggestion).then_some(normalized.not_working_on_build),
+            show_author_name: normalized.show_author_name,
             turnstile_token: turnstile_opt,
         };
         match serde_json::to_vec(&payload) {
@@ -639,6 +681,16 @@ pub async fn send_bug_report(
                 value: discord.to_string(),
             });
         }
+        if let Some(show_author) = normalized.show_author_name {
+            fields.push(MultipartField {
+                name: "showAuthorName".to_string(),
+                value: if show_author {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                },
+            });
+        }
         if let Some(token) = turnstile_opt {
             fields.push(MultipartField {
                 name: "turnstileToken".to_string(),
@@ -648,13 +700,14 @@ pub async fn send_bug_report(
         encode_multipart_form_data(&fields, files)
     };
 
-    let response = match client
+    let mut req = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, content_type)
-        .body(body)
-        .send()
-        .await
-    {
+        .body(body);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let response = match req.send().await {
         Ok(resp) => resp,
         Err(_) => {
             return ApiSubmitReportOutcome::Unreachable(
@@ -993,6 +1046,16 @@ pub async fn send_support_request(
     policy: ApiHostPolicy,
     input: &SubmitSupportInput,
 ) -> ApiSubmitSupportOutcome {
+    send_support_request_with_auth(api_base, policy, input, None).await
+}
+
+/// Sends a support request to `POST /support` with optional player Bearer authentication.
+pub async fn send_support_request_with_auth(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    input: &SubmitSupportInput,
+    bearer_token: Option<&str>,
+) -> ApiSubmitSupportOutcome {
     let endpoint = match build_api_endpoint(api_base, "/support", policy) {
         Ok(url) => url,
         Err(reason) => return ApiSubmitSupportOutcome::Unreachable(reason),
@@ -1028,13 +1091,14 @@ pub async fn send_support_request(
         }
     };
 
-    let response = match client
+    let mut req = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-    {
+        .body(body);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let response = match req.send().await {
         Ok(resp) => resp,
         Err(_) => {
             return ApiSubmitSupportOutcome::Unreachable(

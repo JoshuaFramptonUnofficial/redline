@@ -5,7 +5,9 @@ import {
   clampInstallPercent,
   formatBytes,
   formatCount,
+  formatDownloadBytesPair,
   formatInstallStage,
+  formatPausedSummary,
   formatShortDate,
   initialOptionalParts,
   selectedPackPartIds,
@@ -144,9 +146,33 @@ describe("pack-part selection helpers", () => {
 describe("install progress helpers", () => {
   it("maps each install stage to its single-word label", () => {
     expect(formatInstallStage("downloading")).toBe("Downloading");
+    expect(formatInstallStage("paused")).toBe("Paused");
     expect(formatInstallStage("verifying")).toBe("Checking");
     expect(formatInstallStage("scanning")).toBe("Scanning");
     expect(formatInstallStage("installing")).toBe("Installing");
+  });
+
+  it("formats paused download summary and byte progress pairs", () => {
+    const GIB = 1024 * 1024 * 1024;
+    expect(formatDownloadBytesPair(Math.round(1.2 * GIB), Math.round(2.8 * GIB))).toBe(
+      "1.2 GB / 2.8 GB",
+    );
+    expect(formatDownloadBytesPair(0, Math.round(2 * GIB))).toBe("0 B / 2 GB");
+    expect(formatDownloadBytesPair(100, 0)).toBeNull();
+    expect(
+      formatPausedSummary({
+        percent: 42,
+        downloadedBytes: Math.round(1.2 * GIB),
+        totalBytes: Math.round(2.8 * GIB),
+      }),
+    ).toBe("Paused · 42% (1.2 GB / 2.8 GB)");
+    expect(
+      formatPausedSummary({
+        percent: 55,
+        downloadedBytes: 0,
+        totalBytes: 0,
+      }),
+    ).toBe("Paused · 55%");
   });
 
   it("clamps and rounds install progress percentages to 0..100", () => {

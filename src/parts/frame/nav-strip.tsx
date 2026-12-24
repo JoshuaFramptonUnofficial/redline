@@ -1,4 +1,4 @@
-import { Settings, type LucideIcon } from "lucide-react";
+import { Settings, User, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge, HoverText } from "@/parts/controls";
 
@@ -11,15 +11,39 @@ export interface PageEntry {
   tooltip?: string;
 }
 
+export interface NavStripAccount {
+  displayName: string;
+  signedIn: boolean;
+}
+
 export interface NavStripProps {
   pages: PageEntry[];
   active: string;
   onNavigate(id: string): void;
   onSettings?(): void;
+  onAccount?(): void;
+  account?: NavStripAccount | null;
   className?: string;
 }
 
-export function NavStrip({ pages, active, onNavigate, onSettings, className }: NavStripProps) {
+function accountInitial(displayName: string): string {
+  const trimmed = displayName.trim();
+  if (!trimmed) return "?";
+  return trimmed.charAt(0).toUpperCase();
+}
+
+export function NavStrip({
+  pages,
+  active,
+  onNavigate,
+  onSettings,
+  onAccount,
+  account,
+  className,
+}: NavStripProps) {
+  const signedIn = Boolean(account?.signedIn && account.displayName.trim().length > 0);
+  const accountTooltip = signedIn ? `Account · ${account!.displayName}` : "Account";
+
   return (
     <nav
       aria-label="Navigation"
@@ -70,18 +94,49 @@ export function NavStrip({ pages, active, onNavigate, onSettings, className }: N
         })}
       </div>
 
-      {onSettings ? (
-        <div className="mt-auto">
-          <HoverText text="Settings" side="right">
-            <button
-              type="button"
-              aria-label="Settings"
-              onClick={onSettings}
-              className="inline-flex size-10 cursor-pointer items-center justify-center rounded-lg text-second transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) hover:bg-hover hover:text-text active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
-            >
-              <Settings className="size-5" aria-hidden="true" />
-            </button>
-          </HoverText>
+      {onSettings || onAccount ? (
+        <div className="mt-auto flex flex-col items-center gap-2">
+          {onSettings ? (
+            <HoverText text="Settings" side="right">
+              <button
+                type="button"
+                aria-label="Settings"
+                onClick={onSettings}
+                className="inline-flex size-10 cursor-pointer items-center justify-center rounded-lg text-second transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) hover:bg-hover hover:text-text active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+              >
+                <Settings className="size-5" aria-hidden="true" />
+              </button>
+            </HoverText>
+          ) : null}
+          {onAccount ? (
+            <HoverText text={accountTooltip} side="right">
+              <button
+                type="button"
+                aria-label={accountTooltip}
+                onClick={onAccount}
+                className={cn(
+                  "relative inline-flex size-10 cursor-pointer items-center justify-center rounded-lg transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
+                  signedIn
+                    ? "bg-red/15 text-text hover:bg-red/25"
+                    : "text-second hover:bg-hover hover:text-text",
+                )}
+              >
+                {signedIn ? (
+                  <>
+                    <span className="inline-flex size-7 items-center justify-center rounded-full border border-red/40 bg-red/20 text-small font-bold text-text">
+                      {accountInitial(account!.displayName)}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-1.5 bottom-1.5 size-2 rounded-full bg-green ring-2 ring-window"
+                    />
+                  </>
+                ) : (
+                  <User className="size-5" aria-hidden="true" />
+                )}
+              </button>
+            </HoverText>
+          ) : null}
         </div>
       ) : null}
     </nav>

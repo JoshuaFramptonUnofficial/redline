@@ -763,6 +763,7 @@ mod tests {
             labels: Vec::new(),
             addons: Vec::new(),
             donation_link: None,
+            source_url: None,
             license: None,
             broken_for_builds: Vec::new(),
             video: None,

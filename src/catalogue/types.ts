@@ -102,6 +102,8 @@ export interface CatalogueListing {
   /** Always empty for now; its items are not defined yet. */
   addons: unknown[];
   donationLink: string | null;
+  /** Optional source code repository link on an allowlisted HTTPS host (GitHub, GitLab, Codeberg). */
+  sourceUrl?: string | null;
   /** Optional license label (e.g. "MIT", "All Rights Reserved"), omitted/null when blank. */
   license?: string | null;
   brokenForBuilds: number[];

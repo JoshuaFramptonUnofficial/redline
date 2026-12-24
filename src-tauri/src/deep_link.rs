@@ -17,12 +17,23 @@ use tauri::{Emitter as _, Manager as _};
 use crate::catalogue::is_valid_mod_id;
 use crate::window::MAIN_WINDOW;
 
-/// The one event the interface hears. Its payload is the validated id and nothing else.
+/// The one event the interface hears for mod links. Its payload is the validated id and nothing else.
 pub const OPEN_MOD_LINK_EVENT: &str = "redline://open-mod-link";
 
-/// The only thing a link may begin with. Case matters here on purpose: the website writes it
+/// The event emitted when a Discord sign-in callback (`wotwmods://auth?code=...`) arrives.
+/// Its payload is the validated one-time exchange code and nothing else.
+pub const AUTH_CODE_LINK_EVENT: &str = "redline://auth-code-link";
+
+/// The only thing a mod link may begin with. Case matters here on purpose: the website writes it
 /// in lower case, and Windows' own handling already lower-cases the scheme and host.
 const PREFIX: &str = "wotwmods://mod/";
+
+/// Accepted prefixes for an auth callback link (`wotwmods://auth?code=<c>` or `wotwmods://auth/?code=<c>`).
+const AUTH_PREFIX: &str = "wotwmods://auth?code=";
+const AUTH_PREFIX_SLASH: &str = "wotwmods://auth/?code=";
+
+const MIN_AUTH_CODE_LEN: usize = 8;
+const MAX_AUTH_CODE_LEN: usize = 128;
 
 /// Checks a raw link and returns the catalogue id inside it, or `None` for anything else.
 ///
@@ -44,16 +55,42 @@ pub fn parse_mod_link(raw: &str) -> Option<String> {
     }
 }
 
-#[derive(Default)]
-struct LinkState {
-    /// True once the interface has said it is listening.
-    ready: bool,
-    /// The newest link that arrived before that.
-    pending: Option<String>,
+/// Checks a raw auth callback link and returns the one-time exchange code, or `None` for anything else.
+///
+/// Strictly accepts `wotwmods://auth?code=<code_chars>` (with optional trailing slash before `?`),
+/// where `<code_chars>` is 8..=128 ASCII `[A-Za-z0-9_-]` characters only. Extra query parameters,
+/// fragments, spaces, percent-encoding, or any other host/scheme are refused.
+pub fn parse_auth_link(raw: &str) -> Option<String> {
+    let code = raw
+        .strip_prefix(AUTH_PREFIX)
+        .or_else(|| raw.strip_prefix(AUTH_PREFIX_SLASH))?;
+    if code.len() < MIN_AUTH_CODE_LEN || code.len() > MAX_AUTH_CODE_LEN {
+        return None;
+    }
+    if code
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(code.to_string())
+    } else {
+        None
+    }
 }
 
-/// Holds a link that arrives while the interface is still starting, so a cold start by a link
-/// does not lose it. Managed by Tauri; no command takes a link from the interface.
+#[derive(Default)]
+struct LinkState {
+    /// True once the interface has said it is listening for mod links.
+    ready: bool,
+    /// The newest mod link that arrived before that.
+    pending: Option<String>,
+    /// True once the interface has said it is listening for auth callback links.
+    auth_ready: bool,
+    /// The newest auth exchange code that arrived before that.
+    pending_auth_code: Option<String>,
+}
+
+/// Holds links that arrive while the interface is still starting, so a cold start by a link
+/// does not lose them. Managed by Tauri; no command takes a link from the interface.
 #[derive(Default)]
 pub struct DeepLinkRuntime {
     state: Mutex<LinkState>,
@@ -72,12 +109,32 @@ impl DeepLinkRuntime {
         }
     }
 
-    /// The interface is now listening: from here on links are emitted at once. Returns the id
-    /// that was waiting, once.
+    /// The interface is now listening for mod links: from here on links are emitted at once.
+    /// Returns the id that was waiting, once.
     fn mark_ready(&self) -> Option<String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ready = true;
         state.pending.take()
+    }
+
+    /// A validated auth exchange code has arrived. Returns it when the interface is listening;
+    /// otherwise keeps it (the newest wins) for [`Self::take_pending_auth_code`].
+    pub fn offer_auth_code(&self, code: String) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.auth_ready {
+            Some(code)
+        } else {
+            state.pending_auth_code = Some(code);
+            None
+        }
+    }
+
+    /// The interface is now listening for auth callback links: from here on codes are emitted at
+    /// once. Returns any code that arrived on cold start, once.
+    pub fn take_pending_auth_code(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.auth_ready = true;
+        state.pending_auth_code.take()
     }
 }
 
@@ -89,18 +146,21 @@ pub fn handle_urls<'a, R: tauri::Runtime>(
 ) {
     let mut accepted = false;
     for raw in urls {
-        match parse_mod_link(raw) {
-            Some(id) => {
-                accepted = true;
-                let runtime = app.state::<DeepLinkRuntime>();
-                if let Some(id) = runtime.offer(id) {
-                    let _ = app.emit(OPEN_MOD_LINK_EVENT, id);
-                }
+        if let Some(id) = parse_mod_link(raw) {
+            accepted = true;
+            let runtime = app.state::<DeepLinkRuntime>();
+            if let Some(id) = runtime.offer(id) {
+                let _ = app.emit(OPEN_MOD_LINK_EVENT, id);
             }
-            None => {
-                #[cfg(debug_assertions)]
-                eprintln!("[redline] deep link ignored: {raw:?}");
+        } else if let Some(code) = parse_auth_link(raw) {
+            accepted = true;
+            let runtime = app.state::<DeepLinkRuntime>();
+            if let Some(code) = runtime.offer_auth_code(code) {
+                let _ = app.emit(AUTH_CODE_LINK_EVENT, code);
             }
+        } else {
+            #[cfg(debug_assertions)]
+            eprintln!("[redline] deep link ignored: {raw:?}");
         }
     }
     if accepted {
@@ -117,11 +177,18 @@ pub fn bring_to_front<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// The interface says it is listening. It gets back the link that came before it was ready
-/// (a cold start by a link), if any, exactly once. Takes nothing from the interface.
+/// The interface says it is listening for mod links. It gets back the link that came before it
+/// was ready (a cold start by a link), if any, exactly once. Takes nothing from the interface.
 #[tauri::command]
 pub fn deep_link_ready(runtime: tauri::State<'_, DeepLinkRuntime>) -> Option<String> {
     runtime.mark_ready()
+}
+
+/// The interface says it is listening for auth callback links. Returns any pending cold-start
+/// exchange code once, and enables immediate emission for subsequent callbacks.
+#[tauri::command]
+pub fn auth_deep_link_ready(runtime: tauri::State<'_, DeepLinkRuntime>) -> Option<String> {
+    runtime.take_pending_auth_code()
 }
 
 #[cfg(test)]
@@ -300,5 +367,71 @@ mod tests {
         assert_eq!(runtime.mark_ready(), None);
         assert_eq!(runtime.offer("abc".to_string()).as_deref(), Some("abc"));
         assert_eq!(runtime.mark_ready(), None);
+    }
+
+    #[test]
+    fn parse_auth_link_accepts_valid_codes_with_or_without_slash() {
+        assert_eq!(
+            parse_auth_link("wotwmods://auth?code=AbCdEfGh1234_-").as_deref(),
+            Some("AbCdEfGh1234_-")
+        );
+        assert_eq!(
+            parse_auth_link("wotwmods://auth/?code=12345678").as_deref(),
+            Some("12345678")
+        );
+        let max_code = "a".repeat(128);
+        assert_eq!(
+            parse_auth_link(&format!("wotwmods://auth?code={max_code}")),
+            Some(max_code)
+        );
+    }
+
+    #[test]
+    fn parse_auth_link_rejects_invalid_codes_extra_params_and_wrong_host() {
+        // Too short or too long
+        assert_eq!(parse_auth_link("wotwmods://auth?code=1234567"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code="), None);
+        assert_eq!(
+            parse_auth_link(&format!("wotwmods://auth?code={}", "a".repeat(129))),
+            None
+        );
+        // Extra params, fragment, invalid chars, percent-encoding
+        assert_eq!(
+            parse_auth_link("wotwmods://auth?code=AbCdEfGh&state=123"),
+            None
+        );
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCdEfGh#frag"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCd%20EfGh"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCd/EfGh"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCd.EfGh"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCd+EfGh"), None);
+        assert_eq!(parse_auth_link("wotwmods://auth?code=AbCd EfGh"), None);
+        // Wrong host, scheme, or extra path
+        assert_eq!(parse_auth_link("wotwmods://mod?code=AbCdEfGh1234"), None);
+        assert_eq!(parse_auth_link("wotwmods://AUTH?code=AbCdEfGh1234"), None);
+        assert_eq!(parse_auth_link("https://auth?code=AbCdEfGh1234"), None);
+        assert_eq!(
+            parse_auth_link("wotwmods://auth/extra?code=AbCdEfGh1234"),
+            None
+        );
+        assert_eq!(parse_auth_link("wotwmods://auth//?code=AbCdEfGh1234"), None);
+    }
+
+    #[test]
+    fn auth_code_buffers_before_ready_and_emits_immediately_after() {
+        let runtime = DeepLinkRuntime::default();
+        assert_eq!(runtime.offer_auth_code("code_one_1234".to_string()), None);
+        assert_eq!(runtime.offer_auth_code("code_two_5678".to_string()), None);
+        assert_eq!(
+            runtime.take_pending_auth_code().as_deref(),
+            Some("code_two_5678")
+        );
+        assert_eq!(runtime.take_pending_auth_code(), None);
+        assert_eq!(
+            runtime
+                .offer_auth_code("code_three_9012".to_string())
+                .as_deref(),
+            Some("code_three_9012")
+        );
     }
 }

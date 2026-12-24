@@ -827,3 +827,58 @@ fn listing_labels_default_to_empty_and_reject_blank_entries() {
     let bad_result = parse_and_verify(bad_envelope.as_bytes(), &trusted, None);
     assert!(matches!(bad_result, Err(CatalogueError::Malformed(_))));
 }
+
+#[test]
+fn listing_source_url_accepts_allowlisted_https_hosts_and_rejects_others() {
+    let signing = SigningKey::from_bytes(&[11u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let base_payload = full_payload_text();
+
+    // Absent sourceUrl defaults to None and is omitted on round-trip.
+    let base_envelope = signed_envelope(&signing, &base_payload, "dev");
+    let base = parse_and_verify(base_envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(base.listings[0].source_url, None);
+    let base_roundtrip = serde_json::to_value(&base).unwrap();
+    assert!(base_roundtrip["listings"][0].get("sourceUrl").is_none());
+
+    for valid in [
+        "https://github.com/JoshuaFramptonUnofficial/05-revive",
+        "https://www.github.com/org/repo",
+        "https://gitlab.com/group/subgroup/project",
+        "https://www.gitlab.com/user/mod",
+        "https://codeberg.org/creator/mod-repo",
+    ] {
+        assert!(is_valid_source_url(valid), "{valid} should be valid");
+        let mut payload: serde_json::Value = serde_json::from_str(&base_payload).unwrap();
+        payload["listings"][0]["sourceUrl"] = serde_json::json!(valid);
+        let text = serde_json::to_string(&payload).unwrap();
+        let envelope = signed_envelope(&signing, &text, "dev");
+        let parsed = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        assert_eq!(parsed.listings[0].source_url.as_deref(), Some(valid));
+    }
+
+    for invalid in [
+        "",
+        "http://github.com/org/repo",
+        "https://github.com",
+        "https://github.com/",
+        "https://evil.example/org/repo",
+        "https://github.com.evil.example/org/repo",
+        "https://github.com@evil.example/org/repo",
+        "https://github.com:8443/org/repo",
+        "https://github.com/org/../secret",
+        "https://github.com/org/repo with space",
+        "javascript:alert(1)",
+    ] {
+        assert!(!is_valid_source_url(invalid), "{invalid} should be invalid");
+        let mut payload: serde_json::Value = serde_json::from_str(&base_payload).unwrap();
+        payload["listings"][0]["sourceUrl"] = serde_json::json!(invalid);
+        let text = serde_json::to_string(&payload).unwrap();
+        let envelope = signed_envelope(&signing, &text, "dev");
+        let result = parse_and_verify(envelope.as_bytes(), &trusted, None);
+        assert!(
+            matches!(result, Err(CatalogueError::Malformed(_))),
+            "{invalid} should fail catalogue validation, got {result:?}"
+        );
+    }
+}

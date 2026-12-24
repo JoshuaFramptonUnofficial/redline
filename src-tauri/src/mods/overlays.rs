@@ -56,6 +56,8 @@ pub fn is_overlay_conflict_error(reason: &str) -> bool {
 pub struct OverlayFileEntry {
     pub rel_path: String,
     /// Hash of the file as Redline stores it (and puts it in the game folder).
+    /// Empty only on older manifests written before per-file hashes were recorded.
+    #[serde(default)]
     pub sha256: String,
     pub size_bytes: u64,
     /// Set when the player's own version replaced the creator's in the store: the hash of the
@@ -353,12 +355,15 @@ fn read_player_changes(manifest: &OverlayManifest, game_dir: Option<&Path>) -> V
             .original_sha256
             .clone()
             .unwrap_or_else(|| entry.sha256.clone());
+        if original.is_empty() {
+            continue;
+        }
         let current = game_dir.and_then(|dir| match game_file_state(dir, &entry.rel_path) {
             GameFile::File(path) => sha256_file_lower(&path).ok(),
             GameFile::Missing | GameFile::Unsafe => None,
         });
         let player = current.unwrap_or_else(|| entry.sha256.clone());
-        if !same_hash(&player, &original) {
+        if !player.is_empty() && !same_hash(&player, &original) {
             changes.push(PlayerChange {
                 rel_path: entry.rel_path.clone(),
                 player_sha256: player,
@@ -391,17 +396,18 @@ pub fn overlay_modified_files(
     let mut out = Vec::new();
     for entry in &manifest.files {
         let changed = if record.enabled {
-            match game_file_state(game_dir, &entry.rel_path) {
-                GameFile::File(path) => sha256_file_lower(&path)
-                    .map(|hash| !same_hash(&hash, &entry.sha256))
-                    .unwrap_or(false),
-                GameFile::Missing | GameFile::Unsafe => false,
-            }
+            !entry.sha256.is_empty()
+                && match game_file_state(game_dir, &entry.rel_path) {
+                    GameFile::File(path) => sha256_file_lower(&path)
+                        .map(|hash| !same_hash(&hash, &entry.sha256))
+                        .unwrap_or(false),
+                    GameFile::Missing | GameFile::Unsafe => false,
+                }
         } else {
             entry
                 .original_sha256
                 .as_deref()
-                .is_some_and(|original| !same_hash(original, &entry.sha256))
+                .is_some_and(|original| !original.is_empty() && !same_hash(original, &entry.sha256))
         };
         if changed {
             out.push(entry.rel_path.clone());
@@ -1273,23 +1279,25 @@ pub fn disable_overlay_reporting(
         let step = (|| -> Result<bool, String> {
             let mut saved_copy = false;
             if present {
-                let current = sha256_file_lower(&target_path)?;
                 let entry = &mut manifest.files[index];
-                if !same_hash(&current, &entry.sha256) {
-                    replace_file_safely(&target_path, &join_rel_path(&payload_dir, &rel_path))?;
-                    let original = entry
-                        .original_sha256
-                        .take()
-                        .unwrap_or_else(|| entry.sha256.clone());
-                    entry.size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
-                    entry.sha256 = current;
-                    // The player put the creator's own file back: nothing differs any more.
-                    entry.original_sha256 = if same_hash(&original, &entry.sha256) {
-                        None
-                    } else {
-                        Some(original)
-                    };
-                    saved_copy = true;
+                if !entry.sha256.is_empty() {
+                    let current = sha256_file_lower(&target_path)?;
+                    if !same_hash(&current, &entry.sha256) {
+                        replace_file_safely(&target_path, &join_rel_path(&payload_dir, &rel_path))?;
+                        let original = entry
+                            .original_sha256
+                            .take()
+                            .unwrap_or_else(|| entry.sha256.clone());
+                        entry.size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+                        entry.sha256 = current;
+                        // The player put the creator's own file back: nothing differs any more.
+                        entry.original_sha256 = if same_hash(&original, &entry.sha256) {
+                            None
+                        } else {
+                            Some(original)
+                        };
+                        saved_copy = true;
+                    }
                 }
                 force_remove_file(&target_path).map_err(|error| {
                     format!("Could not remove overlay file \"{rel_path}\": {error}")
@@ -1481,6 +1489,9 @@ pub fn remove_overlay_reporting(
         }
 
         // Keep the player's files first. The overlay is off now, so the store holds them.
+        // Also hash-check each stored payload file against the manifest before deleting, so a
+        // file modified on disk while the overlay was disabled is preserved too rather than
+        // silently deleted.
         let payload_dir = payload_dir_for(&overlay_dir);
         let players: Vec<OverlayFileEntry> = load_overlay_manifest(&overlay_dir)
             .map(|manifest| {
@@ -1488,10 +1499,22 @@ pub fn remove_overlay_reporting(
                     .files
                     .into_iter()
                     .filter(|entry| {
-                        entry
-                            .original_sha256
-                            .as_deref()
-                            .is_some_and(|original| !same_hash(original, &entry.sha256))
+                        let recorded_change =
+                            entry.original_sha256.as_deref().is_some_and(|original| {
+                                !original.is_empty() && !same_hash(original, &entry.sha256)
+                            });
+                        if recorded_change {
+                            return true;
+                        }
+                        if entry.sha256.is_empty() {
+                            return false;
+                        }
+                        let source = join_rel_path(&payload_dir, &entry.rel_path);
+                        source.is_file()
+                            && !is_reparse_point(&source)
+                            && sha256_file_lower(&source)
+                                .ok()
+                                .is_some_and(|disk_hash| !same_hash(&disk_hash, &entry.sha256))
                     })
                     .collect()
             })
@@ -2860,6 +2883,52 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["b.ini", "c.ini"]
         );
+    }
+
+    #[test]
+    fn remove_hash_checks_disabled_payload_files_and_handles_older_manifests_without_sha256() {
+        let rig = Rig::new("remove-hash-check");
+        let v1 = reshade_v1(&rig);
+        rig.install(RS, "1.0.0", &v1);
+        rig.disable(RS);
+
+        // Player edits the stored payload copy directly while the overlay is disabled so its
+        // SHA-256 differs from the manifest without original_sha256 being set yet.
+        let stored_ini = payload_dir_for(&rig.overlay_dir(RS)).join("ReShade.ini");
+        fs::write(&stored_ini, b"player-edited-while-disabled").expect("edit stored file");
+
+        let kept = rig.remove(RS);
+        assert_eq!(fate_of(&kept, "ReShade.ini"), Some(KeptFate::KeptCopy));
+        assert_eq!(fate_of(&kept, "dxgi.dll"), None);
+        let kept_dir = rig.overlays_root.join("_kept").join(RS);
+        assert_eq!(
+            fs::read(kept_dir.join("ReShade.ini")).expect("kept edited payload"),
+            b"player-edited-while-disabled"
+        );
+        assert!(!kept_dir.join("dxgi.dll").exists());
+
+        // Older manifest without a per-file sha256 field loads and removes cleanly.
+        rig.install(RS, "1.0.0", &v1);
+        let legacy_json = serde_json::json!({
+            "id": RS,
+            "version": "1.0.0",
+            "archiveSha256": "a".repeat(64),
+            "files": [
+                { "relPath": "dxgi.dll", "sizeBytes": 6 },
+                { "relPath": "ReShade.ini", "sizeBytes": 11 }
+            ],
+            "backedUpPaths": [],
+            "createdDirs": []
+        });
+        fs::write(
+            rig.overlay_dir(RS).join(OVERLAY_MANIFEST_FILE),
+            serde_json::to_string_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy manifest");
+        let legacy_kept = rig.remove(RS);
+        assert!(legacy_kept.is_empty());
+        assert!(!rig.has_game("dxgi.dll"));
+        assert!(!rig.has_game("ReShade.ini"));
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {

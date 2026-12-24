@@ -204,6 +204,16 @@ pub struct LauncherState {
     /// Launcher version the player chose to skip updating to, if any.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// UTC date (`YYYY-MM-DD`) that `metrics_daily_token` was generated for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_token_day: Option<String>,
+    /// Ephemeral random 32-char lowercase hex token rotated each UTC day for privacy-friendly
+    /// daily active launcher pings. Never used as a persistent user ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_daily_token: Option<String>,
+    /// True once the player has dismissed (or completed) the one-time Discord sign-in welcome prompt.
+    #[serde(default)]
+    pub account_prompt_dismissed: bool,
 }
 
 impl Default for LauncherState {
@@ -242,6 +252,9 @@ impl Default for LauncherState {
             wine_data_dir: None,
             auto_download_launcher_updates: true,
             skipped_update_version: None,
+            metrics_token_day: None,
+            metrics_daily_token: None,
+            account_prompt_dismissed: false,
         }
     }
 }
@@ -492,6 +505,9 @@ mod tests {
             wine_data_dir: Some("/home/a/pfx/drive_c/users/steamuser".to_string()),
             auto_download_launcher_updates: false,
             skipped_update_version: Some("0.3.0".to_string()),
+            metrics_token_day: Some("2026-12-24".to_string()),
+            metrics_daily_token: Some("0123456789abcdef0123456789abcdef".to_string()),
+            account_prompt_dismissed: true,
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");

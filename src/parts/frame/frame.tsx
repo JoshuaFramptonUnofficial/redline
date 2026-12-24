@@ -5,7 +5,7 @@ import backdropUrl from "./backdrop.png";
 import { BlurredBackdrop } from "./blurred-backdrop";
 import type { FrameNotice } from "./notice";
 import { NoticesDialog } from "./notices-dialog";
-import { NavStrip, type PageEntry } from "./nav-strip";
+import { NavStrip, type NavStripAccount, type PageEntry } from "./nav-strip";
 import { PlayDisc } from "./play-disc";
 import { TitleBar } from "./title-bar";
 
@@ -27,6 +27,8 @@ export interface FrameProps {
   active: string;
   onNavigate(id: string): void;
   onSettings?(): void;
+  onAccount?(): void;
+  account?: NavStripAccount | null;
   notice?: { level: StatusLevel; message: string } | null;
   /** Every active notice, most severe first. Overrides `notice` and makes the pill open a list. */
   notices?: readonly FrameNotice[];
@@ -49,6 +51,8 @@ export function Frame({
   active,
   onNavigate,
   onSettings,
+  onAccount,
+  account,
   notice,
   notices,
   onDismissNotice,
@@ -143,6 +147,8 @@ export function Frame({
         active={active}
         onNavigate={onNavigate}
         onSettings={onSettings}
+        onAccount={onAccount}
+        account={account}
         className="relative z-10"
       />
 

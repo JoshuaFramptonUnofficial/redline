@@ -19,6 +19,7 @@ import type {
   LinuxLayout,
   ModActionResult,
   MyReportsSnapshot,
+  PausedDownloadInfo,
   QueuedSupportRequest,
   ReportCountsRecord,
   ReportSubject,
@@ -27,7 +28,11 @@ import type {
   SimilarReportsTarget,
   UpdatePreferences,
 } from "@/bridge/types";
-import { findDependentsOf, planRequiredDependencies } from "@/catalogue/dependencies";
+import {
+  findDependentsOf,
+  planPackRequiredDependencies,
+  planRequiredDependencies,
+} from "@/catalogue/dependencies";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 import { UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
@@ -58,6 +63,7 @@ import { HomePage, NewsPage } from "@/screens/home";
 import {
   buildEnableChain,
   buildInstallChain,
+  buildPackInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
   describeKeptFiles,
@@ -79,7 +85,9 @@ import {
   countWaitingUpdates,
   createLocalListingFallback,
   findAffectedInstalledPacks,
+  findDisplacedInstalledPacks,
   findPartsToSwitchOffWithDisplaced,
+  formatDisplacedPacksNotice,
   hasAutoUpdateMenu,
   hasEnabledMarkedMod,
   localOpenId,
@@ -270,6 +278,10 @@ export default function App() {
   const [linkRequest, setLinkRequest] = useState<{ modId: string; seq: number } | null>(null);
   const [linkNotice, setLinkNotice] = useState<{ id: string; message: string } | null>(null);
   const linkSeqRef = useRef(0);
+  const [slotSwitchNotice, setSlotSwitchNotice] = useState<{ id: string; message: string } | null>(
+    null,
+  );
+  const slotSwitchSeqRef = useRef(0);
 
   const [modsSnapshot, setModsSnapshot] = useState<InstalledModsSnapshot | null>(null);
   const [refreshingMods, setRefreshingMods] = useState(false);
@@ -344,6 +356,7 @@ export default function App() {
   const [lowSpacePrompt, setLowSpacePrompt] = useState<LowSpacePromptState | null>(null);
 
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
+  const [pausedDownloads, setPausedDownloads] = useState<Record<string, PausedDownloadInfo>>({});
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({});
   // Why a switch on or off was refused (the game's profile could not be changed), by listing id.
   // Kept apart from installErrors because Retry there means "install again".
@@ -374,6 +387,8 @@ export default function App() {
 
   const openListingIdRef = useRef<string | null>(openListingId);
   openListingIdRef.current = openListingId;
+  const launcherOpenPingedRef = useRef(false);
+  const lastPingedModIdRef = useRef<string | null>(null);
   const autoUpdatedAttemptedRef = useRef<Set<string>>(new Set());
   const outboxFlushInFlightRef = useRef(false);
   const startupOutboxFlushedRef = useRef(false);
@@ -397,6 +412,19 @@ export default function App() {
       return next;
     } catch {
       return null;
+    }
+  }, []);
+
+  const refreshPausedDownloads = useCallback(async () => {
+    try {
+      const list = await bridge.mods.listPausedDownloads();
+      const map: Record<string, PausedDownloadInfo> = {};
+      for (const item of list) {
+        map[item.listingId] = item;
+      }
+      setPausedDownloads(map);
+    } catch {
+      // Keep the last known paused downloads map.
     }
   }, []);
 
@@ -549,6 +577,7 @@ export default function App() {
         setSettings(nextSettings);
         setUiScaleSetting(nextSettings.uiScale);
         setActivePage(nextSettings.startPage);
+        void refreshPausedDownloads();
 
         // Measured on its own: on a first start it reads every mod file not yet hashed, which
         // takes minutes for a few GB, and the window must not wait for it.
@@ -654,12 +683,25 @@ export default function App() {
   // each one, and the list is read again so the mod is recognised.
   useEffect(() => bridge.mods.onModsHashed(() => void refreshMods()), [refreshMods]);
 
+  // Privacy-friendly launcher open ping: fires once per startup when online.
+  useEffect(() => {
+    if (launcherOpenPingedRef.current || networkOffline) return;
+    launcherOpenPingedRef.current = true;
+    void bridge.metrics.pingLauncherOpen().catch(() => {});
+  }, [networkOffline]);
+
   // Subscribe to Rust install progress events.
   useEffect(() => {
     return bridge.mods.onInstallProgress((event) => {
+      if (event.stage === "paused") {
+        setInstallingMap((prev) => withoutKey(prev, event.modId));
+        void refreshPausedDownloads();
+        return;
+      }
+      setPausedDownloads((prev) => withoutKey(prev, event.modId));
       setInstallingMap((prev) => ({ ...prev, [event.modId]: event }));
     });
-  }, []);
+  }, [refreshPausedDownloads]);
 
   const executeInstall = useCallback(
     async (
@@ -672,6 +714,7 @@ export default function App() {
         ...prev,
         [modId]: { target: { kind: "mod", modId, version }, scanWithDefender },
       }));
+      setPausedDownloads((prev) => withoutKey(prev, modId));
       setInstallErrors((prev) => {
         if (!(modId in prev)) return prev;
         const next = { ...prev };
@@ -700,8 +743,11 @@ export default function App() {
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "install", modId, version, scanWithDefender });
+        } else if (result.outcome === "paused") {
+          void refreshPausedDownloads();
         } else if (result.outcome === "cancelled") {
           // Player stopped the download; leave the page clean without an error banner.
+          void refreshPausedDownloads();
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
@@ -709,6 +755,7 @@ export default function App() {
           result.outcome === "defenderCancelled"
         ) {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
+          void refreshPausedDownloads();
         } else if (result.outcome === "lowDiskSpace") {
           setLowSpacePrompt({
             listingId: modId,
@@ -721,6 +768,7 @@ export default function App() {
             const notice = result.defenderNotice;
             setDefenderNotices((prev) => ({ ...prev, [modId]: notice }));
           }
+          void refreshPausedDownloads();
           void refreshCache();
           window.setTimeout(() => {
             void bridge
@@ -746,7 +794,7 @@ export default function App() {
         });
       }
     },
-    [refreshCache],
+    [refreshCache, refreshPausedDownloads],
   );
 
   const executeInstallPack = useCallback(
@@ -788,8 +836,11 @@ export default function App() {
         if (result.outcome === "gameRunning") {
           setCloseGameError(null);
           setGameOpenPrompt({ type: "installPack", packId, partIds, scanWithDefender });
+        } else if (result.outcome === "paused") {
+          void refreshPausedDownloads();
         } else if (result.outcome === "cancelled") {
           // Player cancelled pack installation.
+          void refreshPausedDownloads();
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
@@ -797,6 +848,7 @@ export default function App() {
           result.outcome === "defenderCancelled"
         ) {
           setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
+          void refreshPausedDownloads();
         } else if (result.outcome === "lowDiskSpace") {
           setLowSpacePrompt({
             listingId: packId,
@@ -809,6 +861,7 @@ export default function App() {
             const notice = result.defenderNotice;
             setDefenderNotices((prev) => ({ ...prev, [packId]: notice }));
           }
+          void refreshPausedDownloads();
           void refreshCache();
           window.setTimeout(() => {
             void bridge
@@ -836,7 +889,7 @@ export default function App() {
         });
       }
     },
-    [refreshCache],
+    [refreshCache, refreshPausedDownloads],
   );
 
   // The background update of an overlay: the same install as the Update button, but it never asks
@@ -888,7 +941,9 @@ export default function App() {
       ignoreLowSpace = false,
     ): Promise<void> => {
       const { mainId } = chain;
-      const stepIds = chain.steps.map((step) => step.listingId);
+      const stepIds = chain.steps.flatMap((step) =>
+        step.partIds ? [step.listingId, ...step.partIds] : [step.listingId],
+      );
       setLastInstallAttempt((prev) => ({
         ...prev,
         [mainId]: { target: { kind: "chain", chain }, scanWithDefender: choice === "scan" },
@@ -922,7 +977,14 @@ export default function App() {
                     step.enable,
                     ignoreLowSpace,
                   )
-                : await bridge.mods.install(step.listingId, step.version, modScan, ignoreLowSpace);
+                : step.kind === "pack"
+                  ? await bridge.mods.installPack(
+                      step.listingId,
+                      step.partIds ?? [],
+                      modScan,
+                      ignoreLowSpace,
+                    )
+                  : await bridge.mods.install(step.listingId, step.version, modScan, ignoreLowSpace);
           setModsSnapshot(result.snapshot);
           if (result.outcome === "gameRunning") {
             setCloseGameError(null);
@@ -934,7 +996,14 @@ export default function App() {
             });
             return;
           }
-          if (result.outcome === "cancelled") return;
+          if (result.outcome === "paused") {
+            void refreshPausedDownloads();
+            return;
+          }
+          if (result.outcome === "cancelled") {
+            void refreshPausedDownloads();
+            return;
+          }
           if (result.outcome === "lowDiskSpace") {
             setLowSpacePrompt({
               listingId: step.listingId,
@@ -1027,7 +1096,7 @@ export default function App() {
         });
       }
     },
-    [refreshCache],
+    [refreshCache, refreshPausedDownloads],
   );
 
   const executeRemove = useCallback(async (modId: string, isLocalOnly: boolean) => {
@@ -1099,14 +1168,41 @@ export default function App() {
 
   // The game lets only one mod hold some slots (the tripod skin), so switching a mod on can switch
   // another off. When that one is a part of a pack, the pack's other parts go off in the same move
-  // so a pack is never left half on. `before` is what was installed before the switch.
+  // so a pack is never left half on, and a dismissible notice explains why the pack went off.
+  // `before` is what was installed before the switch.
   const switchOffDisplacedParts = useCallback(
-    async (before: InstalledItem[], result: ModActionResult, requestedIds: string[]) => {
+    async (
+      before: InstalledItem[],
+      result: ModActionResult,
+      requestedIds: string[],
+      activatingId?: string,
+    ) => {
       if (result.outcome !== "ok") return;
       const { listings, catalogueLoading } = displacementRef.current;
+      const after = mergeInstalledItems(result.snapshot, listings, { catalogueLoading });
+      const displacedPacks = findDisplacedInstalledPacks({
+        before,
+        after,
+        requestedIds,
+        listings,
+        installedPacks: result.snapshot.installedPacks,
+        activatingId,
+      });
+      if (displacedPacks.length > 0) {
+        const sourceId = activatingId ?? requestedIds[0];
+        const newListing = sourceId ? listings.find((entry) => entry.id === sourceId) : undefined;
+        const newItem = sourceId ? after.find((entry) => entry.id === sourceId) : undefined;
+        const newTitle =
+          newListing?.title ?? (newItem?.displayName.trim() || sourceId || "another mod");
+        const message = formatDisplacedPacksNotice(displacedPacks, newTitle);
+        if (message) {
+          slotSwitchSeqRef.current += 1;
+          setSlotSwitchNotice({ id: `slot-switch-${slotSwitchSeqRef.current}`, message });
+        }
+      }
       const rest = findPartsToSwitchOffWithDisplaced({
         before,
-        after: mergeInstalledItems(result.snapshot, listings, { catalogueLoading }),
+        after,
         requestedIds,
         listings,
         installedPacks: result.snapshot.installedPacks,
@@ -1145,7 +1241,7 @@ export default function App() {
           showError(result.reason);
         } else {
           showError(null);
-          if (enabled) await switchOffDisplacedParts(before, result, modIds);
+          if (enabled) await switchOffDisplacedParts(before, result, modIds, listingId);
         }
       } catch (error) {
         showError(typeof error === "string" ? error : "Could not switch those mods.");
@@ -2102,7 +2198,7 @@ export default function App() {
           delete next[id];
           return next;
         });
-        if (enabled && !isOverlay) await switchOffDisplacedParts(before, result, [id]);
+        if (enabled && !isOverlay) await switchOffDisplacedParts(before, result, [id], id);
         // Switching an overlay off saves the player's changed files for the next switch-on.
         const keptNotice = isOverlay && !enabled ? describeKeptFiles(keptFilesOf(result)) : null;
         if (keptNotice) {
@@ -2267,9 +2363,48 @@ export default function App() {
   const handleRequestInstallPack = useCallback(
     (packId: string, partIds: string[]) => {
       const hasAnyInstalled = partIds.some((id) => installedById.has(id));
+      const pack = allListings.find((item) => item.id === packId && item.kind === "pack");
+      if (pack) {
+        const plan = planPackRequiredDependencies(
+          packId,
+          partIds,
+          allListings,
+          presenceFrom(installedById),
+        );
+        if (plan.missingFromCatalogue.length > 0) {
+          setInstallErrors((prev) => ({
+            ...prev,
+            [packId]: `${pack.title} needs something that is no longer in the mods list.`,
+          }));
+          return;
+        }
+        if (plan.onlyInPacks.length > 0) {
+          setInstallErrors((prev) => ({
+            ...prev,
+            [packId]: `${pack.title} needs ${plan.onlyInPacks
+              .map((item) => item.title)
+              .join(", ")}, which only comes with a pack.`,
+          }));
+          return;
+        }
+        if (planHasWork(plan)) {
+          const chain = buildPackInstallChain(pack, partIds, plan);
+          setListPrompt({
+            title: "Install what this needs?",
+            intro: `${pack.title} needs:`,
+            items: [
+              ...plan.toInstall.map((item) => `${item.title} (install and turn on)`),
+              ...plan.toEnable.map((item) => `${item.title} (turn on)`),
+            ],
+            confirmLabel: "Install and turn on",
+            onProceed: () => queueOrStartTarget({ kind: "chain", chain }, hasAnyInstalled),
+          });
+          return;
+        }
+      }
       queueOrStartTarget({ kind: "pack", packId, partIds }, hasAnyInstalled);
     },
-    [installedById, queueOrStartTarget],
+    [allListings, installedById, queueOrStartTarget],
   );
 
   const handleUpdateModOrPack = useCallback(
@@ -2538,9 +2673,47 @@ export default function App() {
     }
   }, [refreshMods, refreshGameFolderFindings]);
 
-  const handleCancelInstall = useCallback((modId: string) => {
-    void bridge.mods.cancelInstall(modId).catch(() => {});
+  const handlePauseInstall = useCallback((modId: string) => {
+    void bridge.mods.pauseInstall(modId).catch(() => {});
   }, []);
+
+  const handleResumeInstall = useCallback(
+    (listingId: string, version?: string | null) => {
+      const listing = allListings.find((item) => item.id === listingId);
+      if (listing?.kind === "pack") {
+        const prev = lastInstallAttempt[listingId];
+        if (prev?.target.kind === "pack") {
+          handleRequestInstallPack(listingId, prev.target.partIds);
+          return;
+        }
+        const requiredIds = listing.parts
+          .filter((part) => part.required)
+          .map((part) => part.modId);
+        handleRequestInstallPack(listingId, requiredIds);
+        return;
+      }
+      const targetVersion = version ?? pausedDownloads[listingId]?.version ?? null;
+      handleRequestInstall(listingId, targetVersion);
+    },
+    [
+      allListings,
+      lastInstallAttempt,
+      pausedDownloads,
+      handleRequestInstall,
+      handleRequestInstallPack,
+    ],
+  );
+
+  const handleCancelInstall = useCallback(
+    (modId: string) => {
+      setPausedDownloads((prev) => withoutKey(prev, modId));
+      void bridge.mods
+        .cancelInstall(modId)
+        .then(() => refreshPausedDownloads())
+        .catch(() => {});
+    },
+    [refreshPausedDownloads],
+  );
 
   const handleCancelQueued = useCallback((id: string) => {
     setQueuedDownloads((prev) => {
@@ -2800,6 +2973,14 @@ export default function App() {
     if (linkNotice) {
       list.push({ id: linkNotice.id, level: "warning", message: linkNotice.message, dismissible: true });
     }
+    if (slotSwitchNotice) {
+      list.push({
+        id: slotSwitchNotice.id,
+        level: "info",
+        message: slotSwitchNotice.message,
+        dismissible: true,
+      });
+    }
     return activeNotices(list, dismissedNoticeIds);
   }, [
     loadedCatalogue,
@@ -2809,10 +2990,36 @@ export default function App() {
     dismissedUpdatePromptVersion,
     updateByHand,
     linkNotice,
+    slotSwitchNotice,
     dismissedNoticeIds,
     handleCleanCache,
     handleRestartToUpdate,
   ]);
+
+  // Privacy-friendly mod view ping: fires once per navigation to a real catalogue listing's page.
+  const viewedCatalogueListingId = useMemo(() => {
+    if (!openListingId || !loadedCatalogue) return null;
+    const localModId = parseLocalOpenId(openListingId);
+    if (
+      localModId !== null &&
+      installedItems.some((item) => item.id === localModId && item.listingId === null)
+    ) {
+      return null;
+    }
+    const resolved = localModId ?? openListingId;
+    return loadedCatalogue.listings.some((item) => item.id === resolved) ? resolved : null;
+  }, [openListingId, loadedCatalogue, installedItems]);
+
+  useEffect(() => {
+    if (!viewedCatalogueListingId) {
+      lastPingedModIdRef.current = null;
+      return;
+    }
+    if (networkOffline) return;
+    if (lastPingedModIdRef.current === viewedCatalogueListingId) return;
+    lastPingedModIdRef.current = viewedCatalogueListingId;
+    void bridge.metrics.pingModView(viewedCatalogueListingId).catch(() => {});
+  }, [viewedCatalogueListingId, networkOffline]);
 
   if (!snapshot) {
     return <SetupFrame />;
@@ -2903,7 +3110,11 @@ export default function App() {
       : null);
   const openListing =
     matchedCatalogueListing ??
-    (matchedLocalMod ? createLocalListingFallback(matchedLocalMod) : null);
+    (matchedLocalMod
+      ? createLocalListingFallback(matchedLocalMod, {
+          catalogueUnavailable: !loadedCatalogue,
+        })
+      : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
   const openNewsPost =
@@ -3139,6 +3350,11 @@ export default function App() {
         onReportBug={
           openListingIsLocalOnly ? undefined : () => handleOpenNewReport(openListing.id)
         }
+        onOpenSourceCode={
+          openListing.sourceUrl && !openListingIsLocalOnly
+            ? () => void bridge.mods.openSourceUrl(openListing.id).catch(() => {})
+            : undefined
+        }
         localOnly={openListingIsLocalOnly}
         localAuthor={openListingIsLocalOnly && matchedLocalMod ? matchedLocalMod.author : ""}
         descriptionFromModFile={
@@ -3149,6 +3365,7 @@ export default function App() {
         installed={openInstalledState}
         installedById={installedById}
         installing={installingMap[openListing.id] ?? null}
+        pausedDownload={pausedDownloads[openListing.id] ?? null}
         installError={installErrors[openListing.id] ?? switchErrors[openListing.id] ?? null}
         defenderNotice={
           defenderNotices[openListing.id]
@@ -3157,6 +3374,13 @@ export default function App() {
         }
         queuedReason={queuedDownloads[openListing.id]?.reason ?? null}
         onCancelQueued={() => handleCancelQueued(openListing.id)}
+        onPauseInstall={() => handlePauseInstall(openListing.id)}
+        onResumeInstall={() =>
+          handleResumeInstall(
+            openListing.id,
+            pausedDownloads[openListing.id]?.version ?? null,
+          )
+        }
         onCancelInstall={() => handleCancelInstall(openListing.id)}
         onBack={() => setOpenListingId(null)}
         onToggleFavourite={(next) => handleToggleFavourite(openListing.id, next)}
@@ -3302,11 +3526,14 @@ export default function App() {
             gameBuild={readyGame.build}
             favourites={favourites}
             installing={installingMap}
+            pausedDownloads={pausedDownloads}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
             onToggleMod={handleToggleMod}
             onTogglePack={handleSetPackEnabled}
             onUpdateMod={handleUpdateModOrPack}
+            onResumeInstall={handleResumeInstall}
+            onCancelInstall={handleCancelInstall}
             onToggleFavourite={handleToggleFavourite}
             onOpenMod={(modId) => {
               setOpenNewsId(null);
@@ -3377,6 +3604,7 @@ export default function App() {
             installedById={installedById}
             installedPacks={installedPacks}
             installing={installingMap}
+            pausedDownloads={pausedDownloads}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
@@ -3386,6 +3614,7 @@ export default function App() {
             onToggleFavourite={handleToggleFavourite}
             onToggleMod={handleToggleMod}
             onUpdateMod={handleUpdateModOrPack}
+            onResumeInstall={handleResumeInstall}
             onOpenListing={(listingId) => {
               setOpenNewsId(null);
               setOpenListingId(listingId);

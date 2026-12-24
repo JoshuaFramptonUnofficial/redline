@@ -1,6 +1,7 @@
 import { isUiScaleSetting } from "@/lib/ui-scale";
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
+  AccountBridge,
   AttachmentPreviewResult,
   Bridge,
   BugReport,
@@ -10,10 +11,13 @@ import type {
   CleanCacheResult,
   ClipMediaResult,
   CloseGameResult,
+  CloudSyncData,
+  CloudSyncPushPayload,
   DeepLinkBridge,
   DefenderChoice,
   DefenderPreference,
   DraftAttachment,
+  EditReportInput,
   FavouritesBridge,
   FlagReportResult,
   FlushOutboxResult,
@@ -38,7 +42,11 @@ import type {
   MyReportsSnapshot,
   OverlayActionResult,
   PagedBugReports,
+  PausedDownloadInfo,
   PickAttachmentsResult,
+  PlayerAccount,
+  PlayerReportSummary,
+  PlayerSupportSummary,
   PreparedLogSummary,
   PublicReportAttachment,
   QueuedBugReport,
@@ -54,11 +62,14 @@ import type {
   SetupSnapshot,
   SimilarBugReport,
   SimilarReportsTarget,
+  StartLoginResult,
   SubmitBugReportInput,
   SubmitBugReportResult,
   SubmitSupportInput,
   SubmitSupportResult,
   SupportBridge,
+  SupportReplyResult,
+  SupportThreadDetail,
   UpdatePreferences,
   UpdaterBridge,
   VideoBridge,
@@ -124,6 +135,7 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
   const overlays = new Map<string, InstalledOverlayInfo>();
   // Packs installed through the mock (see `installedPacks` on the snapshot).
   let installedPacks: string[] = [];
+  const paused = new Map<string, PausedDownloadInfo>();
   const listeners = new Set<(event: InstallProgressEvent) => void>();
   let gameRunning = false;
   let defenderPref: DefenderPreference = { prompted: false, enabled: true };
@@ -463,7 +475,15 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       };
     },
 
-    async cancelInstall(): Promise<void> {},
+    async pauseInstall(): Promise<void> {},
+
+    async listPausedDownloads(): Promise<PausedDownloadInfo[]> {
+      return Array.from(paused.values()).map((item) => ({ ...item }));
+    },
+
+    async cancelInstall(modId: string): Promise<void> {
+      paused.delete(modId);
+    },
 
     async remove(modId: string): Promise<ModActionResult> {
       if (gameRunning) {
@@ -567,6 +587,14 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     },
 
     async openOverlayFolder(): Promise<void> {},
+
+    async openSourceUrl(listingId: string): Promise<void> {
+      const envelope = (await load()) as { payload?: unknown } | null;
+      const catalogue = validateCatalogue(envelope?.payload);
+      const listing = catalogue.listings.find((entry) => entry.id === listingId);
+      if (!listing) throw new Error("That mod is not in the mods list.");
+      if (!listing.sourceUrl) throw new Error("That mod has no source code link.");
+    },
 
     // The stand-in "finds" every overlay listing that carries a signature and is not installed,
     // so the section can be seen in a browser; nothing is found in the test catalogue.
@@ -751,6 +779,7 @@ function createMockSettings(prefs: MockPrefsState): SettingsBridge {
     intent: prefs.intent,
     autoDownloadLauncherUpdates: true,
     skippedUpdateVersion: null,
+    accountPromptDismissed: false,
   };
   return {
     async get() {
@@ -1636,6 +1665,214 @@ export function createMockDeepLinkHub(): MockDeepLinkHub {
   };
 }
 
+export function createMockAccount(options?: {
+  initialAccount?: PlayerAccount | null;
+  onDismissPrompt?: () => void;
+}): AccountBridge {
+  let session: PlayerAccount | null = options?.initialAccount ?? null;
+  let syncData: CloudSyncData = {
+    favourites: [],
+    loadouts: [],
+    preferences: {},
+    version: 0,
+    updatedAt: null,
+  };
+  let playerReports: PlayerReportSummary[] = [];
+  const supportThreads = new Map<string, SupportThreadDetail>();
+  const authListeners = new Set<(code: string) => void>();
+  let nextMsgSeq = 1;
+
+  function requireSignedIn(): PlayerAccount {
+    if (!session) {
+      throw new Error("Sign in with Discord first to continue.");
+    }
+    return session;
+  }
+
+  return {
+    async getSession(): Promise<PlayerAccount | null> {
+      return session ? { ...session, roles: { ...session.roles } } : null;
+    },
+    async startDiscordLogin(): Promise<StartLoginResult> {
+      return {
+        authorizeUrl: "https://discord.com/oauth2/authorize?client_id=mock&state=mock",
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      };
+    },
+    async completeLogin(code: string): Promise<PlayerAccount> {
+      const trimmed = code.trim();
+      if (trimmed.length < 8) {
+        throw new Error("Enter a valid sign-in code from your browser.");
+      }
+      session = {
+        id: "mock-player-1",
+        discordId: "100000000000000001",
+        displayName: "RedlinePilot",
+        avatarUrl: null,
+        roles: { creator: false, admin: false },
+        createdAt: new Date().toISOString(),
+      };
+      options?.onDismissPrompt?.();
+      return { ...session, roles: { ...session.roles } };
+    },
+    async logout(): Promise<void> {
+      session = null;
+    },
+    async dismissPrompt(): Promise<void> {
+      options?.onDismissPrompt?.();
+    },
+    onAuthCode(listener: (code: string) => void): () => void {
+      authListeners.add(listener);
+      return () => {
+        authListeners.delete(listener);
+      };
+    },
+    async readyAuthDeepLink(): Promise<string | null> {
+      return null;
+    },
+    async pullSync(): Promise<CloudSyncData> {
+      requireSignedIn();
+      return {
+        ...syncData,
+        favourites: [...syncData.favourites],
+        loadouts: syncData.loadouts.map((l) => ({ ...l, enabledModIds: [...l.enabledModIds] })),
+        preferences: { ...syncData.preferences },
+      };
+    },
+    async pushSync(payload: CloudSyncPushPayload): Promise<CloudSyncData> {
+      requireSignedIn();
+      syncData = {
+        favourites: [...new Set(payload.favourites)],
+        loadouts: payload.loadouts.map((l) => ({ ...l, enabledModIds: [...l.enabledModIds] })),
+        preferences: { ...payload.preferences },
+        version: syncData.version + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      return {
+        ...syncData,
+        favourites: [...syncData.favourites],
+        loadouts: syncData.loadouts.map((l) => ({ ...l, enabledModIds: [...l.enabledModIds] })),
+        preferences: { ...syncData.preferences },
+      };
+    },
+    async listReports(): Promise<PlayerReportSummary[]> {
+      requireSignedIn();
+      return playerReports.map((r) => ({ ...r }));
+    },
+    async editReport(reportId: string, patch: EditReportInput): Promise<PlayerReportSummary> {
+      const acct = requireSignedIn();
+      const idx = playerReports.findIndex((r) => r.id === reportId);
+      const nowIso = new Date().toISOString();
+      if (idx < 0) {
+        const synthesized: PlayerReportSummary = {
+          id: reportId,
+          subject: "mod",
+          modId: null,
+          version: null,
+          launcherVersion: null,
+          gameBuild: null,
+          title: patch.title ?? "Updated report",
+          description: patch.description ?? "Updated description",
+          steps: patch.steps ?? "",
+          status: "open",
+          knownKind: null,
+          fixedInVersion: null,
+          showAuthorName: Boolean(patch.showAuthorName),
+          authorDisplayName: patch.showAuthorName ? acct.displayName : null,
+          creatorReply: null,
+          creatorReplyAt: null,
+          adminReply: null,
+          adminReplyAt: null,
+          meTooCount: 0,
+          editedAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          canEdit: true,
+        };
+        playerReports = [synthesized, ...playerReports];
+        return { ...synthesized };
+      }
+      const prev = playerReports[idx];
+      if (!prev.canEdit) {
+        throw new Error("Closed reports can no longer be edited.");
+      }
+      const nextShow = patch.showAuthorName ?? prev.showAuthorName;
+      const updated: PlayerReportSummary = {
+        ...prev,
+        title: patch.title ?? prev.title,
+        description: patch.description ?? prev.description,
+        steps: patch.steps ?? prev.steps,
+        showAuthorName: nextShow,
+        authorDisplayName: nextShow ? acct.displayName : null,
+        editedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      playerReports[idx] = updated;
+      return { ...updated };
+    },
+    async deleteReport(reportId: string): Promise<void> {
+      requireSignedIn();
+      playerReports = playerReports.filter((r) => r.id !== reportId);
+    },
+    async listSupport(): Promise<PlayerSupportSummary[]> {
+      requireSignedIn();
+      return Array.from(supportThreads.values()).map(({ ticket, messages }) => {
+        const last = messages[messages.length - 1] ?? null;
+        return {
+          id: ticket.id,
+          topic: ticket.topic,
+          subject: ticket.subject,
+          description: ticket.description,
+          status: ticket.status,
+          createdAt: ticket.createdAt,
+          updatedAt: ticket.updatedAt,
+          closedAt: ticket.closedAt,
+          messageCount: messages.length,
+          lastReplyRole: last ? last.senderRole : null,
+          lastReplyAt: last ? last.createdAt : null,
+        };
+      });
+    },
+    async getSupportThread(ticketId: string): Promise<SupportThreadDetail> {
+      requireSignedIn();
+      const found = supportThreads.get(ticketId);
+      if (!found) {
+        throw new Error("Support ticket not found.");
+      }
+      return {
+        ticket: { ...found.ticket },
+        messages: found.messages.map((m) => ({ ...m })),
+      };
+    },
+    async replySupport(ticketId: string, body: string): Promise<SupportReplyResult> {
+      const acct = requireSignedIn();
+      const found = supportThreads.get(ticketId);
+      if (!found) {
+        throw new Error("Support ticket not found.");
+      }
+      if (found.ticket.status === "closed") {
+        throw new Error("This support ticket is closed and cannot receive new replies.");
+      }
+      const trimmed = body.trim();
+      if (!trimmed) {
+        throw new Error("Write a reply before sending.");
+      }
+      const nowIso = new Date().toISOString();
+      const message = {
+        id: `mock-msg-${nextMsgSeq++}`,
+        senderRole: "player" as const,
+        senderName: acct.displayName,
+        body: trimmed,
+        createdAt: nowIso,
+      };
+      const nextStatus = found.ticket.status === "answered" ? "new" : found.ticket.status;
+      found.messages.push(message);
+      found.ticket = { ...found.ticket, status: nextStatus, updatedAt: nowIso };
+      return { message, status: nextStatus };
+    },
+  };
+}
+
 export function createMockBridge(
   load: () => Promise<unknown>,
   options?: {
@@ -1661,6 +1898,11 @@ export function createMockBridge(
 ): Bridge {
   const prefs: MockPrefsState = { theme: "dark", intent: null };
   const settings = createMockSettings(prefs);
+  const account = createMockAccount({
+    onDismissPrompt: () => {
+      void settings.get().then((cur) => settings.set({ ...cur, accountPromptDismissed: true }));
+    },
+  });
   const { reports, support } = createMockReportsAndSupport({
     seedReports: options?.seedReports,
     seedQueuedReports: options?.seedQueuedReports,
@@ -1716,6 +1958,11 @@ export function createMockBridge(
     catalogue: loadCatalogue,
     refreshCatalogue: loadCatalogue,
     downloadCounts: async () => ({}),
+    metrics: {
+      pingLauncherOpen: async () => {},
+      pingModView: async () => {},
+    },
+    account,
   };
 }
 

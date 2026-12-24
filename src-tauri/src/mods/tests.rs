@@ -236,6 +236,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             labels: Vec::new(),
             addons: Vec::new(),
             donation_link: None,
+            source_url: None,
             license: None,
             broken_for_builds: Vec::new(),
             video: None,
@@ -1561,6 +1562,8 @@ fn bridge_types_serialize_matching_typescript_contract() {
         mod_id: "test.mod".to_string(),
         stage: InstallStage::Scanning,
         percent: 100,
+        bytes_done: None,
+        bytes_total: None,
     })
     .expect("serialize InstallProgressEvent");
     assert_eq!(progress_json["modId"], "test.mod");
@@ -2134,6 +2137,7 @@ fn pack_test_catalogue(
         labels: Vec::new(),
         addons: Vec::new(),
         donation_link: None,
+        source_url: None,
         license: None,
         broken_for_builds: Vec::new(),
         video: None,
@@ -2173,6 +2177,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         labels: Vec::new(),
         addons: Vec::new(),
         donation_link: None,
+        source_url: None,
         license: None,
         broken_for_builds: Vec::new(),
         video: None,

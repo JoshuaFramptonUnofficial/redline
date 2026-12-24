@@ -8,8 +8,8 @@ import {
 } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
 
-/** What a step installs: a `.wotwmod` mod, a standalone tool, or a game-folder overlay. */
-export type ChainKind = "mod" | "tool" | "overlay";
+/** What a step installs: a `.wotwmod` mod, a multi-part pack, a standalone tool, or an overlay. */
+export type ChainKind = "mod" | "pack" | "tool" | "overlay";
 
 export interface ChainStep {
   listingId: string;
@@ -18,6 +18,8 @@ export interface ChainStep {
   version: string | null;
   /** Switch it on once installed (a required dependency). Overlays install off otherwise. */
   enable: boolean;
+  /** Pack steps only: the selected part IDs to install. */
+  partIds?: string[];
 }
 
 export interface ChainEnable {
@@ -38,6 +40,7 @@ export interface InstallChain {
 export function chainKindOf(listing: Pick<CatalogueListing, "kind">): ChainKind {
   if (listing.kind === "tool") return "tool";
   if (listing.kind === "overlay") return "overlay";
+  if (listing.kind === "pack") return "pack";
   return "mod";
 }
 
@@ -57,6 +60,36 @@ export function buildInstallChain(
         enable: true,
       })),
       { listingId: listing.id, kind: chainKindOf(listing), version, enable: false },
+    ],
+    enableIds: plan.toEnable.map((dependency) => ({
+      id: dependency.id,
+      kind: chainKindOf(dependency),
+    })),
+  };
+}
+
+/** Install a pack's selected parts after installing and enabling its required dependencies. */
+export function buildPackInstallChain(
+  pack: CatalogueListing,
+  partIds: readonly string[],
+  plan: RequiredDependencyPlan,
+): InstallChain {
+  return {
+    mainId: pack.id,
+    steps: [
+      ...plan.toInstall.map((dependency) => ({
+        listingId: dependency.id,
+        kind: chainKindOf(dependency),
+        version: null,
+        enable: true,
+      })),
+      {
+        listingId: pack.id,
+        kind: "pack",
+        version: null,
+        enable: false,
+        partIds: [...partIds],
+      },
     ],
     enableIds: plan.toEnable.map((dependency) => ({
       id: dependency.id,
@@ -94,7 +127,7 @@ export function planHasWork(plan: RequiredDependencyPlan): boolean {
 
 /** Tools and overlays can use injection and trip antivirus, so any of them asks first, every time. */
 export function chainNeedsDefenderHeadsUp(chain: InstallChain): boolean {
-  return chain.steps.some((step) => step.kind !== "mod");
+  return chain.steps.some((step) => step.kind === "tool" || step.kind === "overlay");
 }
 
 /** What the heads-up names: every tool or overlay in the chain, with its creator. */
@@ -104,7 +137,7 @@ export function chainExtraItems(
 ): { id: string; title: string; creator: string; kind: "tool" | "overlay" }[] {
   const items: { id: string; title: string; creator: string; kind: "tool" | "overlay" }[] = [];
   for (const step of chain.steps) {
-    if (step.kind === "mod") continue;
+    if (step.kind !== "tool" && step.kind !== "overlay") continue;
     const listing = listings.find((entry) => entry.id === step.listingId);
     items.push({
       id: step.listingId,

@@ -615,6 +615,75 @@ export function findPartsToSwitchOffWithDisplaced({
 }
 
 /**
+ * Finds shown packs that were switched off (displaced) because activating `requestedIds`
+ * took over an exclusive slot they used. Sorted alphabetically by title for stable display.
+ */
+export function findDisplacedInstalledPacks({
+  before,
+  after,
+  requestedIds,
+  listings,
+  installedPacks = [],
+  activatingId,
+}: {
+  before: readonly InstalledItem[];
+  after: readonly InstalledItem[];
+  requestedIds: readonly string[];
+  listings: readonly CatalogueListing[];
+  installedPacks?: readonly string[];
+  activatingId?: string;
+}): CatalogueListing[] {
+  const requested = new Set(requestedIds);
+  const afterById = linkedItemsById(after);
+  const wasOn = new Set(before.filter((item) => item.enabled).map((item) => item.id));
+  const displaced = new Set(
+    [...wasOn].filter((id) => {
+      const now = afterById.get(id);
+      return now !== undefined && !now.enabled && !requested.has(id);
+    }),
+  );
+  if (displaced.size === 0) return [];
+
+  const shown = resolveShownPacks(listings, afterById, installedPacks);
+  const packs = listings.filter(
+    (listing) =>
+      listing.kind === "pack" &&
+      shown.has(listing.id) &&
+      listing.id !== activatingId &&
+      uniquePartIds(packPartsOrEmpty(listing)).some((id) => displaced.has(id)),
+  );
+  packs.sort((a, b) => {
+    const titleDiff = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    return titleDiff !== 0 ? titleDiff : a.id.localeCompare(b.id);
+  });
+  return packs;
+}
+
+function packPartsOrEmpty(listing: CatalogueListing): CatalogueListing {
+  return listing;
+}
+
+/**
+ * Builds a clear, player-facing notice when switching a mod or pack ON caused one or more
+ * other installed packs to be switched OFF because they shared an exclusive slot.
+ */
+export function formatDisplacedPacksNotice(
+  displacedPacks: readonly Pick<CatalogueListing, "title">[],
+  newTitle: string,
+): string | null {
+  if (displacedPacks.length === 0) return null;
+  const trimmedNew = newTitle.trim() || "another mod";
+  const titles = displacedPacks.map((pack) => pack.title);
+  const list =
+    titles.length === 1
+      ? titles[0]
+      : titles.length === 2
+        ? `${titles[0]} and ${titles[1]}`
+        : `${titles.slice(0, -1).join(", ")} and ${titles[titles.length - 1]}`;
+  return `Switched off ${list} because ${trimmedNew} uses the same slot.`;
+}
+
+/**
  * Merges installed disk mods with catalogue metadata, groups installed multi-part
  * packs into one tile (hiding their covered parts from the top-level gallery), and
  * sorts with favourites pinned first, then alphabetically by title (case-insensitive,
@@ -693,21 +762,28 @@ export function buildInstalledModEntries({
     });
   }
 
+  const catalogueUnavailable = listings.length === 0;
+
   for (const item of mods) {
     if (item.listingId !== null && coveredByInstalledPack.has(item.listingId)) continue;
 
     if (item.listingId === null) {
       // Not recognised by its hash (or still being hashed): the file's own name, nothing from
-      // the catalogue, never an update or a mark.
-      const unknown = isUnknownMod(item);
+      // the catalogue, never an update or a mark. When offline with a missing/damaged catalogue
+      // cache (`listings` is empty), a file with valid `mod.json` metadata keeps its real
+      // display name and author instead of being labelled "Unknown mod".
+      const displayName = item.displayName.trim();
+      const author = item.author.trim();
+      const hasLocalManifest = displayName.length > 0 || author.length > 0;
+      const unknown = isUnknownMod(item) && !(catalogueUnavailable && hasLocalManifest);
       entries.push({
         id: item.id,
         openId: localOpenId(item.id),
         installed: item,
         listing: null,
         unknown,
-        title: item.displayName.trim() || item.id,
-        creator: unknown ? UNKNOWN_MOD_CREATOR : item.author.trim(),
+        title: displayName || item.id.trim() || UNKNOWN_MOD_CREATOR,
+        creator: unknown ? UNKNOWN_MOD_CREATOR : author,
         picture: "",
         version: item.version.trim(),
         kind: "mod",
@@ -759,7 +835,9 @@ export function buildInstalledModEntries({
       listing,
       unknown: false,
       title: listing?.title ?? (item.displayName.trim() || item.id),
-      creator: listing?.creator ?? (item.author.trim() || UNKNOWN_MOD_CREATOR),
+      creator:
+        listing?.creator ??
+        (item.author.trim() || (catalogueUnavailable ? "" : UNKNOWN_MOD_CREATOR)),
       picture: listing ? resolvePictureUrl(listing.screenshots[0]) : "",
       version,
       kind,
@@ -897,8 +975,15 @@ export function usesModFileDescription(mod: InstalledModInfo): boolean {
  * My Mods still opens a full Mod Page (Rule 6, F5). It carries only what the file says about
  * itself, never anything from the catalogue, whatever id the file wears.
  */
-export function createLocalListingFallback(mod: InstalledModInfo): CatalogueListing {
-  const title = mod.displayName.trim() || mod.id;
+export function createLocalListingFallback(
+  mod: InstalledModInfo,
+  options: { catalogueUnavailable?: boolean } = {},
+): CatalogueListing {
+  const displayName = mod.displayName.trim();
+  const author = mod.author.trim();
+  const hasLocalManifest = displayName.length > 0 || author.length > 0;
+  const offlineFallback = Boolean(options.catalogueUnavailable) && hasLocalManifest;
+  const title = displayName || mod.id.trim() || UNKNOWN_MOD_CREATOR;
   const version = mod.version.trim();
 
   return {
@@ -907,12 +992,20 @@ export function createLocalListingFallback(mod: InstalledModInfo): CatalogueList
     category: mod.slot.trim() || "mod",
     title,
     // Until its hash is known nothing wrong is said about the file: no "unknown" yet.
-    creator: mod.hashPending ? mod.author.trim() || "Checking the file" : UNKNOWN_MOD_CREATOR,
+    // When offline with a missing/damaged catalogue cache, keep the mod's own metadata rather
+    // than calling it "Unknown mod".
+    creator: mod.hashPending
+      ? author || "Checking the file"
+      : offlineFallback
+        ? author
+        : UNKNOWN_MOD_CREATOR,
     description:
       modFileDescription(mod) ||
       (mod.hashPending
         ? "Redline is still checking this file."
-        : "Redline doesn't know this file: it matches no mod in the mods list."),
+        : offlineFallback
+          ? "The mods list isn't available offline. Showing details from the mod file."
+          : "Redline doesn't know this file: it matches no mod in the mods list."),
     coOwners: [],
     screenshots: [],
     parts: [],

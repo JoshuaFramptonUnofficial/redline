@@ -5,6 +5,8 @@ import {
   Download,
   Flag,
   ImageOff,
+  Pencil,
+  Trash2,
   TriangleAlert,
   Users,
 } from "lucide-react";
@@ -12,6 +14,7 @@ import type {
   AttachmentPreviewResult,
   BugReport,
   ClipMediaResult,
+  EditReportInput,
   FlagReportResult,
   PublicReportAttachment,
   SaveAttachmentResult,
@@ -32,9 +35,16 @@ import {
   Field,
   IconButton,
   TextArea,
+  TextField,
+  TickBox,
 } from "@/parts/controls";
 import {
   FLAG_REASON_MAX,
+  REPORT_DESCRIPTION_MAX,
+  REPORT_DESCRIPTION_MIN,
+  REPORT_STEPS_MAX,
+  REPORT_TITLE_MAX,
+  REPORT_TITLE_MIN,
   formatBytes,
   formatCount,
   formatReportStatusLabel,
@@ -60,6 +70,8 @@ export interface ReportDetailPageProps {
   ) => Promise<AttachmentPreviewResult | null>;
   onLoadClip: (attachmentId: string) => Promise<ClipMediaResult | null>;
   onSaveAttachment: (attachmentId: string) => Promise<SaveAttachmentResult>;
+  onEditReport?: (reportId: string, patch: EditReportInput) => Promise<BugReport>;
+  onDeleteReport?: (reportId: string) => Promise<void>;
 }
 
 type PreviewState =
@@ -79,9 +91,25 @@ export function ReportDetailPage({
   onLoadAttachmentPoster,
   onLoadClip,
   onSaveAttachment,
+  onEditReport,
+  onDeleteReport,
 }: ReportDetailPageProps) {
   const [meTooBusy, setMeTooBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const [editing, setEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState(report.title);
+  const [editDescription, setEditDescription] = useState(report.description);
+  const [editSteps, setEditSteps] = useState(report.steps);
+  const [editShowAuthorName, setEditShowAuthorName] = useState(
+    Boolean(report.authorDisplayName && report.authorDisplayName.trim().length > 0),
+  );
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+
+  const [withdrawOpen, setWithdrawOpen] = useState(false);
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const [withdrawError, setWithdrawError] = useState<string | null>(null);
 
   const [flagDialogOpen, setFlagDialogOpen] = useState(false);
   const [flagReason, setFlagReason] = useState("");
@@ -208,6 +236,10 @@ export function ReportDetailPage({
   useEffect(() => {
     setLightboxIndex(null);
     setPlayingClipId(null);
+    setEditing(false);
+    setEditError(null);
+    setWithdrawOpen(false);
+    setWithdrawError(null);
   }, [report.id]);
 
   // Load ONLY lightweight WebP poster thumbnails for sanitized clips that have one.
@@ -336,6 +368,88 @@ export function ReportDetailPage({
 
   const statusLabel = formatReportStatusLabel(report);
   const versionLabel = resolveReportVersionLabel(report);
+  const canEditMine = Boolean(
+    report.isMine &&
+      (report.status === "open" ||
+        (report.status === "known" && report.knownKind !== "wont_fix")),
+  );
+  const authorDisplayName =
+    report.authorDisplayName && report.authorDisplayName.trim().length > 0
+      ? report.authorDisplayName.trim()
+      : null;
+
+  function handleStartEdit() {
+    setEditTitle(report.title);
+    setEditDescription(report.description);
+    setEditSteps(report.steps);
+    setEditShowAuthorName(Boolean(authorDisplayName));
+    setEditError(null);
+    setActionNotice(null);
+    setEditing(true);
+  }
+
+  async function handleSaveEdit() {
+    if (!onEditReport || editSaving) return;
+    const trimmedTitle = editTitle.trim();
+    const trimmedDesc = editDescription.trim();
+    const trimmedSteps = editSteps.trim();
+    if (trimmedTitle.length < REPORT_TITLE_MIN || trimmedTitle.length > REPORT_TITLE_MAX) {
+      setEditError(`Title must be ${REPORT_TITLE_MIN} to ${REPORT_TITLE_MAX} characters.`);
+      return;
+    }
+    if (trimmedDesc.length < REPORT_DESCRIPTION_MIN || trimmedDesc.length > REPORT_DESCRIPTION_MAX) {
+      setEditError(
+        `Description must be ${REPORT_DESCRIPTION_MIN} to ${REPORT_DESCRIPTION_MAX} characters.`,
+      );
+      return;
+    }
+    if (report.subject !== "suggestion" && trimmedSteps.length > REPORT_STEPS_MAX) {
+      setEditError(`Steps must be ${REPORT_STEPS_MAX} characters or fewer.`);
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      await onEditReport(report.id, {
+        title: trimmedTitle,
+        description: trimmedDesc,
+        ...(report.subject !== "suggestion" ? { steps: trimmedSteps } : {}),
+        showAuthorName: editShowAuthorName,
+      });
+      setEditing(false);
+      setActionNotice("Report updated.");
+    } catch (err) {
+      setEditError(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Could not save your changes.",
+      );
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function handleConfirmWithdraw() {
+    if (!onDeleteReport || withdrawBusy) return;
+    setWithdrawBusy(true);
+    setWithdrawError(null);
+    try {
+      await onDeleteReport(report.id);
+      setWithdrawOpen(false);
+    } catch (err) {
+      setWithdrawError(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Could not withdraw this report.",
+      );
+    } finally {
+      setWithdrawBusy(false);
+    }
+  }
   const lightboxImages: ReportLightboxImage[] = useMemo(
     () =>
       imageAttachments.map((att) => {
@@ -393,6 +507,11 @@ export function ReportDetailPage({
                 <span className="shrink-0 rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
                   {statusLabel}
                 </span>
+                {report.editedAt && (
+                  <span className="shrink-0 rounded-full border border-line bg-raised/70 px-2.5 py-0.5 text-small text-second">
+                    Edited
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-small text-second">
@@ -413,6 +532,14 @@ export function ReportDetailPage({
                 <span className="numeral">
                   {formatShortDate(report.createdAt)}
                 </span>
+                {authorDisplayName && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="whitespace-pre-wrap break-words text-text">
+                      by {authorDisplayName}
+                    </span>
+                  </>
+                )}
                 {report.reporterDiscord &&
                   report.reporterDiscord.trim().length > 0 && (
                     <>
@@ -437,6 +564,23 @@ export function ReportDetailPage({
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {canEditMine && onEditReport && !editing && (
+              <Button variant="plain" icon={Pencil} onClick={handleStartEdit}>
+                Edit report
+              </Button>
+            )}
+            {canEditMine && onDeleteReport && (
+              <Button
+                variant="plain"
+                icon={Trash2}
+                onClick={() => {
+                  setWithdrawError(null);
+                  setWithdrawOpen(true);
+                }}
+              >
+                Withdraw
+              </Button>
+            )}
             <Button
               variant="plain"
               icon={alreadyMeToo ? Check : Users}
@@ -467,20 +611,98 @@ export function ReportDetailPage({
       </header>
 
       <section className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6">
-        <div className="flex max-w-[720px] flex-col gap-2.5">
-          <SectionTitle>Description</SectionTitle>
-          <p className="text-body whitespace-pre-wrap break-words text-text">
-            {report.description}
-          </p>
-        </div>
-
-        {hasSteps && (
-          <div className="flex max-w-[720px] flex-col gap-2.5 border-t border-line pt-6">
-            <SectionTitle>Steps</SectionTitle>
-            <p className="text-body whitespace-pre-wrap break-words text-text">
-              {report.steps}
-            </p>
+        {editing ? (
+          <div className="flex max-w-[720px] flex-col gap-4">
+            <SectionTitle>Edit report</SectionTitle>
+            <Field label="Title" required htmlFor="edit-report-title">
+              <TextField
+                id="edit-report-title"
+                value={editTitle}
+                onChange={(val) => {
+                  setEditTitle(val);
+                  if (editError) setEditError(null);
+                }}
+                maxLength={REPORT_TITLE_MAX}
+                disabled={editSaving}
+              />
+            </Field>
+            <Field label="Description" required htmlFor="edit-report-description">
+              <TextArea
+                id="edit-report-description"
+                value={editDescription}
+                onChange={(val) => {
+                  setEditDescription(val);
+                  if (editError) setEditError(null);
+                }}
+                rows={5}
+                maxLength={REPORT_DESCRIPTION_MAX}
+                disabled={editSaving}
+              />
+            </Field>
+            {report.subject !== "suggestion" && (
+              <Field label="Steps to reproduce" htmlFor="edit-report-steps">
+                <TextArea
+                  id="edit-report-steps"
+                  value={editSteps}
+                  onChange={(val) => {
+                    setEditSteps(val);
+                    if (editError) setEditError(null);
+                  }}
+                  rows={4}
+                  maxLength={REPORT_STEPS_MAX}
+                  disabled={editSaving}
+                />
+              </Field>
+            )}
+            <TickBox
+              checked={editShowAuthorName}
+              onChange={setEditShowAuthorName}
+              label="Show my Discord name on this report"
+              disabled={editSaving}
+            />
+            {editError && (
+              <p role="alert" className="text-small text-amber">
+                {editError}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button
+                variant="plain"
+                onClick={() => {
+                  setEditing(false);
+                  setEditError(null);
+                }}
+                disabled={editSaving}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => void handleSaveEdit()}
+                disabled={editSaving}
+              >
+                {editSaving ? "Saving…" : "Save changes"}
+              </Button>
+            </div>
           </div>
+        ) : (
+          <>
+            <div className="flex max-w-[720px] flex-col gap-2.5">
+              <SectionTitle>Description</SectionTitle>
+              <p className="text-body whitespace-pre-wrap break-words text-text">
+                {report.description}
+              </p>
+            </div>
+
+            {hasSteps && (
+              <div className="flex max-w-[720px] flex-col gap-2.5 border-t border-line pt-6">
+                <SectionTitle>Steps</SectionTitle>
+                <p className="text-body whitespace-pre-wrap break-words text-text">
+                  {report.steps}
+                </p>
+              </div>
+            )}
+          </>
         )}
       </section>
 
@@ -604,6 +826,27 @@ export function ReportDetailPage({
           </p>
         </section>
       )}
+
+      <Confirm
+        title="Withdraw this report?"
+        open={withdrawOpen}
+        confirmLabel={withdrawBusy ? "Withdrawing…" : "Withdraw report"}
+        cancelLabel="Cancel"
+        confirmDisabled={withdrawBusy}
+        onConfirm={() => void handleConfirmWithdraw()}
+        onCancel={() => {
+          if (!withdrawBusy) setWithdrawOpen(false);
+        }}
+        extra={
+          withdrawError ? (
+            <p role="alert" className="text-small text-amber">
+              {withdrawError}
+            </p>
+          ) : undefined
+        }
+      >
+        This permanently removes your report and its attachments from the public board.
+      </Confirm>
 
       <Confirm
         title="Report this post"

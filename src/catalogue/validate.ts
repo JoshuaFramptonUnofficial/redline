@@ -16,6 +16,50 @@ const VIDEO_THUMBNAIL_PREFIX = "https://files.wotwmods.download/pics/";
 // Overlay signature paths (same limits as the Rust validator and the server).
 const MAX_SIGNATURE_PATHS = 64;
 const MAX_SIGNATURE_PATH_LENGTH = 260;
+const ALLOWED_SOURCE_URL_HOSTS = new Set([
+  "github.com",
+  "www.github.com",
+  "gitlab.com",
+  "www.gitlab.com",
+  "codeberg.org",
+]);
+
+export function isValidSourceUrl(value: string): boolean {
+  if (value.length === 0 || value.length > 500 || value.includes("..")) return false;
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      ch === "\\" ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === "<" ||
+      ch === ">" ||
+      ch === "`"
+    ) {
+      return false;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.port !== ""
+  ) {
+    return false;
+  }
+  if (!ALLOWED_SOURCE_URL_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return false;
+  }
+  return parsed.pathname.length > 1 && !parsed.pathname.includes("..");
+}
 
 export function validateCatalogue(value: unknown): Catalogue {
   const catalogue = asObject(value, "catalogue");
@@ -99,6 +143,16 @@ function asListing(value: unknown, path: string): void {
   // The items are not defined yet, so only the array itself is checked.
   asArray(listing.addons, `${path}.addons`);
   asStringOrNull(listing.donationLink, `${path}.donationLink`);
+  // Optional: absence or null means no source link, so an older catalogue still loads.
+  if (listing.sourceUrl !== undefined && listing.sourceUrl !== null) {
+    const sourceUrl = asString(listing.sourceUrl, `${path}.sourceUrl`);
+    if (!isValidSourceUrl(sourceUrl)) {
+      fail(
+        `${path}.sourceUrl`,
+        "an https:// URL on github.com, gitlab.com or codeberg.org",
+      );
+    }
+  }
   asIntegerArray(listing.brokenForBuilds, `${path}.brokenForBuilds`);
   asArray(listing.versions, `${path}.versions`).forEach((item, index) =>
     asVersion(item, `${path}.versions[${index}]`),

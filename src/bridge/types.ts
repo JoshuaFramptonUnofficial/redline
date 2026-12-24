@@ -237,7 +237,7 @@ export interface GameFolderDetection {
   others: OtherGameFolderItem[];
 }
 
-export type InstallStage = "downloading" | "verifying" | "scanning" | "installing";
+export type InstallStage = "downloading" | "paused" | "verifying" | "scanning" | "installing";
 
 /** Progress event emitted by Rust during `install_mod`. */
 export interface InstallProgressEvent {
@@ -245,6 +245,21 @@ export interface InstallProgressEvent {
   stage: InstallStage;
   /** Integer 0 to 100. */
   percent: number;
+  /** Bytes downloaded so far when known. */
+  bytesDone?: number;
+  /** Total expected download size in bytes when known. */
+  bytesTotal?: number;
+}
+
+/** A paused partial download kept on disk for resume across pauses and restarts. */
+export interface PausedDownloadInfo {
+  listingId: string;
+  version: string;
+  expectedSha256: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  percent: number;
+  kind: string;
 }
 
 export type ModActionResult =
@@ -287,6 +302,13 @@ export type InstallModResult =
       keptFiles?: OverlayKeptFile[];
     }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
+  | {
+      outcome: "paused";
+      downloadedBytes: number;
+      totalBytes: number;
+      percent: number;
+      snapshot: InstalledModsSnapshot;
+    }
   | { outcome: "cancelled"; snapshot: InstalledModsSnapshot }
   /** Less than twice the file's size is free on the destination drive (F10); nothing was written. */
   | {
@@ -377,6 +399,8 @@ export interface ModsBridge {
     scanWithDefender?: boolean | null,
     ignoreLowSpace?: boolean,
   ): Promise<InstallModResult>;
+  pauseInstall(modId: string): Promise<void>;
+  listPausedDownloads(): Promise<PausedDownloadInfo[]>;
   cancelInstall(modId: string): Promise<void>;
   remove(modId: string): Promise<ModActionResult>;
   removeMany(modIds: string[]): Promise<ModActionResult>;
@@ -419,6 +443,8 @@ export interface ModsBridge {
   /** Files of an installed overlay the player changed (game-folder paths); changes nothing. */
   overlayModifiedFiles(overlayId: string): Promise<string[]>;
   openOverlayFolder(): Promise<void>;
+  /** Opens a listing's allowlisted source code link in the player's browser (takes listing id only, F13). */
+  openSourceUrl(listingId: string): Promise<void>;
   /** Looks (read only) for catalogue overlays dropped into the game folder by hand. */
   detectGameFolderOverlays(): Promise<GameFolderDetection>;
   /**
@@ -488,6 +514,9 @@ export interface BugReport {
   adminReply?: string | null;
   adminReplyAt?: string | null;
   meTooCount: number;
+  authorDisplayName?: string | null;
+  editedAt?: string | null;
+  isMine?: boolean;
   createdAt: string;
   updatedAt: string;
   attachments: PublicReportAttachment[];
@@ -578,6 +607,8 @@ export interface SubmitBugReportInput {
   attachLog: boolean;
   /** Include the prepared scrubbed Redline launcher log (private to admin). */
   attachLauncherLog: boolean;
+  /** When signed in, optionally display the player's Discord name on this report (default false). */
+  showAuthorName?: boolean;
   /** Optional Cloudflare Turnstile verification token. */
   turnstileToken?: string | null;
 }
@@ -823,6 +854,8 @@ export interface LauncherSettings {
   autoDownloadLauncherUpdates?: boolean;
   /** Launcher version the player chose to skip, if any. */
   skippedUpdateVersion?: string | null;
+  /** True once the player dismissed (or completed) the one-time Discord sign-in prompt. */
+  accountPromptDismissed?: boolean;
 }
 
 export interface SettingsBridge {
@@ -884,6 +917,163 @@ export interface UpdaterBridge {
   onReady(listener: (status: LauncherUpdateStatus) => void): () => void;
 }
 
+/** Privacy-friendly fire-and-forget usage pings (ephemeral daily token; no persistent user ID). */
+export interface MetricsBridge {
+  pingLauncherOpen(): Promise<void>;
+  pingModView(listingId: string): Promise<void>;
+}
+
+/** Role badges linked to a signed-in Discord player account. */
+export interface PlayerRoles {
+  creator: boolean;
+  admin: boolean;
+}
+
+/** Optional signed-in Discord player account summary. */
+export interface PlayerAccount {
+  id: string;
+  discordId: string;
+  displayName: string;
+  avatarUrl: string | null;
+  roles: PlayerRoles;
+  createdAt: string;
+}
+
+export interface StartLoginResult {
+  authorizeUrl: string;
+  expiresAt: string;
+}
+
+/** A mod loadout synced by catalogue mod IDs only (never game files or local paths). */
+export interface CloudLoadout {
+  id: string;
+  name: string;
+  enabledModIds: string[];
+  updatedAt: string;
+}
+
+/** Allowlisted non-path launcher preferences synced across PCs. */
+export interface CloudPreferences {
+  theme?: "dark" | "light";
+  startPage?: "home" | "browse" | "myMods";
+  textScale?: number;
+  autoCheckUpdates?: boolean;
+  autoDownloadUpdates?: boolean;
+  modAutoUpdate?: "all" | "ask" | "off";
+}
+
+export interface CloudSyncData {
+  favourites: string[];
+  loadouts: CloudLoadout[];
+  preferences: CloudPreferences;
+  version: number;
+  updatedAt: string | null;
+}
+
+export interface CloudSyncPushPayload {
+  favourites: string[];
+  loadouts: CloudLoadout[];
+  preferences: CloudPreferences;
+}
+
+export interface PlayerReportSummary {
+  id: string;
+  subject: ReportSubject;
+  modId: string | null;
+  version: string | null;
+  launcherVersion: string | null;
+  gameBuild: number | null;
+  title: string;
+  description: string;
+  steps: string;
+  status: ReportStatus;
+  knownKind: ReportKnownKind | null;
+  fixedInVersion: string | null;
+  showAuthorName: boolean;
+  authorDisplayName: string | null;
+  creatorReply: string | null;
+  creatorReplyAt: string | null;
+  adminReply: string | null;
+  adminReplyAt: string | null;
+  meTooCount: number;
+  editedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  canEdit: boolean;
+}
+
+export interface EditReportInput {
+  title?: string;
+  description?: string;
+  steps?: string;
+  showAuthorName?: boolean;
+}
+
+export type SupportTicketStatus = "new" | "answered" | "closed";
+
+export interface PlayerSupportSummary {
+  id: string;
+  topic: SupportTopic;
+  subject: string;
+  description: string;
+  status: SupportTicketStatus;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+  messageCount: number;
+  lastReplyRole: "player" | "admin" | null;
+  lastReplyAt: string | null;
+}
+
+export interface SupportThreadTicket {
+  id: string;
+  topic: SupportTopic;
+  subject: string;
+  description: string;
+  contact: string | null;
+  status: SupportTicketStatus;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface SupportThreadMessage {
+  id: string;
+  senderRole: "player" | "admin";
+  senderName: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface SupportThreadDetail {
+  ticket: SupportThreadTicket;
+  messages: SupportThreadMessage[];
+}
+
+export interface SupportReplyResult {
+  message: SupportThreadMessage;
+  status: SupportTicketStatus;
+}
+
+/** Optional Discord player account, cloud sync, report editing, and two-way support threads. */
+export interface AccountBridge {
+  getSession(): Promise<PlayerAccount | null>;
+  startDiscordLogin(): Promise<StartLoginResult>;
+  completeLogin(code: string): Promise<PlayerAccount>;
+  logout(): Promise<void>;
+  dismissPrompt(): Promise<void>;
+  onAuthCode(listener: (code: string) => void): () => void;
+  readyAuthDeepLink(): Promise<string | null>;
+  pullSync(): Promise<CloudSyncData>;
+  pushSync(payload: CloudSyncPushPayload): Promise<CloudSyncData>;
+  listReports(): Promise<PlayerReportSummary[]>;
+  editReport(reportId: string, patch: EditReportInput): Promise<PlayerReportSummary>;
+  deleteReport(reportId: string): Promise<void>;
+  listSupport(): Promise<PlayerSupportSummary[]>;
+  getSupportThread(ticketId: string): Promise<SupportThreadDetail>;
+  replySupport(ticketId: string, body: string): Promise<SupportReplyResult>;
+}
+
 export interface Bridge {
   /** "tauri" in the real app window, "mock" in a plain browser. */
   readonly kind: "tauri" | "mock";
@@ -892,6 +1082,10 @@ export interface Bridge {
   refreshCatalogue(): Promise<CatalogueStatus>;
   /** Display-only download counts from the API; returns `{}` gracefully when offline. */
   downloadCounts(): Promise<DownloadCountsRecord>;
+  /** Privacy-friendly launcher open and mod view pings. */
+  readonly metrics: MetricsBridge;
+  /** Optional Discord player account, cloud sync, report editing, and support conversations. */
+  readonly account: AccountBridge;
   /** Persisted favourited listing IDs. */
   readonly favourites: FavouritesBridge;
   /** Installed mods, switching, downloads, removal and Steam game launch. */

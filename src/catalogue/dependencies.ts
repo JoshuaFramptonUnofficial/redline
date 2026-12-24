@@ -66,6 +66,63 @@ export function planRequiredDependencies(
 }
 
 /**
+ * Plans required dependencies for installing a pack and its `selectedPartIds`. Walks required
+ * dependencies of BOTH the pack itself and every selected part depth-first (cycle-safe,
+ * dependencies before dependents). Any dependency that is the pack itself or already among
+ * `selectedPartIds` is treated as covered by this pack install (its own external requirements
+ * are still visited, and it is never flagged as missing or `onlyInPacks`).
+ */
+export function planPackRequiredDependencies(
+  packId: string,
+  selectedPartIds: readonly string[],
+  listings: readonly CatalogueListing[],
+  lookup: InstalledLookup,
+): RequiredDependencyPlan {
+  const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
+  const included = new Set<string>([packId, ...selectedPartIds]);
+  const plan: RequiredDependencyPlan = {
+    toInstall: [],
+    toEnable: [],
+    missingFromCatalogue: [],
+    onlyInPacks: [],
+  };
+  const visited = new Set<string>();
+
+  const visitDependencies = (id: string): void => {
+    const listing = byId.get(id);
+    if (!listing) return;
+    for (const dependency of listing.dependencies ?? []) {
+      if (!dependency.required || visited.has(dependency.listingId)) continue;
+      visited.add(dependency.listingId);
+      if (included.has(dependency.listingId)) {
+        visitDependencies(dependency.listingId);
+        continue;
+      }
+      const target = byId.get(dependency.listingId);
+      if (!target) {
+        plan.missingFromCatalogue.push(dependency.listingId);
+        continue;
+      }
+      visitDependencies(target.id);
+      const presence = lookup(target.id);
+      if (!presence.installed) {
+        if (target.packOnly) plan.onlyInPacks.push(target);
+        else plan.toInstall.push(target);
+      } else if (!presence.enabled && target.kind !== "tool") {
+        plan.toEnable.push(target);
+      }
+    }
+  };
+
+  for (const rootId of [packId, ...selectedPartIds]) {
+    if (visited.has(rootId)) continue;
+    visited.add(rootId);
+    visitDependencies(rootId);
+  }
+  return plan;
+}
+
+/**
  * Installed listings that require `listingId` (directly or through a chain), so disabling or removing it
  * can warn about every one. Only dependents that are installed count; with `onlyEnabled` the off ones
  * are skipped (disabling a dependency only breaks what is switched on).

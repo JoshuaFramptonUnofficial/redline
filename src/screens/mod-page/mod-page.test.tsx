@@ -1,9 +1,14 @@
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { InstalledModInfo } from "@/bridge/types";
+import type { InstalledModInfo, PausedDownloadInfo } from "@/bridge/types";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
-import { ModPage, type ModInstalledState, type ModPageProps } from "./mod-page";
+import {
+  DownloadActionControls,
+  ModPage,
+  type ModInstalledState,
+  type ModPageProps,
+} from "./mod-page";
 
 const BUILD = 27174492;
 
@@ -330,5 +335,162 @@ describe("cross-creator pack part attribution", () => {
     expect(html).toContain("Cyan HUD");
     expect(html).toContain("by ztmy");
     expect(html).not.toMatch(/by\s+creator a/i);
+  });
+});
+
+describe("optional Source code button", () => {
+  it("renders a Source code button next to Report and Favourite when sourceUrl is set", () => {
+    const withSource = listing({
+      sourceUrl: "https://github.com/JoshuaFramptonUnofficial/05-revive",
+    });
+    const html = render({
+      listing: withSource,
+      onReportBug: vi.fn(),
+      onOpenSourceCode: vi.fn(),
+    });
+    expect(html).toContain("Source code");
+    expect(html.indexOf("Source code")).toBeLessThan(html.indexOf("Report a bug"));
+
+    const withoutSource = render({
+      listing: listing(),
+      onReportBug: vi.fn(),
+      onOpenSourceCode: vi.fn(),
+    });
+    expect(withoutSource).not.toContain("Source code");
+
+    const localOnly = render({
+      listing: withSource,
+      localOnly: true,
+      onOpenSourceCode: vi.fn(),
+    });
+    expect(localOnly).not.toContain("Source code");
+  });
+});
+
+describe("download pause and resume controls", () => {
+  const GIB = 1024 * 1024 * 1024;
+
+  function findClickableByText(node: ReactNode, target: string): (() => void) | null {
+    if (!node) return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findClickableByText(child, target);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (!isValidElement(node)) return null;
+    const props = node.props as {
+      children?: ReactNode;
+      onClick?: () => void;
+      label?: string;
+      "aria-label"?: string;
+    };
+    if (
+      typeof props.onClick === "function" &&
+      (props.label === target ||
+        props["aria-label"] === target ||
+        props.children === target)
+    ) {
+      return props.onClick;
+    }
+    return findClickableByText(props.children, target);
+  }
+
+  it("shows Pause and Cancel controls while downloading and invokes callbacks", () => {
+    const onPauseInstall = vi.fn();
+    const onCancelInstall = vi.fn();
+    const props: ModPageProps = {
+      listing: listing(),
+      allListings: all,
+      gameBuild: BUILD,
+      favourite: false,
+      onBack: () => {},
+      onToggleFavourite: () => {},
+      onOpenListing: () => {},
+      installing: {
+        modId: "example.mod",
+        stage: "downloading",
+        percent: 42,
+        bytesDone: Math.round(1.2 * GIB),
+        bytesTotal: Math.round(2.8 * GIB),
+      },
+      onPauseInstall,
+      onCancelInstall,
+    };
+
+    const html = renderToStaticMarkup(createElement(ModPage, props));
+    expect(html).toContain("Downloading");
+    expect(html).toContain("42% (1.2 GB / 2.8 GB)");
+    expect(html).toContain("Pause");
+    expect(html).toContain('aria-label="Cancel install"');
+
+    // Verify Pause button is hidden during post-download stages (e.g. verifying).
+    const verifyingHtml = render({
+      listing: listing(),
+      installing: {
+        modId: "example.mod",
+        stage: "verifying",
+        percent: 100,
+      },
+      onPauseInstall,
+      onCancelInstall,
+    });
+    expect(verifyingHtml).toContain("Checking");
+    expect(verifyingHtml).not.toContain(">Pause<");
+
+    // Verify callback wiring directly via the pure DownloadActionControls element tree.
+    const tree = DownloadActionControls({
+      installing: props.installing,
+      onPauseInstall,
+      onCancelInstall,
+    });
+    const pauseClick = findClickableByText(tree, "Pause");
+    const cancelClick = findClickableByText(tree, "Cancel install");
+    expect(pauseClick).toBeTypeOf("function");
+    expect(cancelClick).toBeTypeOf("function");
+    pauseClick?.();
+    cancelClick?.();
+    expect(onPauseInstall).toHaveBeenCalledTimes(1);
+    expect(onCancelInstall).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows paused summary with Resume and Cancel controls when pausedDownload is set", () => {
+    const onResumeInstall = vi.fn();
+    const onCancelInstall = vi.fn();
+    const pausedDownload: PausedDownloadInfo = {
+      listingId: "example.mod",
+      version: "1.0.0",
+      expectedSha256: "a".repeat(64),
+      totalBytes: Math.round(2.8 * GIB),
+      downloadedBytes: Math.round(1.2 * GIB),
+      percent: 42,
+      kind: "mod",
+    };
+
+    const html = render({
+      listing: listing(),
+      pausedDownload,
+      onResumeInstall,
+      onCancelInstall,
+    });
+    expect(html).toContain("Paused · 42% (1.2 GB / 2.8 GB)");
+    expect(html).toContain("Resume");
+    expect(html).toContain('aria-label="Cancel download"');
+    expect(html).not.toContain(">Install<");
+
+    const tree = DownloadActionControls({
+      pausedDownload,
+      onResumeInstall,
+      onCancelInstall,
+    });
+    const resumeClick = findClickableByText(tree, "Resume");
+    const cancelClick = findClickableByText(tree, "Cancel download");
+    expect(resumeClick).toBeTypeOf("function");
+    expect(cancelClick).toBeTypeOf("function");
+    resumeClick?.();
+    cancelClick?.();
+    expect(onResumeInstall).toHaveBeenCalledTimes(1);
+    expect(onCancelInstall).toHaveBeenCalledTimes(1);
   });
 });

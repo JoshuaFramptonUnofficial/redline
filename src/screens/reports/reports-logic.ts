@@ -600,6 +600,7 @@ export function buildSubmitBugReportInput(params: {
   attachmentIds: string[];
   attachLog: boolean;
   attachLauncherLog: boolean;
+  showAuthorName?: boolean;
 }): SubmitBugReportInput {
   const subject = resolveSubjectFromSelection(params.selectedModId);
   const isLauncher = subject === "launcher";
@@ -624,6 +625,9 @@ export function buildSubmitBugReportInput(params: {
     attachmentIds: params.attachmentIds,
     attachLog: isSuggestion ? false : params.attachLog,
     attachLauncherLog: isSuggestion ? false : params.attachLauncherLog,
+    ...(params.showAuthorName !== undefined
+      ? { showAuthorName: params.showAuthorName }
+      : {}),
   };
 }
 

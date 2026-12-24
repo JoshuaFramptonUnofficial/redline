@@ -524,6 +524,7 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
             attachment_ids: Vec::new(),
             attach_log: true,
             attach_launcher_log: false,
+            show_author_name: None,
             turnstile_token: None,
         };
         let files = vec![
@@ -709,6 +710,7 @@ fn verify_and_send_sends_one_queued_item_with_a_fresh_token_and_keeps_the_flush_
             attachment_ids: Vec::new(),
             attach_log: false,
             attach_launcher_log: false,
+            show_author_name: None,
             turnstile_token: Some("must-not-be-stored".to_string()),
         };
         let log_file = attachments::MultipartFile {
@@ -1203,6 +1205,7 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
             attachment_ids: vec![draft_img.id.clone()],
             attach_log: true,
             attach_launcher_log: false,
+            show_author_name: None,
             turnstile_token: None,
         };
 
@@ -1408,6 +1411,7 @@ fn redline_report_validation_wire_contract_and_backward_compat_cache_outbox() {
         attachment_ids: Vec::new(),
         attach_log: false,
         attach_launcher_log: true,
+        show_author_name: None,
         turnstile_token: None,
     };
 
@@ -1701,6 +1705,7 @@ fn suggestion_is_validated_scrubbed_sent_queued_and_cached_like_a_launcher_repor
         attachment_ids: Vec::new(),
         attach_log: true,
         attach_launcher_log: true,
+        show_author_name: None,
         turnstile_token: None,
     };
 

@@ -1,6 +1,7 @@
 export {
   buildEnableChain,
   buildInstallChain,
+  buildPackInstallChain,
   chainExtraItems,
   chainKindOf,
   chainNeedsDefenderHeadsUp,

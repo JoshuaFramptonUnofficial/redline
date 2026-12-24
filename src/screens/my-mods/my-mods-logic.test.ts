@@ -15,7 +15,9 @@ import {
   entryTileState,
   filterInstalledMods,
   findAffectedInstalledPacks,
+  findDisplacedInstalledPacks,
   findPartsToSwitchOffWithDisplaced,
+  formatDisplacedPacksNotice,
   hasAutoUpdateMenu,
   hasEnabledMarkedMod,
   isAdoptedOverlayVersion,
@@ -1345,6 +1347,99 @@ describe("findPartsToSwitchOffWithDisplaced", () => {
     expect(
       findPartsToSwitchOffWithDisplaced({ before, after, requestedIds: ["b.skin"], listings }),
     ).toEqual([]);
+  });
+
+  it("identifies displaced packs and formats a clear notice naming the pack and new mod", () => {
+    const titledPackOne = { ...packOne, title: "05 Faithful Pack" };
+    const titledPackTwo = { ...packTwo, title: "1953 Classic Pack" };
+    const titledListings = [
+      titledPackOne,
+      titledPackTwo,
+      packThree,
+      skinA,
+      hornsA,
+      skinB,
+      hornsB,
+      shared,
+      lone,
+    ];
+    const before = items(["a.skin", "a.horns"], all);
+    const after = items(["b.skin", "b.horns", "a.horns"], all);
+
+    const displaced = findDisplacedInstalledPacks({
+      before,
+      after,
+      requestedIds: ["b.skin", "b.horns"],
+      listings: titledListings,
+      activatingId: "pack.two",
+    });
+    expect(displaced.map((p) => p.id)).toEqual(["pack.one"]);
+    expect(formatDisplacedPacksNotice(displaced, "1953 Classic Pack")).toBe(
+      "Switched off 05 Faithful Pack because 1953 Classic Pack uses the same slot.",
+    );
+    expect(
+      formatDisplacedPacksNotice([titledPackOne, titledPackTwo], "Project 05 Revive"),
+    ).toBe(
+      "Switched off 05 Faithful Pack and 1953 Classic Pack because Project 05 Revive uses the same slot.",
+    );
+    expect(formatDisplacedPacksNotice([], "Project 05 Revive")).toBeNull();
+  });
+});
+
+describe("offline damaged-cache fallback when listings is empty", () => {
+  it("uses local mod.json metadata instead of Unknown mod, reserving Unknown mod for corrupt/manifest-less entries", () => {
+    const validLocal = makeUnknown({
+      id: "legacy05.revive",
+      displayName: "Project 05 Revive",
+      author: "Joshua Frampton",
+      version: "2.2.2",
+      description: "2005 movie tripod mod.",
+    });
+    const validNoAuthor = makeUnknown({
+      id: "ztmy.hud",
+      displayName: "Martian Green UI",
+      author: "",
+      version: "1.0.0",
+    });
+    const manifestLess = makeUnknown({
+      id: "",
+      displayName: "   ",
+      author: "  ",
+      version: "",
+    });
+
+    const entries = buildInstalledModEntries({
+      mods: [validLocal, validNoAuthor, manifestLess],
+      listings: [],
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+
+    const revive = entries.find((entry) => entry.id === "legacy05.revive")!;
+    expect(revive.title).toBe("Project 05 Revive");
+    expect(revive.creator).toBe("Joshua Frampton");
+    expect(revive.unknown).toBe(false);
+
+    const hud = entries.find((entry) => entry.id === "ztmy.hud")!;
+    expect(hud.title).toBe("Martian Green UI");
+    expect(hud.creator).toBe("");
+    expect(hud.unknown).toBe(false);
+
+    const corrupt = entries.find((entry) => entry.id === "")!;
+    expect(corrupt.title).toBe(UNKNOWN_MOD_CREATOR);
+    expect(corrupt.creator).toBe(UNKNOWN_MOD_CREATOR);
+    expect(corrupt.unknown).toBe(true);
+
+    const fallback = createLocalListingFallback(validLocal, { catalogueUnavailable: true });
+    expect(fallback.title).toBe("Project 05 Revive");
+    expect(fallback.creator).toBe("Joshua Frampton");
+    expect(fallback.description).toBe("2005 movie tripod mod.");
+
+    const fallbackNoDesc = createLocalListingFallback(validNoAuthor, {
+      catalogueUnavailable: true,
+    });
+    expect(fallbackNoDesc.creator).toBe("");
+    expect(fallbackNoDesc.description).toContain("offline");
   });
 });
 

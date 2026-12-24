@@ -10,10 +10,13 @@ import type {
   CleanCacheResult,
   ClipMediaResult,
   CloseGameResult,
+  CloudSyncData,
+  CloudSyncPushPayload,
   DefenderExceptionResult,
   DefenderPreference,
   DownloadCountsRecord,
   DraftAttachment,
+  EditReportInput,
   FlagReportResult,
   FlushOutboxResult,
   FolderPickResult,
@@ -30,7 +33,11 @@ import type {
   MyReportsSnapshot,
   OverlayActionResult,
   PagedBugReports,
+  PausedDownloadInfo,
   PickAttachmentsResult,
+  PlayerAccount,
+  PlayerReportSummary,
+  PlayerSupportSummary,
   PreparedLogSummary,
   QueuedSubmissionsSnapshot,
   SendQueuedResult,
@@ -40,8 +47,11 @@ import type {
   ScanFileResult,
   SetupSnapshot,
   SimilarBugReport,
+  StartLoginResult,
   SubmitBugReportResult,
   SubmitSupportResult,
+  SupportReplyResult,
+  SupportThreadDetail,
   UpdatePreferences,
   WhereThingsAre,
   WinePrefixPickResult,
@@ -129,6 +139,45 @@ export const tauriBridge: Bridge = {
   refreshCatalogue: () => fetchCatalogueCommand("refresh_catalogue"),
   downloadCounts: () =>
     invoke<DownloadCountsRecord>("get_download_counts").catch(() => ({})),
+  metrics: {
+    pingLauncherOpen: () =>
+      invoke<void>("ping_metrics", { event: "launcher_open", listingId: null }).catch(() => {}),
+    pingModView: (listingId) =>
+      invoke<void>("ping_metrics", { event: "mod_view", listingId }).catch(() => {}),
+  },
+  account: {
+    getSession: () => invoke<PlayerAccount | null>("account_get_session").catch(() => null),
+    startDiscordLogin: () => invoke<StartLoginResult>("account_start_discord_login"),
+    completeLogin: (code) => invoke<PlayerAccount>("account_complete_login", { code }),
+    logout: () => invoke<void>("account_logout"),
+    dismissPrompt: () => invoke<void>("account_dismiss_prompt"),
+    onAuthCode(listener) {
+      let disposed = false;
+      const pending = listen<string>("redline://auth-code-link", (event) => {
+        if (!disposed && typeof event.payload === "string") {
+          listener(event.payload);
+        }
+      });
+      return () => {
+        disposed = true;
+        void pending.then((unlisten) => unlisten());
+      };
+    },
+    readyAuthDeepLink: () =>
+      invoke<string | null>("auth_deep_link_ready").catch(() => null),
+    pullSync: () => invoke<CloudSyncData>("account_pull_sync"),
+    pushSync: (payload: CloudSyncPushPayload) =>
+      invoke<CloudSyncData>("account_push_sync", { payload }),
+    listReports: () => invoke<PlayerReportSummary[]>("account_list_reports"),
+    editReport: (reportId: string, patch: EditReportInput) =>
+      invoke<PlayerReportSummary>("account_edit_report", { reportId, patch }),
+    deleteReport: (reportId: string) => invoke<void>("account_delete_report", { reportId }),
+    listSupport: () => invoke<PlayerSupportSummary[]>("account_list_support"),
+    getSupportThread: (ticketId: string) =>
+      invoke<SupportThreadDetail>("account_get_support_thread", { ticketId }),
+    replySupport: (ticketId: string, body: string) =>
+      invoke<SupportReplyResult>("account_reply_support", { ticketId, body }),
+  },
   favourites: {
     list: () => invoke<string[]>("get_favourites"),
     set: (modId, favourite) => invoke<string[]>("set_favourite", { modId, favourite }),
@@ -153,6 +202,9 @@ export const tauriBridge: Bridge = {
         scanWithDefender: scanWithDefender ?? null,
         ignoreLowSpace: ignoreLowSpace ?? null,
       }),
+    pauseInstall: (modId) => invoke<void>("pause_install", { modId }),
+    listPausedDownloads: () =>
+      invoke<PausedDownloadInfo[]>("list_paused_downloads").catch(() => []),
     cancelInstall: (modId) => invoke<void>("cancel_install", { modId }),
     remove: (modId) => invoke<ModActionResult>("remove_mod", { modId }),
     removeMany: (modIds) => invoke<ModActionResult>("remove_mods", { modIds }),
@@ -191,6 +243,7 @@ export const tauriBridge: Bridge = {
     overlayModifiedFiles: (overlayId) =>
       invoke<string[]>("overlay_modified_files", { overlayId }),
     openOverlayFolder: () => invoke<void>("open_overlay_folder"),
+    openSourceUrl: (listingId) => invoke<void>("open_listing_source_url", { listingId }),
     // Nothing found, or no way to look, is the same quiet answer: the section just stays hidden.
     detectGameFolderOverlays: () =>
       invoke<GameFolderDetection>("detect_game_folder_overlays").catch(

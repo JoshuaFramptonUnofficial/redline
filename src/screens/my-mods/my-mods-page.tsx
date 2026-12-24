@@ -5,14 +5,18 @@ import {
   LayoutGrid,
   LayoutList,
   MessageSquarePlus,
+  Pause,
+  Play,
   RefreshCw,
   Link2,
   Search,
+  X,
 } from "lucide-react";
 import type {
   GameFolderDetection,
   InstallProgressEvent,
   InstalledModsSnapshot,
+  PausedDownloadInfo,
 } from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import { listingLabels } from "@/catalogue/labels";
@@ -28,6 +32,7 @@ import {
 } from "@/parts/controls";
 import { Tile, TileGrid, TileList, TileRow } from "@/parts/tile";
 import type { BrowseViewMode } from "@/screens/browse/catalogue-logic";
+import { formatPausedSummary } from "@/screens/mod-page/format";
 import {
   buildGameFolderFindings,
   buildInstalledModEntries,
@@ -50,11 +55,14 @@ export interface MyModsPageProps {
   gameBuild: number | null;
   favourites: ReadonlySet<string>;
   installing: Readonly<Record<string, InstallProgressEvent>>;
+  pausedDownloads?: Readonly<Record<string, PausedDownloadInfo>>;
   viewMode: BrowseViewMode;
   onViewModeChange: (mode: BrowseViewMode) => void;
   onToggleMod: (modId: string, enabled: boolean) => void;
   onTogglePack?: (packId: string, enabled: boolean) => void;
   onUpdateMod: (modId: string, version: string) => void;
+  onResumeInstall?: (listingId: string, version?: string | null) => void;
+  onCancelInstall?: (listingId: string) => void;
   onToggleFavourite: (modId: string, favourite: boolean) => void;
   onOpenMod: (modId: string) => void;
   onOpenModsFolder: () => void;
@@ -79,11 +87,14 @@ export function MyModsPage({
   gameBuild,
   favourites,
   installing,
+  pausedDownloads,
   viewMode,
   onViewModeChange,
   onToggleMod,
   onTogglePack,
   onUpdateMod,
+  onResumeInstall,
+  onCancelInstall,
   onToggleFavourite,
   onOpenMod,
   onOpenModsFolder,
@@ -129,6 +140,11 @@ export function MyModsPage({
       ),
     [findings, listings, snapshot],
   );
+
+  const pausedList = useMemo(() => {
+    if (!pausedDownloads) return [];
+    return Object.values(pausedDownloads).filter((item) => !installing[item.listingId]);
+  }, [pausedDownloads, installing]);
 
   if (snapshot === null) {
     return <div className="min-h-full" aria-busy="true" />;
@@ -202,6 +218,61 @@ export function MyModsPage({
         </div>
       ) : null}
 
+      {pausedList.length > 0 && (
+        <section
+          aria-label="Paused downloads"
+          className="flex flex-col gap-3 rounded-lg border border-line bg-raised px-4 py-3"
+        >
+          <div className="flex items-center gap-2 text-body text-text">
+            <Pause className="size-4 shrink-0 text-second" aria-hidden="true" />
+            <h3>Paused downloads</h3>
+          </div>
+          <ul className="flex flex-col gap-2">
+            {pausedList.map((paused) => {
+              const listing = listings.find((item) => item.id === paused.listingId);
+              const title = listing?.title ?? paused.listingId;
+              return (
+                <li
+                  key={paused.listingId}
+                  className="flex flex-wrap items-center justify-between gap-3"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenMod(paused.listingId)}
+                    className="flex min-w-0 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-left hover:underline"
+                  >
+                    <span className="min-w-0 truncate text-body font-medium text-text">
+                      {title}
+                    </span>
+                    <span className="numeral shrink-0 text-small text-second">
+                      {formatPausedSummary(paused)}
+                    </span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onResumeInstall && (
+                      <Button
+                        variant="primary"
+                        icon={Play}
+                        onClick={() => onResumeInstall(paused.listingId, paused.version)}
+                      >
+                        Resume
+                      </Button>
+                    )}
+                    {onCancelInstall && (
+                      <IconButton
+                        icon={X}
+                        label={`Cancel ${title} download`}
+                        onClick={() => onCancelInstall(paused.listingId)}
+                      />
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
       {folderFindings.matches.length > 0 && (
         <section
           aria-label="Found in your game folder"
@@ -273,6 +344,7 @@ export function MyModsPage({
         <TileGrid>
           {filteredEntries.map((entry) => {
             const recommended = entry.recommendedVersion;
+            const paused = pausedDownloads?.[entry.id] ?? null;
             return (
               <Tile
                 key={entry.id}
@@ -282,6 +354,12 @@ export function MyModsPage({
                 version={entry.version || undefined}
                 labels={listingLabels(entry.listing)}
                 state={entryTileState(entry, snapshot.gameRunning)}
+                pausedPercent={paused ? paused.percent : null}
+                onResume={
+                  paused && onResumeInstall
+                    ? () => onResumeInstall(entry.id, paused.version)
+                    : undefined
+                }
                 onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>
                   entry.isPack && onTogglePack
@@ -302,6 +380,7 @@ export function MyModsPage({
         <TileList>
           {filteredEntries.map((entry) => {
             const recommended = entry.recommendedVersion;
+            const paused = pausedDownloads?.[entry.id] ?? null;
             return (
               <TileRow
                 key={entry.id}
@@ -311,6 +390,12 @@ export function MyModsPage({
                 version={entry.version || undefined}
                 labels={listingLabels(entry.listing)}
                 state={entryTileState(entry, snapshot.gameRunning)}
+                pausedPercent={paused ? paused.percent : null}
+                onResume={
+                  paused && onResumeInstall
+                    ? () => onResumeInstall(entry.id, paused.version)
+                    : undefined
+                }
                 onOpen={() => onOpenMod(entry.openId)}
                 onToggle={(next) =>
                   entry.isPack && onTogglePack

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { InstalledModInfo, InstalledModsSnapshot } from "@/bridge/types";
+import { planPackRequiredDependencies } from "@/catalogue/dependencies";
 import type { CatalogueListing, ListingKind } from "@/catalogue/types";
 import {
   buildEnableChain,
   buildInstallChain,
+  buildPackInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
   linkedItemsById,
@@ -42,6 +44,74 @@ describe("buildInstallChain", () => {
       { listingId: "bev", kind: "overlay", version: "1.3.0", enable: false },
     ]);
     expect(chain.enableIds).toEqual([{ id: "helper", kind: "mod" }]);
+  });
+});
+
+describe("buildPackInstallChain and planPackRequiredDependencies", () => {
+  it("plans required dependencies of the pack and its selected parts ahead of the pack install", () => {
+    const coreDep: CatalogueListing = listing("shared.core", "mod", "Shared Core");
+    const overlayDep: CatalogueListing = listing("slythixx.melonloader", "overlay", "MelonLoader");
+    const packPartA: CatalogueListing = {
+      ...listing("pack.part-a", "mod", "Part A"),
+      packOnly: true,
+      dependencies: [{ listingId: "shared.core", required: true }],
+    };
+    const packPartB: CatalogueListing = {
+      ...listing("pack.part-b", "mod", "Part B"),
+      packOnly: true,
+      // Internal dependency on sibling part A should NOT trigger onlyInPacks or extra install.
+      dependencies: [{ listingId: "pack.part-a", required: true }],
+    };
+    const pack: CatalogueListing = {
+      ...listing("acme.bundle", "pack", "Acme Bundle"),
+      parts: [
+        { modId: "pack.part-a", required: true },
+        { modId: "pack.part-b", required: false },
+      ],
+      dependencies: [{ listingId: "slythixx.melonloader", required: true }],
+    };
+    const all = [pack, packPartA, packPartB, coreDep, overlayDep];
+
+    const plan = planPackRequiredDependencies(
+      pack.id,
+      ["pack.part-a", "pack.part-b"],
+      all,
+      (id) =>
+        id === "shared.core"
+          ? { installed: true, enabled: false }
+          : { installed: false, enabled: false },
+    );
+
+    expect(plan.missingFromCatalogue).toEqual([]);
+    expect(plan.onlyInPacks).toEqual([]);
+    expect(plan.toInstall.map((item) => item.id)).toEqual(["slythixx.melonloader"]);
+    expect(plan.toEnable.map((item) => item.id)).toEqual(["shared.core"]);
+
+    const chain = buildPackInstallChain(pack, ["pack.part-a", "pack.part-b"], plan);
+    expect(chain.mainId).toBe("acme.bundle");
+    expect(chain.steps).toEqual([
+      { listingId: "slythixx.melonloader", kind: "overlay", version: null, enable: true },
+      {
+        listingId: "acme.bundle",
+        kind: "pack",
+        version: null,
+        enable: false,
+        partIds: ["pack.part-a", "pack.part-b"],
+      },
+    ]);
+    expect(chain.enableIds).toEqual([{ id: "shared.core", kind: "mod" }]);
+    expect(chainNeedsDefenderHeadsUp(chain)).toBe(true);
+    expect(chainExtraItems(chain, all).map((item) => item.id)).toEqual(["slythixx.melonloader"]);
+
+    // A pack with only plain mod dependencies does NOT trigger the tool/overlay Defender prompt.
+    const modOnlyChain = buildPackInstallChain(pack, ["pack.part-a"], {
+      toInstall: [coreDep],
+      toEnable: [],
+      missingFromCatalogue: [],
+      onlyInPacks: [],
+    });
+    expect(chainNeedsDefenderHeadsUp(modOnlyChain)).toBe(false);
+    expect(chainExtraItems(modOnlyChain, all)).toEqual([]);
   });
 });
 

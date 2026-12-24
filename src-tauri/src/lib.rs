@@ -4,10 +4,12 @@
 //! (FIRST-BUILD-SPEC F13). Every action is a command defined in this crate, and a
 //! command takes an id, never a path or a web address.
 
+pub mod account;
 pub mod catalogue;
 pub mod deep_link;
 pub mod game;
 pub mod logging;
+pub mod metrics;
 pub mod mods;
 pub mod platform;
 pub mod reports;
@@ -399,6 +401,26 @@ async fn refresh_catalogue(app: tauri::AppHandle) -> CatalogueStatus {
 async fn get_download_counts() -> BTreeMap<String, catalogue::fetch::DownloadCountSummary> {
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     catalogue::fetch::fetch_download_counts(&api_base, policy).await
+}
+
+/// Fires an anonymous, privacy-friendly metrics ping (`launcher_open` or `mod_view`) in a
+/// detached background task. Takes no paths or URLs (F13) and silently ignores errors.
+#[tauri::command]
+fn ping_metrics(event: String, listing_id: Option<String>, app: tauri::AppHandle) {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    match event.as_str() {
+        "launcher_open" => {
+            if let Ok(dir) = state_dir(&app) {
+                metrics::send_launcher_open_ping(dir, api_base, policy);
+            }
+        }
+        "mod_view" => {
+            if let Some(id) = listing_id {
+                metrics::send_mod_view_ping(id, api_base, policy);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Reports a strictly newer Steam-read game build at most once per launcher session
@@ -1087,7 +1109,7 @@ async fn install_mod(
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
     let emit_app = app.clone();
 
-    let outcome = mods::installer::install_mod_into_dirs_with_options(
+    let outcome = mods::installer::install_mod_into_dirs_with_control(
         &data_dir,
         &dir,
         &catalogue,
@@ -1147,6 +1169,23 @@ async fn install_mod(
                 &[("mod", &mod_id), ("outcome", "game_running")],
             );
             Ok(mods::InstallModResult::GameRunning { snapshot })
+        }
+        mods::installer::InstallPipelineOutcome::Paused {
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        } => {
+            logging::log_event(
+                &dir,
+                action_name,
+                &[("mod", &mod_id), ("outcome", "paused")],
+            );
+            Ok(mods::InstallModResult::Paused {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+                snapshot,
+            })
         }
         mods::installer::InstallPipelineOutcome::Cancelled => {
             logging::log_event(
@@ -1246,7 +1285,7 @@ async fn install_pack(
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
     let emit_app = app.clone();
 
-    let outcome = mods::installer::install_pack_into_dirs_with_options(
+    let outcome = mods::installer::install_pack_into_dirs_with_control(
         &data_dir,
         &dir,
         &catalogue,
@@ -1304,6 +1343,23 @@ async fn install_pack(
             );
             Ok(mods::InstallModResult::GameRunning { snapshot })
         }
+        mods::installer::InstallPipelineOutcome::Paused {
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        } => {
+            logging::log_event(
+                &dir,
+                "install_pack",
+                &[("pack", &pack_id), ("outcome", "paused")],
+            );
+            Ok(mods::InstallModResult::Paused {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+                snapshot,
+            })
+        }
         mods::installer::InstallPipelineOutcome::Cancelled => {
             logging::log_event(
                 &dir,
@@ -1349,7 +1405,60 @@ async fn install_pack(
     }
 }
 
-/// Signals an in-progress install for `mod_id` to stop and clean up its temp file.
+/// All directories where resumable `.part` downloads may live.
+fn all_partial_download_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(data_dir) = mods::resolve_default_data_dir() {
+        dirs.push(mods::installer::partial_downloads_dir(&data_dir));
+    }
+    if let Ok(tools_root) = mods::tools::resolve_tools_root_dir() {
+        dirs.push(tools_root.join(".downloads"));
+    }
+    if let Ok(overlays_root) = mods::overlays::resolve_overlays_root_dir() {
+        dirs.push(overlays_root.join(".downloads"));
+    }
+    dirs
+}
+
+/// Signals an in-progress install for `mod_id` to pause cleanly, keeping its `.part` file
+/// and sidecar on disk so it can be resumed later.
+#[tauri::command]
+fn pause_install(
+    mod_id: String,
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<(), String> {
+    if !catalogue::is_valid_mod_id(&mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    let _ = mods_runtime.pause_install(&mod_id)?;
+    Ok(())
+}
+
+/// Lists all paused partial downloads currently saved on disk (excluding actively running ones).
+#[tauri::command]
+fn list_paused_downloads(
+    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
+) -> Result<Vec<mods::PausedDownloadInfo>, String> {
+    let active = mods_runtime.active_install_ids();
+    let mut by_id: BTreeMap<String, mods::PausedDownloadInfo> = BTreeMap::new();
+    for dir in all_partial_download_dirs() {
+        for item in mods::installer::list_paused_downloads_in_dir(&dir) {
+            if active.contains(&item.listing_id) {
+                continue;
+            }
+            let replace = by_id
+                .get(&item.listing_id)
+                .is_none_or(|prev| item.downloaded_bytes > prev.downloaded_bytes);
+            if replace {
+                by_id.insert(item.listing_id.clone(), item);
+            }
+        }
+    }
+    Ok(by_id.into_values().collect())
+}
+
+/// Signals an in-progress install for `mod_id` to stop and clean up its partial file,
+/// or deletes any paused `.part` + `.part.json` for `mod_id` when not actively running.
 #[tauri::command]
 fn cancel_install(
     mod_id: String,
@@ -1358,7 +1467,12 @@ fn cancel_install(
     if !catalogue::is_valid_mod_id(&mod_id) {
         return Err("Invalid mod id.".to_string());
     }
-    let _ = mods_runtime.cancel_install(&mod_id)?;
+    let was_active = mods_runtime.cancel_install(&mod_id)?;
+    if !was_active {
+        for dir in all_partial_download_dirs() {
+            let _ = mods::installer::remove_paused_downloads_for_mod(&dir, &mod_id);
+        }
+    }
     Ok(())
 }
 
@@ -1974,6 +2088,7 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         skipped_update_version: mods::sanitize_skipped_update_version(
             saved.skipped_update_version.as_deref(),
         ),
+        account_prompt_dismissed: saved.account_prompt_dismissed,
     }
 }
 
@@ -2011,8 +2126,157 @@ fn set_launcher_settings(
     saved.intent = settings.intent.clone();
     saved.auto_download_launcher_updates = settings.auto_download_launcher_updates;
     saved.skipped_update_version = settings.skipped_update_version.clone();
+    if settings.account_prompt_dismissed {
+        saved.account_prompt_dismissed = true;
+    }
     state::save_state(&dir, &saved)?;
-    Ok(settings)
+    Ok(launcher_settings_from_state(&saved))
+}
+
+/// Returns the signed-in Discord player account, refreshing from `/api/player/me` when online.
+#[tauri::command]
+async fn account_get_session(app: tauri::AppHandle) -> Option<account::PlayerAccount> {
+    let dir = state_dir(&app).ok()?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::get_session_with_refresh(&dir, &api_base, policy).await
+}
+
+/// Starts Discord sign-in: asks the API for a validated Discord OAuth URL and opens it in the
+/// player's default system browser. Takes no URL or path from the interface (F13).
+#[tauri::command]
+async fn account_start_discord_login(
+    app: tauri::AppHandle,
+) -> Result<account::StartLoginResult, String> {
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let started = account::start_discord_login(&api_base, policy).await?;
+    account::open_authorize_url_in_browser(&started.authorize_url)?;
+    if let Ok(dir) = state_dir(&app) {
+        logging::log_event(&dir, "account_login_start", &[("outcome", "ok")]);
+    }
+    Ok(started)
+}
+
+/// Exchanges a one-time sign-in code for a persistent player session stored in `player-session.json`.
+#[tauri::command]
+async fn account_complete_login(
+    code: String,
+    app: tauri::AppHandle,
+) -> Result<account::PlayerAccount, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    let account = account::complete_login(&dir, &api_base, policy, &code).await?;
+    {
+        let _write_guard = state::lock_state_writes();
+        let mut saved = state::load_state(&dir);
+        if !saved.account_prompt_dismissed {
+            saved.account_prompt_dismissed = true;
+            let _ = state::save_state(&dir, &saved);
+        }
+    }
+    logging::log_event(&dir, "account_login_complete", &[("outcome", "ok")]);
+    Ok(account)
+}
+
+/// Signs out of the player account (best-effort server revocation + local session delete).
+#[tauri::command]
+async fn account_logout(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::logout(&dir, &api_base, policy).await;
+    logging::log_event(&dir, "account_logout", &[("outcome", "ok")]);
+    Ok(())
+}
+
+/// Permanently dismisses the one-time Discord sign-in welcome prompt in `state.json`.
+#[tauri::command]
+fn account_dismiss_prompt(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let _write_guard = state::lock_state_writes();
+    let mut saved = state::load_state(&dir);
+    saved.account_prompt_dismissed = true;
+    state::save_state(&dir, &saved)
+}
+
+/// Pulls cloud-synced favourites, loadouts, and non-path preferences (`GET /api/player/sync`).
+#[tauri::command]
+async fn account_pull_sync(app: tauri::AppHandle) -> Result<account::CloudSyncData, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::pull_sync(&dir, &api_base, policy).await
+}
+
+/// Pushes cloud-synced favourites, loadouts, and non-path preferences (`PUT /api/player/sync`).
+#[tauri::command]
+async fn account_push_sync(
+    payload: account::CloudSyncPushPayload,
+    app: tauri::AppHandle,
+) -> Result<account::CloudSyncData, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::push_sync(&dir, &api_base, policy, &payload).await
+}
+
+/// Lists bug reports owned by the signed-in player (`GET /api/player/reports`).
+#[tauri::command]
+async fn account_list_reports(
+    app: tauri::AppHandle,
+) -> Result<Vec<account::PlayerReportSummary>, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::list_reports(&dir, &api_base, policy).await
+}
+
+/// Edits an open bug report owned by the signed-in player (`PATCH /api/player/reports/:id`).
+#[tauri::command]
+async fn account_edit_report(
+    report_id: String,
+    patch: account::EditReportInput,
+    app: tauri::AppHandle,
+) -> Result<account::PlayerReportSummary, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::edit_report(&dir, &api_base, policy, &report_id, &patch).await
+}
+
+/// Withdraws an open bug report owned by the signed-in player (`DELETE /api/player/reports/:id`).
+#[tauri::command]
+async fn account_delete_report(report_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::delete_report(&dir, &api_base, policy, &report_id).await
+}
+
+/// Lists support requests owned by the signed-in player (`GET /api/player/support`).
+#[tauri::command]
+async fn account_list_support(
+    app: tauri::AppHandle,
+) -> Result<Vec<account::PlayerSupportSummary>, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::list_support(&dir, &api_base, policy).await
+}
+
+/// Loads one support conversation thread (`GET /api/player/support/:id`).
+#[tauri::command]
+async fn account_get_support_thread(
+    ticket_id: String,
+    app: tauri::AppHandle,
+) -> Result<account::SupportThreadDetail, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::get_support_thread(&dir, &api_base, policy, &ticket_id).await
+}
+
+/// Sends a player reply on an open support conversation (`POST /api/player/support/:id/messages`).
+#[tauri::command]
+async fn account_reply_support(
+    ticket_id: String,
+    body: String,
+    app: tauri::AppHandle,
+) -> Result<account::SupportReplyResult, String> {
+    let dir = state_dir(&app)?;
+    let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    account::reply_support(&dir, &api_base, policy, &ticket_id, &body).await
 }
 
 /// Zooms the launcher's one webview to `factor` (the interface size). Clamped here to
@@ -2061,6 +2325,30 @@ fn get_listing_video_id(listing_id: String, app: tauri::AppHandle) -> Result<Str
     }
     let catalogue = load_verified_catalogue(&dir)?;
     video::listing_video_id(&catalogue, &listing_id)
+}
+
+/// Opens a listing's source code repository link in the player's default browser.
+/// Takes only the listing id (F13): Rust looks up `source_url` in the verified catalogue
+/// and re-validates that it is an allowlisted HTTPS source host.
+#[tauri::command]
+fn open_listing_source_url(listing_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    let dir = state_dir(&app)?;
+    let catalogue = load_verified_catalogue(&dir)?;
+    let res = video::open_listing_source_in_browser(&catalogue, &listing_id);
+    match &res {
+        Ok(()) => logging::log_event(
+            &dir,
+            "open_listing_source_url",
+            &[("listing", &listing_id), ("outcome", "ok")],
+        ),
+        Err(reason) => logging::log_error(
+            &dir,
+            "open_listing_source_url",
+            &[("listing", &listing_id)],
+            reason,
+        ),
+    }
+    res
 }
 
 /// Measures the game's `PackageCache\v1` folder (F10): total and reclaimable bytes.
@@ -2218,6 +2506,19 @@ fn map_extra_install_outcome(
         Outcome::GameRunning => {
             logging::log_event(dir, action, &[(kind, id), ("outcome", "game_running")]);
             mods::InstallModResult::GameRunning { snapshot }
+        }
+        Outcome::Paused {
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        } => {
+            logging::log_event(dir, action, &[(kind, id), ("outcome", "paused")]);
+            mods::InstallModResult::Paused {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+                snapshot,
+            }
         }
         Outcome::Cancelled => {
             logging::log_event(dir, action, &[(kind, id), ("outcome", "cancelled")]);
@@ -2943,6 +3244,7 @@ pub fn run() {
         get_catalogue,
         refresh_catalogue,
         get_download_counts,
+        ping_metrics,
         get_favourites,
         set_favourite,
         get_setup_state,
@@ -2961,6 +3263,8 @@ pub fn run() {
         set_mods_enabled,
         install_mod,
         install_pack,
+        pause_install,
+        list_paused_downloads,
         cancel_install,
         remove_mod,
         remove_mods,
@@ -3000,6 +3304,7 @@ pub fn run() {
         set_ui_scale,
         open_listing_video,
         get_listing_video_id,
+        open_listing_source_url,
         get_cache_status,
         clean_cache,
         check_launcher_update,
@@ -3017,7 +3322,21 @@ pub fn run() {
         detect_game_folder_overlays,
         adopt_detected_overlay,
         add_defender_exception,
-        deep_link::deep_link_ready
+        deep_link::deep_link_ready,
+        deep_link::auth_deep_link_ready,
+        account_get_session,
+        account_start_discord_login,
+        account_complete_login,
+        account_logout,
+        account_dismiss_prompt,
+        account_pull_sync,
+        account_push_sync,
+        account_list_reports,
+        account_edit_report,
+        account_delete_report,
+        account_list_support,
+        account_get_support_thread,
+        account_reply_support
     ]);
 
     #[cfg(not(dev))]
@@ -3025,6 +3344,7 @@ pub fn run() {
         get_catalogue,
         refresh_catalogue,
         get_download_counts,
+        ping_metrics,
         get_favourites,
         set_favourite,
         get_setup_state,
@@ -3042,6 +3362,8 @@ pub fn run() {
         set_mods_enabled,
         install_mod,
         install_pack,
+        pause_install,
+        list_paused_downloads,
         cancel_install,
         remove_mod,
         remove_mods,
@@ -3081,6 +3403,7 @@ pub fn run() {
         set_ui_scale,
         open_listing_video,
         get_listing_video_id,
+        open_listing_source_url,
         get_cache_status,
         clean_cache,
         check_launcher_update,
@@ -3098,7 +3421,21 @@ pub fn run() {
         detect_game_folder_overlays,
         adopt_detected_overlay,
         add_defender_exception,
-        deep_link::deep_link_ready
+        deep_link::deep_link_ready,
+        deep_link::auth_deep_link_ready,
+        account_get_session,
+        account_start_discord_login,
+        account_complete_login,
+        account_logout,
+        account_dismiss_prompt,
+        account_pull_sync,
+        account_push_sync,
+        account_list_reports,
+        account_edit_report,
+        account_delete_report,
+        account_list_support,
+        account_get_support_thread,
+        account_reply_support
     ]);
 
     builder

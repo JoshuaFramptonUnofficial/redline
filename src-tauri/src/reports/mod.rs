@@ -367,6 +367,12 @@ pub struct BugReport {
     pub admin_reply_at: Option<String>,
     #[serde(default)]
     pub me_too_count: u64,
+    #[serde(default)]
+    pub author_display_name: Option<String>,
+    #[serde(default)]
+    pub edited_at: Option<String>,
+    #[serde(default)]
+    pub is_mine: bool,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -483,6 +489,8 @@ pub struct SubmitBugReportInput {
     pub attach_log: bool,
     #[serde(default)]
     pub attach_launcher_log: bool,
+    #[serde(default)]
+    pub show_author_name: Option<bool>,
     #[serde(default)]
     pub turnstile_token: Option<String>,
 }
@@ -875,7 +883,10 @@ pub async fn submit_bug_report_with_outbox(
         input.attach_launcher_log,
     )?;
 
-    match api::send_bug_report(api_base, policy, &input, &files).await {
+    let bearer = crate::account::load_bearer_token(state_dir);
+
+    match api::send_bug_report_with_auth(api_base, policy, &input, &files, bearer.as_deref()).await
+    {
         api::ApiSubmitReportOutcome::Submitted {
             id,
             status,
@@ -908,6 +919,9 @@ pub async fn submit_bug_report_with_outbox(
                     admin_reply: None,
                     admin_reply_at: None,
                     me_too_count: 0,
+                    author_display_name: None,
+                    edited_at: None,
+                    is_mine: bearer.is_some(),
                     created_at: created_at.clone(),
                     updated_at: created_at.clone(),
                     attachments: Vec::new(),
@@ -976,7 +990,8 @@ pub async fn submit_support_with_outbox(
     runtime: &ReportsRuntime,
     input: SubmitSupportInput,
 ) -> Result<SubmitSupportResult, String> {
-    match api::send_support_request(api_base, policy, &input).await {
+    let bearer = crate::account::load_bearer_token(state_dir);
+    match api::send_support_request_with_auth(api_base, policy, &input, bearer.as_deref()).await {
         api::ApiSubmitSupportOutcome::Submitted {
             id,
             status,
@@ -1028,7 +1043,8 @@ pub async fn list_reports_with_cache(
     policy: ApiHostPolicy,
     filter: &ListReportsFilter,
 ) -> PagedBugReports {
-    let page = api::list_reports(api_base, policy, filter).await;
+    let bearer = crate::account::load_bearer_token(state_dir);
+    let page = api::list_reports_with_auth(api_base, policy, filter, bearer.as_deref()).await;
     if page.offline {
         return cache::load_filtered_reports(state_dir, filter);
     }
@@ -1061,7 +1077,15 @@ pub async fn build_my_reports_snapshot(
         };
     }
 
-    match api::fetch_reports_batch(api_base, policy, &saved.my_report_ids).await {
+    let bearer = crate::account::load_bearer_token(state_dir);
+    match api::fetch_reports_batch_with_auth(
+        api_base,
+        policy,
+        &saved.my_report_ids,
+        bearer.as_deref(),
+    )
+    .await
+    {
         Ok(reports) => {
             cache::upsert_reports(state_dir, &reports);
             MyReportsSnapshot {

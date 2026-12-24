@@ -149,6 +149,8 @@ export function formatInstallStage(stage: InstallStage): string {
   switch (stage) {
     case "downloading":
       return "Downloading";
+    case "paused":
+      return "Paused";
     case "verifying":
       return "Checking";
     case "scanning":
@@ -162,4 +164,30 @@ export function formatInstallStage(stage: InstallStage): string {
 export function clampInstallPercent(percent: number): number {
   if (!Number.isFinite(percent)) return 0;
   return Math.min(100, Math.max(0, Math.round(percent)));
+}
+
+/** Formats downloaded/total bytes (e.g. `"1.2 GB / 2.8 GB"`), or null if total is unknown. */
+export function formatDownloadBytesPair(
+  bytesDone?: number,
+  bytesTotal?: number,
+): string | null {
+  if (bytesTotal === undefined || !Number.isFinite(bytesTotal) || bytesTotal <= 0) {
+    return null;
+  }
+  const doneLabel =
+    bytesDone === undefined || !Number.isFinite(bytesDone) || bytesDone <= 0
+      ? "0 B"
+      : formatBytes(bytesDone);
+  return `${doneLabel} / ${formatBytes(bytesTotal)}`;
+}
+
+/** Formats a paused download summary such as `"Paused · 42% (1.2 GB / 2.8 GB)"`. */
+export function formatPausedSummary(paused: {
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}): string {
+  const pct = clampInstallPercent(paused.percent);
+  const bytesPair = formatDownloadBytesPair(paused.downloadedBytes, paused.totalBytes);
+  return bytesPair ? `Paused · ${pct}% (${bytesPair})` : `Paused · ${pct}%`;
 }

@@ -1,3 +1,4 @@
+import { Pause, Play } from "lucide-react";
 import { listingLabels } from "@/catalogue/labels";
 import { cn } from "@/lib/utils";
 import { ListingLabelPills, ProgressRing, Switch } from "@/parts/controls";
@@ -25,6 +26,8 @@ export interface TileProps {
   onToggle?: (on: boolean) => void;
   onUpdate?: () => void;
   onFavourite?: (favourite: boolean) => void;
+  pausedPercent?: number | null;
+  onResume?: () => void;
   className?: string;
 }
 
@@ -41,6 +44,8 @@ export function Tile({
   onToggle,
   onUpdate,
   onFavourite,
+  pausedPercent = null,
+  onResume,
   className,
 }: TileProps) {
   const look = resolveTile(state);
@@ -100,6 +105,27 @@ export function Tile({
             label={`Installing ${percent}%`}
           />
           <span className="numeral text-body text-white">{percent}%</span>
+        </div>
+      )}
+
+      {!look.progress && pausedPercent !== null && (
+        <div className="pointer-events-auto absolute inset-0 z-10 flex items-center justify-center bg-black/45">
+          {onResume ? (
+            <button
+              type="button"
+              onClick={onResume}
+              aria-label={`Resume ${title} (${clampPercent(pausedPercent)}%)`}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/25 bg-window/85 px-3 py-1.5 text-small font-medium text-white backdrop-blur-sm transition-colors hover:bg-red focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Play className="size-3.5 fill-current" aria-hidden="true" />
+              <span className="numeral">Paused · {clampPercent(pausedPercent)}%</span>
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-window/85 px-3 py-1.5 text-small font-medium text-white">
+              <Pause className="size-3.5" aria-hidden="true" />
+              <span className="numeral">Paused · {clampPercent(pausedPercent)}%</span>
+            </span>
+          )}
         </div>
       )}
 

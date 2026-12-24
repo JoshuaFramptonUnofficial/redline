@@ -4,7 +4,7 @@
 //! verified catalogue, is checked again here, and the address is built from fixed parts, so
 //! no address ever comes from the page or from the catalogue text itself.
 
-use crate::catalogue::{Catalogue, is_valid_youtube_id};
+use crate::catalogue::{Catalogue, is_valid_source_url, is_valid_youtube_id};
 
 /// The only host the default way opens.
 const WATCH_URL_PREFIX: &str = "https://www.youtube.com/watch?v=";
@@ -41,6 +41,32 @@ pub fn open_listing_video_in_browser(
     listing_id: &str,
 ) -> Result<(), String> {
     let url = youtube_watch_url(&listing_video_id(catalogue, listing_id)?)?;
+    open_url(&url)
+}
+
+/// The re-checked source code URL of a listing in the verified catalogue.
+pub fn listing_source_url(catalogue: &Catalogue, listing_id: &str) -> Result<String, String> {
+    let listing = catalogue
+        .listings
+        .iter()
+        .find(|listing| listing.id == listing_id)
+        .ok_or_else(|| "That mod is not in the mods list.".to_string())?;
+    let url = listing
+        .source_url
+        .as_deref()
+        .ok_or_else(|| "That mod has no source code link.".to_string())?;
+    if !is_valid_source_url(url) {
+        return Err("That source code link is not valid, so Redline did not open it.".to_string());
+    }
+    Ok(url.to_string())
+}
+
+/// Opens a listing's allowlisted source code link in the default browser.
+pub fn open_listing_source_in_browser(
+    catalogue: &Catalogue,
+    listing_id: &str,
+) -> Result<(), String> {
+    let url = listing_source_url(catalogue, listing_id)?;
     open_url(&url)
 }
 
@@ -85,6 +111,7 @@ mod tests {
                 labels: Vec::new(),
                 addons: Vec::new(),
                 donation_link: None,
+                source_url: None,
                 license: None,
                 broken_for_builds: Vec::new(),
                 video,
@@ -128,5 +155,19 @@ mod tests {
         assert!(listing_video_id(&catalogue_with(None), "a.b").is_err());
         // A catalogue built in code (never one that passed parsing) still cannot get through.
         assert!(listing_video_id(&catalogue_with(Some(video("bad id"))), "a.b").is_err());
+    }
+
+    #[test]
+    fn only_a_known_listing_with_a_valid_source_url_is_opened() {
+        let mut cat = catalogue_with(None);
+        assert!(listing_source_url(&cat, "a.b").is_err());
+        cat.listings[0].source_url = Some("https://github.com/acme/mod".to_string());
+        assert_eq!(
+            listing_source_url(&cat, "a.b").unwrap(),
+            "https://github.com/acme/mod"
+        );
+        assert!(listing_source_url(&cat, "missing").is_err());
+        cat.listings[0].source_url = Some("https://evil.example/mod".to_string());
+        assert!(listing_source_url(&cat, "a.b").is_err());
     }
 }

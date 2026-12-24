@@ -49,6 +49,15 @@ pub const MAX_SIGNATURE_PATH_LENGTH: usize = 260;
 /// The only place a video thumbnail may come from (the server's copy on the files host).
 pub const VIDEO_THUMBNAIL_PREFIX: &str = "https://files.wotwmods.download/pics/";
 
+/// Allowed HTTPS hosts for a listing's optional `sourceUrl`.
+pub const ALLOWED_SOURCE_URL_HOSTS: &[&str] = &[
+    "github.com",
+    "www.github.com",
+    "gitlab.com",
+    "www.gitlab.com",
+    "codeberg.org",
+];
+
 /// Standard base64 with mandatory padding, the way the server writes signatures.
 pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -218,6 +227,10 @@ pub struct Listing {
     pub dependencies: Vec<Dependency>,
     pub addons: Vec<serde_json::Value>,
     pub donation_link: Option<String>,
+    /// Optional source code repository link (allowlisted HTTPS hosts only). Left out when absent,
+    /// so an older catalogue or launcher stays compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
     pub broken_for_builds: Vec<u64>,
@@ -385,6 +398,7 @@ fn verify_payload_signature_and_parse(
     validate_signature_paths(&catalogue)?;
     validate_videos(&catalogue)?;
     validate_labels(&catalogue)?;
+    validate_source_urls(&catalogue)?;
 
     Ok(catalogue)
 }
@@ -442,6 +456,57 @@ fn validate_videos(catalogue: &Catalogue) -> Result<(), CatalogueError> {
         {
             return Err(CatalogueError::Malformed(format!(
                 "{}: video.thumbnail is not a picture on the Redline files host",
+                listing.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `true` when `raw` is a valid `https://` URL on an allowlisted source-hosting domain
+/// (`github.com`, `www.github.com`, `gitlab.com`, `www.gitlab.com`, or `codeberg.org`)
+/// with a non-empty repository path and no credentials, custom port, or unsafe characters.
+pub fn is_valid_source_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 500
+        || raw.contains("..")
+        || raw.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '\\' | '"' | '\'' | '<' | '>' | '`')
+        })
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !ALLOWED_SOURCE_URL_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let path = parsed.path();
+    path.len() > 1 && !path.contains("..")
+}
+
+/// Refuses a catalogue whose listing `sourceUrl` fails the HTTPS/allowlist check, naming the listing.
+fn validate_source_urls(catalogue: &Catalogue) -> Result<(), CatalogueError> {
+    for listing in &catalogue.listings {
+        let Some(url) = listing.source_url.as_deref() else {
+            continue;
+        };
+        if !is_valid_source_url(url) {
+            return Err(CatalogueError::Malformed(format!(
+                "{}: sourceUrl must be an https:// URL on github.com, gitlab.com, or codeberg.org",
                 listing.id
             )));
         }

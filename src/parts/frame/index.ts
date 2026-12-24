@@ -1,5 +1,5 @@
 export { Frame, type FramePlayProps, type FrameProps } from "./frame";
-export { NavStrip, type NavStripProps, type PageEntry } from "./nav-strip";
+export { NavStrip, type NavStripAccount, type NavStripProps, type PageEntry } from "./nav-strip";
 export { activeNotices, mostSevereNotice, type FrameNotice, type Notice } from "./notice";
 export { NoticesDialog, formatNoticeExpiry, type NoticesDialogProps } from "./notices-dialog";
 export { NoticePill, type NoticePillProps } from "./notice-pill";

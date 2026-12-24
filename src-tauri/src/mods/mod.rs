@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
@@ -62,11 +63,51 @@ pub const STEAM_LAUNCH_URI: &str = "steam://rungameid/5266200";
 /// Message returned when launching a manual (non-Steam) copy of the game.
 pub const MANUAL_LAUNCH_MESSAGE: &str = "Start the game from its folder.";
 
+/// Why an in-flight install was asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    None,
+    Pause,
+    Cancel,
+}
+
+/// Thread-safe stop signal shared between [`ModsRuntime`] and an active install task.
+/// Once `Cancel` is requested, it cannot be downgraded to `Pause`.
+#[derive(Debug, Default)]
+pub struct InstallStopControl {
+    // 0 = None, 1 = Pause, 2 = Cancel
+    state: AtomicU8,
+}
+
+impl InstallStopControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request_pause(&self) {
+        let _ = self
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn request_cancel(&self) {
+        self.state.store(2, Ordering::Release);
+    }
+
+    pub fn reason(&self) -> StopReason {
+        match self.state.load(Ordering::Acquire) {
+            1 => StopReason::Pause,
+            2 => StopReason::Cancel,
+            _ => StopReason::None,
+        }
+    }
+}
+
 /// Tracks in-flight mod installations so double-clicking Install cannot race
-/// and an active download can be cancelled cleanly by mod ID.
+/// and an active download can be paused or cancelled cleanly by mod ID.
 #[derive(Default)]
 pub struct ModsRuntime {
-    installing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    installing: Mutex<HashMap<String, Arc<InstallStopControl>>>,
     /// Folders the player already added a Defender exclusion for in this session, so the
     /// install that follows "Add exception" does not ask Windows for administrator
     /// permission a second time.
@@ -83,11 +124,11 @@ pub struct InstallSlotGuard<'a> {
 
 impl ModsRuntime {
     /// Reserves `mod_id` for an active install and returns a guard plus a shared
-    /// cancellation flag, or an error if it is already being installed.
+    /// stop control, or an error if it is already being installed.
     pub fn acquire_install(
         &self,
         mod_id: &str,
-    ) -> Result<(InstallSlotGuard<'_>, Arc<AtomicBool>), String> {
+    ) -> Result<(InstallSlotGuard<'_>, Arc<InstallStopControl>), String> {
         let mut active = self
             .installing
             .lock()
@@ -95,15 +136,23 @@ impl ModsRuntime {
         if active.contains_key(mod_id) {
             return Err("This mod is already installing.".to_string());
         }
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        active.insert(mod_id.to_string(), Arc::clone(&cancel_flag));
+        let control = Arc::new(InstallStopControl::new());
+        active.insert(mod_id.to_string(), Arc::clone(&control));
         Ok((
             InstallSlotGuard {
                 runtime: self,
                 mod_id: mod_id.to_string(),
             },
-            cancel_flag,
+            control,
         ))
+    }
+
+    /// Returns the set of listing IDs currently installing in this session.
+    pub fn active_install_ids(&self) -> HashSet<String> {
+        self.installing
+            .lock()
+            .map(|active| active.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Builds the elevated Defender-exclusion step used by Tool and Overlay installs and by
@@ -167,14 +216,28 @@ impl ModsRuntime {
         }
     }
 
-    /// Signals an in-flight install for `mod_id` to stop cleanly.
+    /// Signals an in-flight install for `mod_id` to pause cleanly, keeping its `.part` file.
+    pub fn pause_install(&self, mod_id: &str) -> Result<bool, String> {
+        let active = self
+            .installing
+            .lock()
+            .map_err(|_| "Install state lock failed.".to_string())?;
+        if let Some(control) = active.get(mod_id) {
+            control.request_pause();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Signals an in-flight install for `mod_id` to stop cleanly and discard its `.part` file.
     pub fn cancel_install(&self, mod_id: &str) -> Result<bool, String> {
         let active = self
             .installing
             .lock()
             .map_err(|_| "Install state lock failed.".to_string())?;
-        if let Some(flag) = active.get(mod_id) {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(control) = active.get(mod_id) {
+            control.request_cancel();
             Ok(true)
         } else {
             Ok(false)
@@ -262,6 +325,7 @@ pub struct InstalledModsSnapshot {
 #[serde(rename_all = "lowercase")]
 pub enum InstallStage {
     Downloading,
+    Paused,
     Verifying,
     Scanning,
     Installing,
@@ -274,6 +338,23 @@ pub struct InstallProgressEvent {
     pub mod_id: String,
     pub stage: InstallStage,
     pub percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_done: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+}
+
+/// Metadata for a paused partial download stored alongside its `.part` file on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PausedDownloadInfo {
+    pub listing_id: String,
+    pub version: String,
+    pub expected_sha256: String,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub percent: u8,
+    pub kind: String,
 }
 
 /// Result of toggling or removing an installed mod.
@@ -308,6 +389,12 @@ pub enum InstallModResult {
         kept_files: Vec<overlays::OverlayKeptFile>,
     },
     GameRunning {
+        snapshot: InstalledModsSnapshot,
+    },
+    Paused {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        percent: u8,
         snapshot: InstalledModsSnapshot,
     },
     Cancelled {
@@ -399,6 +486,9 @@ pub struct LauncherSettings {
     /// Launcher version the player chose to skip, if any.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// True once the player has dismissed the one-time Discord sign-in welcome prompt.
+    #[serde(default)]
+    pub account_prompt_dismissed: bool,
 }
 
 fn default_auto_download_launcher_updates() -> bool {

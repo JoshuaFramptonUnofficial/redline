@@ -2,6 +2,7 @@ export { Badge, badgeText, type BadgeProps } from "./badge";
 export { Button, type ButtonProps } from "./button";
 export { Chips, type ChipOption, type ChipsProps } from "./chips";
 export { Confirm, type ConfirmProps } from "./confirm";
+export { Dialog, type DialogProps } from "./dialog";
 export { Field, type FieldProps } from "./field";
 export { HoverText, type HoverTextProps } from "./hover-text";
 export { IconButton, type IconButtonProps } from "./icon-button";

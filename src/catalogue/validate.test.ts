@@ -334,4 +334,43 @@ describe("validateCatalogue", () => {
       expect(() => validateCatalogue(sample), JSON.stringify(value).slice(0, 60)).toThrowError(pattern);
     }
   });
+
+  it("accepts optional sourceUrl on allowlisted HTTPS hosts and rejects unsafe links", () => {
+    const sample = sampleCatalogue() as unknown as Record<string, unknown>;
+    const listing = (sample.listings as Record<string, unknown>[])[0];
+    expect(validateCatalogue(sample).listings[0].sourceUrl).toBeUndefined();
+
+    listing.sourceUrl = null;
+    expect(validateCatalogue(sample).listings[0].sourceUrl).toBeNull();
+
+    for (const valid of [
+      "https://github.com/JoshuaFramptonUnofficial/05-revive",
+      "https://www.github.com/acme/mod",
+      "https://gitlab.com/acme/sub/mod",
+      "https://www.gitlab.com/acme/mod",
+      "https://codeberg.org/acme/mod",
+    ]) {
+      listing.sourceUrl = valid;
+      expect(validateCatalogue(sample).listings[0].sourceUrl).toBe(valid);
+    }
+
+    for (const bad of [
+      "",
+      "http://github.com/acme/mod",
+      "https://github.com",
+      "https://github.com/",
+      "https://evil.example/acme/mod",
+      "https://github.com.evil.example/acme/mod",
+      "https://github.com@evil.example/acme/mod",
+      "https://github.com:8443/acme/mod",
+      "https://github.com/acme/../secret",
+      "https://github.com/acme/mod with spaces",
+      123,
+    ]) {
+      listing.sourceUrl = bad;
+      expect(() => validateCatalogue(sample), JSON.stringify(bad)).toThrowError(
+        /listings\[0\]\.sourceUrl/,
+      );
+    }
+  });
 });

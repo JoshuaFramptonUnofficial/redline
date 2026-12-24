@@ -35,8 +35,8 @@ use super::SubmitSupportInput;
 use super::SupportTopic;
 use super::api::ApiSubmitReportOutcome;
 use super::api::ApiSubmitSupportOutcome;
-use super::api::send_bug_report;
-use super::api::send_support_request;
+use super::api::send_bug_report_with_auth;
+use super::api::send_support_request_with_auth;
 use super::attachments::MAX_CLIP_BYTES;
 use super::attachments::MultipartFile;
 use super::attachments::sanitize_file_name;
@@ -113,6 +113,8 @@ pub struct StoredQueuedReport {
     pub reporter_discord: Option<String>,
     #[serde(default)]
     pub not_working_on_build: bool,
+    #[serde(default)]
+    pub show_author_name: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<StoredQueuedBlob>,
     #[serde(default)]
@@ -363,6 +365,7 @@ pub fn enqueue_bug_report(
         steps: input.steps.clone(),
         reporter_discord: input.reporter_discord.clone(),
         not_working_on_build: input.not_working_on_build,
+        show_author_name: input.show_author_name,
         attachments: stored_blobs,
         has_log,
         has_launcher_log,
@@ -545,10 +548,13 @@ async fn deliver_report(
         attachment_ids: Vec::new(),
         attach_log: item.has_log,
         attach_launcher_log: item.has_launcher_log,
+        show_author_name: item.show_author_name,
         turnstile_token: token.map(ToString::to_string),
     };
 
-    match send_bug_report(api_base, policy, &input, &files).await {
+    let bearer = crate::account::load_bearer_token(state_dir);
+
+    match send_bug_report_with_auth(api_base, policy, &input, &files, bearer.as_deref()).await {
         ApiSubmitReportOutcome::Submitted { id, created_at, .. } => {
             let mut saved = state::load_state(state_dir);
             saved.record_my_report_id(&id);
@@ -576,6 +582,9 @@ async fn deliver_report(
                     admin_reply: None,
                     admin_reply_at: None,
                     me_too_count: 0,
+                    author_display_name: None,
+                    edited_at: None,
+                    is_mine: bearer.is_some(),
                     created_at: created_at.clone(),
                     updated_at: created_at,
                     attachments: Vec::new(),
@@ -612,6 +621,7 @@ async fn deliver_report(
 
 /// Sends one queued support request, with `token` when there is one.
 async fn deliver_support(
+    state_dir: &Path,
     api_base: &str,
     policy: ApiHostPolicy,
     mut item: StoredQueuedSupport,
@@ -624,7 +634,9 @@ async fn deliver_support(
         turnstile_token: token.map(ToString::to_string),
     };
 
-    match send_support_request(api_base, policy, &input).await {
+    let bearer = crate::account::load_bearer_token(state_dir);
+
+    match send_support_request_with_auth(api_base, policy, &input, bearer.as_deref()).await {
         ApiSubmitSupportOutcome::Submitted { .. } => Delivery::Sent,
         ApiSubmitSupportOutcome::TurnstileRequired { message } => {
             item.needs_verification = true;
@@ -694,7 +706,7 @@ pub async fn flush_outbox(
     } else {
         let mut support_iter = outbox.support.into_iter();
         while let Some(item) = support_iter.next() {
-            match deliver_support(api_base, policy, item, None).await {
+            match deliver_support(state_dir, api_base, policy, item, None).await {
                 Delivery::Sent => sent_support += 1,
                 Delivery::NeedsVerification(item) | Delivery::Failed(item) => {
                     remaining_support.push(item);
@@ -857,7 +869,7 @@ pub async fn send_queued_support(
     };
     let item = outbox.support.remove(index);
 
-    let delivery = deliver_support(api_base, policy, item, Some(&token)).await;
+    let delivery = deliver_support(state_dir, api_base, policy, item, Some(&token)).await;
     let (outcome, message, retry_after_secs, kept) = settle(
         delivery,
         |item: &StoredQueuedSupport| item.last_error.clone(),

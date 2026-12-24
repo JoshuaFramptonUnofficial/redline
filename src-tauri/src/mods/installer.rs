@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::BufWriter;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,8 +16,8 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use sha2::Digest as _;
-use sha2::Sha256;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::catalogue::Catalogue;
 use crate::catalogue::Listing;
@@ -28,8 +29,12 @@ use crate::state::ScannedModRecord;
 
 use super::InstallProgressEvent;
 use super::InstallStage;
+use super::InstallStopControl;
+use super::PausedDownloadInfo;
+use super::StopReason;
 use super::cache::check_free_space_for_download;
 use super::cache::clean_package_cache;
+use super::cache::is_lower_sha256_hex;
 use super::cache::sha256_file_lower;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
@@ -45,6 +50,7 @@ use super::profile::read_profile;
 use super::profile::write_profile;
 use super::scanner::DiskMod;
 use super::scanner::ensure_not_reparse_point;
+use super::scanner::is_reparse_point;
 use super::scanner::mods_dir_for;
 use super::scanner::profile_path_for;
 use super::scanner::read_manifest_from_archive;
@@ -112,6 +118,11 @@ pub enum InstallPipelineOutcome {
         defender_notice: Option<String>,
     },
     GameRunning,
+    Paused {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        percent: u8,
+    },
     Cancelled,
     LowDiskSpace {
         available_bytes: u64,
@@ -142,29 +153,313 @@ pub type DefenderScannerFn = Arc<dyn Fn(&Path) -> DefenderOutcome + Send + Sync>
 /// Type alias for an injectable elevated Defender exclusion helper.
 pub type DefenderExcluderFn = Arc<dyn Fn(&Path) -> DefenderExclusionResult + Send + Sync>;
 
-/// RAII guard that removes a temporary download file on drop unless disarmed.
-struct TempFileGuard {
-    path: Option<PathBuf>,
+/// Maximum size of a `.part.json` sidecar file (8 KiB).
+const MAX_SIDECAR_BYTES: u64 = 8 * 1024;
+const PART_HASH_PREFIX_LEN: usize = 16;
+
+/// Returns `<data_dir>\WotWMods\Downloads`, where resumable `.part` files for mods live.
+/// Lives on the same volume as `<data_dir>\Mods` so final installs remain atomic renames.
+pub fn partial_downloads_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("WotWMods").join("Downloads")
 }
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
+/// Sidecar JSON stored beside a resumable `.part` file (`<id>-<sha16>.part.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartSidecar {
+    listing_id: String,
+    version: String,
+    expected_sha256: String,
+    total_bytes: u64,
+    downloaded_bytes: u64,
+    kind: String,
+}
 
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("temp file guard still armed")
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
+fn listing_kind_str(kind: ListingKind) -> &'static str {
+    match kind {
+        ListingKind::Mod => "mod",
+        ListingKind::Pack => "pack",
+        ListingKind::Tool => "tool",
+        ListingKind::Overlay => "overlay",
     }
 }
 
-impl Drop for TempFileGuard {
+fn compute_percent(downloaded: u64, total: u64) -> u8 {
+    if total == 0 {
+        100
+    } else {
+        ((u128::from(downloaded) * 100) / u128::from(total)).min(100) as u8
+    }
+}
+
+fn is_lower_hex_prefix(s: &str) -> bool {
+    s.len() == PART_HASH_PREFIX_LEN
+        && s.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn part_file_stem(listing_id: &str, expected_sha256_lower: &str) -> Result<String, String> {
+    if !is_valid_mod_id(listing_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    if !is_lower_sha256_hex(expected_sha256_lower) {
+        return Err(RECORD_MISMATCH_MESSAGE.to_string());
+    }
+    Ok(format!(
+        "{listing_id}-{}",
+        &expected_sha256_lower[..PART_HASH_PREFIX_LEN]
+    ))
+}
+
+fn part_paths(
+    partials_dir: &Path,
+    listing_id: &str,
+    expected_sha256_lower: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let stem = part_file_stem(listing_id, expected_sha256_lower)?;
+    Ok((
+        partials_dir.join(format!("{stem}.part")),
+        partials_dir.join(format!("{stem}.part.json")),
+    ))
+}
+
+fn matches_part_filename_for_mod<'a>(file_name: &'a str, mod_id: &str) -> Option<&'a str> {
+    let rest = file_name.strip_prefix(mod_id)?.strip_prefix('-')?;
+    let hash_prefix = rest
+        .strip_suffix(".part")
+        .or_else(|| rest.strip_suffix(".part.json"))
+        .or_else(|| rest.strip_suffix(".part.json.tmp"))?;
+    if is_lower_hex_prefix(hash_prefix) {
+        Some(hash_prefix)
+    } else {
+        None
+    }
+}
+
+fn write_part_sidecar(sidecar_path: &Path, meta: &PartSidecar) -> Result<(), String> {
+    ensure_not_reparse_point(sidecar_path)?;
+    let tmp_path = PathBuf::from(format!("{}.tmp", sidecar_path.to_string_lossy()));
+    ensure_not_reparse_point(&tmp_path)?;
+    let mut json = serde_json::to_string(meta)
+        .map_err(|error| format!("Could not serialize partial download metadata: {error}"))?;
+    json.push('\n');
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Could not write partial download metadata: {error}"
+        ));
+    }
+    if let Err(error) = fs::rename(&tmp_path, sidecar_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Could not save partial download metadata: {error}"));
+    }
+    Ok(())
+}
+
+fn read_part_sidecar(sidecar_path: &Path) -> Option<PartSidecar> {
+    if is_reparse_point(sidecar_path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(sidecar_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SIDECAR_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let file = fs::File::open(sidecar_path).ok()?;
+    file.take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return None;
+    }
+    let parsed: PartSidecar = serde_json::from_slice(&bytes).ok()?;
+    if !is_valid_mod_id(&parsed.listing_id) || !is_lower_sha256_hex(&parsed.expected_sha256) {
+        return None;
+    }
+    if parsed.total_bytes == 0 || parsed.total_bytes > MAX_DOWNLOAD_BYTES {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Removes partial files for `mod_id` in `partials_dir`, optionally keeping one `keep_hash_prefix`.
+fn remove_part_files_for_mod(
+    partials_dir: &Path,
+    mod_id: &str,
+    keep_hash_prefix: Option<&str>,
+) -> Result<bool, String> {
+    if !is_valid_mod_id(mod_id) {
+        return Err("Invalid mod id.".to_string());
+    }
+    if !partials_dir.exists() {
+        return Ok(false);
+    }
+    ensure_not_reparse_point(partials_dir)?;
+    let Ok(entries) = fs::read_dir(partials_dir) else {
+        return Ok(false);
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(hash_prefix) = matches_part_filename_for_mod(&name, mod_id) else {
+            continue;
+        };
+        if keep_hash_prefix.is_some_and(|keep| keep == hash_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if is_reparse_point(&path) {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && fs::remove_file(&path).is_ok()
+        {
+            removed_any = true;
+        }
+    }
+    Ok(removed_any)
+}
+
+/// Removes any paused `.part` + `.part.json` files belonging to `mod_id` inside `partials_dir`.
+pub fn remove_paused_downloads_for_mod(partials_dir: &Path, mod_id: &str) -> Result<bool, String> {
+    remove_part_files_for_mod(partials_dir, mod_id, None)
+}
+
+/// Lists all valid resumable `.part` downloads found inside `partials_dir`.
+pub fn list_paused_downloads_in_dir(partials_dir: &Path) -> Vec<PausedDownloadInfo> {
+    if !partials_dir.exists() || is_reparse_point(partials_dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(partials_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".part.json") else {
+            continue;
+        };
+        let sidecar_path = entry.path();
+        let Some(meta) = read_part_sidecar(&sidecar_path) else {
+            continue;
+        };
+        let Ok(expected_stem) = part_file_stem(&meta.listing_id, &meta.expected_sha256) else {
+            continue;
+        };
+        if stem != expected_stem {
+            continue;
+        }
+        let part_path = partials_dir.join(format!("{expected_stem}.part"));
+        if is_reparse_point(&part_path) {
+            continue;
+        }
+        let Ok(part_meta) = fs::symlink_metadata(&part_path) else {
+            continue;
+        };
+        if !part_meta.is_file() {
+            continue;
+        }
+        let actual_len = part_meta.len();
+        if actual_len == 0 || actual_len > meta.total_bytes {
+            continue;
+        }
+        let percent = compute_percent(actual_len, meta.total_bytes);
+        found.push(PausedDownloadInfo {
+            listing_id: meta.listing_id,
+            version: meta.version,
+            expected_sha256: meta.expected_sha256,
+            total_bytes: meta.total_bytes,
+            downloaded_bytes: actual_len,
+            percent,
+            kind: meta.kind,
+        });
+    }
+    found.sort_by(|a, b| a.listing_id.cmp(&b.listing_id));
+    found
+}
+
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+fn parse_content_range(header_value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header_value.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        let parsed: u64 = total_part.trim().parse().ok()?;
+        if end >= parsed {
+            return None;
+        }
+        Some(parsed)
+    };
+    Some((start, end, total))
+}
+
+/// RAII guard for a resumable `.part` file and its `.part.json` sidecar.
+/// Deletes both on drop unless `keep()` (paused/resumable) or `disarm_part_only()`
+/// (renamed `.part` into final destination) is called.
+struct PartFileGuard {
+    part_path: PathBuf,
+    sidecar_path: PathBuf,
+    delete_part_on_drop: bool,
+    delete_sidecar_on_drop: bool,
+}
+
+impl PartFileGuard {
+    fn new(part_path: PathBuf, sidecar_path: PathBuf) -> Self {
+        Self {
+            part_path,
+            sidecar_path,
+            delete_part_on_drop: true,
+            delete_sidecar_on_drop: true,
+        }
+    }
+
+    fn part_path(&self) -> &Path {
+        &self.part_path
+    }
+
+    fn sidecar_path(&self) -> &Path {
+        &self.sidecar_path
+    }
+
+    /// Keeps both `.part` and `.part.json` on disk (used when paused).
+    fn keep(&mut self) {
+        self.delete_part_on_drop = false;
+        self.delete_sidecar_on_drop = false;
+    }
+
+    /// The `.part` file was renamed into its final destination; only remove the sidecar.
+    fn disarm_part_only(&mut self) {
+        self.delete_part_on_drop = false;
+    }
+}
+
+impl Drop for PartFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if self.delete_part_on_drop {
+            let _ = fs::remove_file(&self.part_path);
+        }
+        if self.delete_sidecar_on_drop {
+            let _ = fs::remove_file(&self.sidecar_path);
         }
     }
 }
@@ -381,81 +676,343 @@ fn build_http_client(
 
 enum DownloadAttemptError {
     /// Connection, HTTP status, or stream failure eligible for fallback URL retry.
-    Transport(String),
+    Transport(#[allow(dead_code)] String),
     /// Hard check failure (e.g. exceeded size limit) that should report directly.
     SizeMismatch,
-    /// Player cancelled the download before completion.
+    /// Player paused the download before completion; `.part` + sidecar remain on disk.
+    Paused {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        percent: u8,
+    },
+    /// Player cancelled the download before completion; `.part` + sidecar deleted.
     Cancelled,
 }
 
-fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
-    flag.is_some_and(|atom| atom.load(Ordering::Relaxed))
+#[derive(Clone, Copy)]
+enum StopCheck<'a> {
+    None,
+    CancelFlag(&'a AtomicBool),
+    Control(&'a InstallStopControl),
+}
+
+impl<'a> StopCheck<'a> {
+    fn from_cancel_flag(flag: Option<&'a AtomicBool>) -> Self {
+        match flag {
+            Some(atom) => Self::CancelFlag(atom),
+            None => Self::None,
+        }
+    }
+
+    fn from_control(control: Option<&'a InstallStopControl>) -> Self {
+        match control {
+            Some(ctrl) => Self::Control(ctrl),
+            None => Self::None,
+        }
+    }
+
+    fn reason(self) -> StopReason {
+        match self {
+            Self::None => StopReason::None,
+            Self::CancelFlag(atom) => {
+                if atom.load(Ordering::Relaxed) {
+                    StopReason::Cancel
+                } else {
+                    StopReason::None
+                }
+            }
+            Self::Control(ctrl) => ctrl.reason(),
+        }
+    }
+
+    fn is_cancelled(self) -> bool {
+        self.reason() == StopReason::Cancel
+    }
+}
+
+fn existing_part_length(
+    part_path: &Path,
+    sidecar_path: &Path,
+    listing_id: &str,
+    expected_sha256_lower: &str,
+    expected_size_bytes: u64,
+) -> u64 {
+    if is_reparse_point(part_path) || is_reparse_point(sidecar_path) {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(part_path) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    let len = meta.len();
+    if len == 0 || len > expected_size_bytes {
+        let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(sidecar_path);
+        return 0;
+    }
+    // If a sidecar is present, verify it matches this exact listing + sha256 + total size.
+    if sidecar_path.exists() {
+        let valid_sidecar = read_part_sidecar(sidecar_path).is_some_and(|sidecar| {
+            sidecar.listing_id == listing_id
+                && sidecar.expected_sha256 == expected_sha256_lower
+                && sidecar.total_bytes == expected_size_bytes
+        });
+        if !valid_sidecar {
+            let _ = fs::remove_file(part_path);
+            let _ = fs::remove_file(sidecar_path);
+            return 0;
+        }
+    }
+    len
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_url_to_temp<F>(
+async fn stream_url_to_part<F>(
     url: &url::Url,
     allow_github_fallback: bool,
     policy: HostPolicy,
-    temp_path: &Path,
+    part_path: &Path,
+    sidecar_path: &Path,
+    listing_id: &str,
+    version_str: &str,
+    expected_sha256_lower: &str,
     expected_size_bytes: u64,
-    mod_id: &str,
-    cancel_flag: Option<&AtomicBool>,
+    kind: ListingKind,
+    stop_check: StopCheck<'_>,
     on_progress: &mut F,
-) -> Result<(u64, String), DownloadAttemptError>
+) -> Result<u64, DownloadAttemptError>
 where
     F: FnMut(InstallProgressEvent),
 {
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return Err(DownloadAttemptError::Cancelled);
+    }
+
+    let mut existing_len = existing_part_length(
+        part_path,
+        sidecar_path,
+        listing_id,
+        expected_sha256_lower,
+        expected_size_bytes,
+    );
+
+    if stop_check.reason() == StopReason::Pause {
+        if existing_len > 0 {
+            let percent = compute_percent(existing_len, expected_size_bytes);
+            let _ = write_part_sidecar(
+                sidecar_path,
+                &PartSidecar {
+                    listing_id: listing_id.to_string(),
+                    version: version_str.to_string(),
+                    expected_sha256: expected_sha256_lower.to_string(),
+                    total_bytes: expected_size_bytes,
+                    downloaded_bytes: existing_len,
+                    kind: listing_kind_str(kind).to_string(),
+                },
+            );
+            on_progress(InstallProgressEvent {
+                mod_id: listing_id.to_string(),
+                stage: InstallStage::Paused,
+                percent,
+                bytes_done: Some(existing_len),
+                bytes_total: Some(expected_size_bytes),
+            });
+            return Err(DownloadAttemptError::Paused {
+                downloaded_bytes: existing_len,
+                total_bytes: expected_size_bytes,
+                percent,
+            });
+        }
+        return Err(DownloadAttemptError::Cancelled);
+    }
+
+    // Already have all expected bytes on disk from a prior session: go straight to full SHA-256 check.
+    if existing_len == expected_size_bytes && expected_size_bytes > 0 {
+        on_progress(InstallProgressEvent {
+            mod_id: listing_id.to_string(),
+            stage: InstallStage::Downloading,
+            percent: 100,
+            bytes_done: Some(existing_len),
+            bytes_total: Some(expected_size_bytes),
+        });
+        return Ok(existing_len);
     }
 
     let client = build_http_client(allow_github_fallback, policy)
         .map_err(DownloadAttemptError::Transport)?;
 
-    let mut response =
-        client.get(url.as_str()).send().await.map_err(|error| {
-            DownloadAttemptError::Transport(format!("Download failed: {error}"))
-        })?;
+    // Up to 2 attempts: attempt 0 may send `Range` if a partial file exists; on `416` or
+    // invalid `206 Content-Range`, remove the stale `.part` and retry once from byte 0.
+    let (mut response, resume_offset) = {
+        let mut chosen: Option<(reqwest::Response, u64)> = None;
+        for attempt in 0..2 {
+            if stop_check.is_cancelled() {
+                return Err(DownloadAttemptError::Cancelled);
+            }
+            let mut request = client.get(url.as_str());
+            let requested_range = existing_len > 0 && existing_len < expected_size_bytes;
+            if requested_range {
+                request = request.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+            }
 
-    if is_cancelled(cancel_flag) {
-        return Err(DownloadAttemptError::Cancelled);
-    }
+            let resp = request.send().await.map_err(|error| {
+                DownloadAttemptError::Transport(format!("Download failed: {error}"))
+            })?;
 
-    if !response.status().is_success() {
-        return Err(DownloadAttemptError::Transport(format!(
-            "Download server returned HTTP {}.",
-            response.status().as_u16()
-        )));
-    }
+            if stop_check.is_cancelled() {
+                return Err(DownloadAttemptError::Cancelled);
+            }
 
-    if let Some(content_length) = response.content_length()
-        && (content_length > MAX_DOWNLOAD_BYTES || content_length != expected_size_bytes)
-    {
-        return Err(DownloadAttemptError::SizeMismatch);
-    }
+            let status = resp.status();
+            if requested_range && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                if existing_len == expected_size_bytes && expected_size_bytes > 0 {
+                    return Ok(existing_len);
+                }
+                let _ = fs::remove_file(part_path);
+                let _ = fs::remove_file(sidecar_path);
+                existing_len = 0;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(DownloadAttemptError::Transport(
+                    "Download server returned HTTP 416.".to_string(),
+                ));
+            }
 
-    let file = fs::File::create(temp_path).map_err(|error| {
-        DownloadAttemptError::Transport(format!("Could not create temp file: {error}"))
-    })?;
+            if requested_range && status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let range_valid = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(parse_content_range)
+                    .is_some_and(|(start, end, total)| {
+                        start == existing_len
+                            && total.is_none_or(|t| t == expected_size_bytes)
+                            && end.saturating_add(1) == expected_size_bytes
+                    });
+                let length_valid = resp
+                    .content_length()
+                    .is_none_or(|len| existing_len.checked_add(len) == Some(expected_size_bytes));
+                if !range_valid || !length_valid {
+                    let _ = fs::remove_file(part_path);
+                    let _ = fs::remove_file(sidecar_path);
+                    existing_len = 0;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(DownloadAttemptError::SizeMismatch);
+                }
+                chosen = Some((resp, existing_len));
+                break;
+            }
+
+            if status == reqwest::StatusCode::OK {
+                if let Some(content_length) = resp.content_length()
+                    && (content_length > MAX_DOWNLOAD_BYTES
+                        || content_length != expected_size_bytes)
+                {
+                    return Err(DownloadAttemptError::SizeMismatch);
+                }
+                chosen = Some((resp, 0));
+                break;
+            }
+
+            return Err(DownloadAttemptError::Transport(format!(
+                "Download server returned HTTP {}.",
+                status.as_u16()
+            )));
+        }
+
+        chosen.ok_or_else(|| {
+            DownloadAttemptError::Transport("Download could not start.".to_string())
+        })?
+    };
+
+    ensure_not_reparse_point(part_path).map_err(DownloadAttemptError::Transport)?;
+    let file = if resume_offset > 0 {
+        fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(part_path)
+            .map_err(|error| {
+                DownloadAttemptError::Transport(format!("Could not reopen partial file: {error}"))
+            })?
+    } else {
+        fs::File::create(part_path).map_err(|error| {
+            DownloadAttemptError::Transport(format!("Could not create partial file: {error}"))
+        })?
+    };
+
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
+    let mut downloaded: u64 = resume_offset;
     let mut last_emit = Instant::now();
 
-    on_progress(InstallProgressEvent {
-        mod_id: mod_id.to_string(),
-        stage: InstallStage::Downloading,
-        percent: 0,
-    });
-    let mut last_percent: u8 = 0;
+    let make_sidecar = |bytes_now: u64| PartSidecar {
+        listing_id: listing_id.to_string(),
+        version: version_str.to_string(),
+        expected_sha256: expected_sha256_lower.to_string(),
+        total_bytes: expected_size_bytes,
+        downloaded_bytes: bytes_now,
+        kind: listing_kind_str(kind).to_string(),
+    };
+    let _ = write_part_sidecar(sidecar_path, &make_sidecar(downloaded));
 
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        DownloadAttemptError::Transport(format!("Download interrupted: {error}"))
-    })? {
-        if is_cancelled(cancel_flag) {
+    let mut last_percent = compute_percent(downloaded, expected_size_bytes);
+    on_progress(InstallProgressEvent {
+        mod_id: listing_id.to_string(),
+        stage: InstallStage::Downloading,
+        percent: last_percent,
+        bytes_done: Some(downloaded),
+        bytes_total: Some(expected_size_bytes),
+    });
+
+    loop {
+        match stop_check.reason() {
+            StopReason::Cancel => return Err(DownloadAttemptError::Cancelled),
+            StopReason::Pause => {
+                let _ = writer.flush();
+                if let Ok(inner) = writer.into_inner() {
+                    let _ = inner.sync_all();
+                }
+                if downloaded > 0 {
+                    let percent = compute_percent(downloaded, expected_size_bytes);
+                    let _ = write_part_sidecar(sidecar_path, &make_sidecar(downloaded));
+                    on_progress(InstallProgressEvent {
+                        mod_id: listing_id.to_string(),
+                        stage: InstallStage::Paused,
+                        percent,
+                        bytes_done: Some(downloaded),
+                        bytes_total: Some(expected_size_bytes),
+                    });
+                    return Err(DownloadAttemptError::Paused {
+                        downloaded_bytes: downloaded,
+                        total_bytes: expected_size_bytes,
+                        percent,
+                    });
+                }
+                return Err(DownloadAttemptError::Cancelled);
+            }
+            StopReason::None => {}
+        }
+
+        let next_chunk = response.chunk().await.map_err(|error| {
+            let _ = writer.flush();
+            if downloaded > 0 {
+                let _ = write_part_sidecar(sidecar_path, &make_sidecar(downloaded));
+            }
+            DownloadAttemptError::Transport(format!("Download interrupted: {error}"))
+        })?;
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        if stop_check.is_cancelled() {
             return Err(DownloadAttemptError::Cancelled);
         }
+
         downloaded = downloaded
             .checked_add(chunk.len() as u64)
             .ok_or(DownloadAttemptError::SizeMismatch)?;
@@ -466,28 +1023,49 @@ where
         writer.write_all(&chunk).map_err(|error| {
             DownloadAttemptError::Transport(format!("Could not write download to disk: {error}"))
         })?;
-        hasher.update(&chunk);
 
-        let percent = if expected_size_bytes == 0 {
-            100
-        } else {
-            ((u128::from(downloaded) * 100) / u128::from(expected_size_bytes)).min(100) as u8
-        };
+        let percent = compute_percent(downloaded, expected_size_bytes);
         let should_emit = last_percent != percent
             && (percent == 100 || last_emit.elapsed() >= PROGRESS_MIN_INTERVAL);
         if should_emit {
             on_progress(InstallProgressEvent {
-                mod_id: mod_id.to_string(),
+                mod_id: listing_id.to_string(),
                 stage: InstallStage::Downloading,
                 percent,
+                bytes_done: Some(downloaded),
+                bytes_total: Some(expected_size_bytes),
             });
             last_percent = percent;
             last_emit = Instant::now();
         }
     }
 
-    if is_cancelled(cancel_flag) {
-        return Err(DownloadAttemptError::Cancelled);
+    match stop_check.reason() {
+        StopReason::Cancel => return Err(DownloadAttemptError::Cancelled),
+        StopReason::Pause => {
+            let _ = writer.flush();
+            if let Ok(inner) = writer.into_inner() {
+                let _ = inner.sync_all();
+            }
+            if downloaded > 0 {
+                let percent = compute_percent(downloaded, expected_size_bytes);
+                let _ = write_part_sidecar(sidecar_path, &make_sidecar(downloaded));
+                on_progress(InstallProgressEvent {
+                    mod_id: listing_id.to_string(),
+                    stage: InstallStage::Paused,
+                    percent,
+                    bytes_done: Some(downloaded),
+                    bytes_total: Some(expected_size_bytes),
+                });
+                return Err(DownloadAttemptError::Paused {
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_size_bytes,
+                    percent,
+                });
+            }
+            return Err(DownloadAttemptError::Cancelled);
+        }
+        StopReason::None => {}
     }
 
     writer.flush().map_err(|error| {
@@ -503,25 +1081,170 @@ where
 
     if last_percent != 100 {
         on_progress(InstallProgressEvent {
-            mod_id: mod_id.to_string(),
+            mod_id: listing_id.to_string(),
             stage: InstallStage::Downloading,
             percent: 100,
+            bytes_done: Some(downloaded),
+            bytes_total: Some(expected_size_bytes),
         });
     }
 
-    let digest = hasher.finalize();
-    let hex = encode_hex_lower(&digest);
-    Ok((downloaded, hex))
+    Ok(downloaded)
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+/// Downloads into a deterministic resumable `.part` file (with primary -> fallback retry)
+/// and always verifies the full SHA-256 of the completed file from byte 0.
+#[allow(clippy::too_many_arguments)]
+async fn download_and_verify_part<F>(
+    primary_url: &url::Url,
+    fallback_url: Option<&url::Url>,
+    host_policy: HostPolicy,
+    part_guard: &mut PartFileGuard,
+    version: &Version,
+    expected_sha256_lower: &str,
+    listing_id: &str,
+    kind: ListingKind,
+    never_install_hashes: &[String],
+    stop_check: StopCheck<'_>,
+    transport_err_message: &str,
+    on_progress: &mut F,
+) -> Result<(u64, String), InstallPipelineOutcome>
+where
+    F: FnMut(InstallProgressEvent),
+{
+    let downloaded_bytes = match stream_url_to_part(
+        primary_url,
+        false,
+        host_policy,
+        part_guard.part_path(),
+        part_guard.sidecar_path(),
+        listing_id,
+        &version.version,
+        expected_sha256_lower,
+        version.size_bytes,
+        kind,
+        stop_check,
+        on_progress,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(DownloadAttemptError::Cancelled) => return Err(InstallPipelineOutcome::Cancelled),
+        Err(DownloadAttemptError::Paused {
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        }) => {
+            part_guard.keep();
+            return Err(InstallPipelineOutcome::Paused {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            });
+        }
+        Err(DownloadAttemptError::SizeMismatch) => {
+            return Err(InstallPipelineOutcome::Failed(
+                RECORD_MISMATCH_MESSAGE.to_string(),
+            ));
+        }
+        Err(DownloadAttemptError::Transport(_)) => {
+            if stop_check.is_cancelled() {
+                return Err(InstallPipelineOutcome::Cancelled);
+            }
+            if let Some(fb_url) = fallback_url {
+                match stream_url_to_part(
+                    fb_url,
+                    true,
+                    host_policy,
+                    part_guard.part_path(),
+                    part_guard.sidecar_path(),
+                    listing_id,
+                    &version.version,
+                    expected_sha256_lower,
+                    version.size_bytes,
+                    kind,
+                    stop_check,
+                    on_progress,
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(DownloadAttemptError::Cancelled) => {
+                        return Err(InstallPipelineOutcome::Cancelled);
+                    }
+                    Err(DownloadAttemptError::Paused {
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                    }) => {
+                        part_guard.keep();
+                        return Err(InstallPipelineOutcome::Paused {
+                            downloaded_bytes,
+                            total_bytes,
+                            percent,
+                        });
+                    }
+                    Err(DownloadAttemptError::SizeMismatch) => {
+                        return Err(InstallPipelineOutcome::Failed(
+                            RECORD_MISMATCH_MESSAGE.to_string(),
+                        ));
+                    }
+                    Err(DownloadAttemptError::Transport(_)) => {
+                        return Err(InstallPipelineOutcome::Failed(
+                            transport_err_message.to_string(),
+                        ));
+                    }
+                }
+            } else {
+                return Err(InstallPipelineOutcome::Failed(
+                    transport_err_message.to_string(),
+                ));
+            }
+        }
+    };
+
+    if stop_check.is_cancelled() {
+        return Err(InstallPipelineOutcome::Cancelled);
     }
-    out
+
+    // Check 1: exact size match.
+    if downloaded_bytes != version.size_bytes {
+        return Err(InstallPipelineOutcome::Failed(
+            RECORD_MISMATCH_MESSAGE.to_string(),
+        ));
+    }
+
+    // Check 2: full SHA-256 verification from byte 0 across the entire completed `.part` file.
+    on_progress(InstallProgressEvent {
+        mod_id: listing_id.to_string(),
+        stage: InstallStage::Verifying,
+        percent: 100,
+        bytes_done: Some(downloaded_bytes),
+        bytes_total: Some(version.size_bytes),
+    });
+    let part_path_owned = part_guard.part_path().to_path_buf();
+    let actual_sha256 =
+        match tokio::task::spawn_blocking(move || sha256_file_lower(&part_path_owned)).await {
+            Ok(Ok(hex)) => hex,
+            _ => {
+                return Err(InstallPipelineOutcome::Failed(
+                    RECORD_MISMATCH_MESSAGE.to_string(),
+                ));
+            }
+        };
+
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256_lower) {
+        return Err(InstallPipelineOutcome::Failed(
+            RECORD_MISMATCH_MESSAGE.to_string(),
+        ));
+    }
+    if is_hash_blocked(&actual_sha256, never_install_hashes) {
+        return Err(InstallPipelineOutcome::Failed(
+            BLOCKED_HASH_MESSAGE.to_string(),
+        ));
+    }
+
+    Ok((downloaded_bytes, actual_sha256))
 }
 
 /// Runs the complete Plan 5 mod install pipeline against explicit directories
@@ -639,7 +1362,49 @@ where
         scan_enabled,
         ignore_low_space,
         host_policy,
-        cancel_flag,
+        StopCheck::from_cancel_flag(cancel_flag),
+        is_game_running,
+        defender_scanner,
+        on_progress,
+        false,
+    )
+    .await
+}
+
+/// Runs the complete mod install pipeline with pause/cancel control and low-disk-space control.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_mod_into_dirs_with_control<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    mod_id: &str,
+    requested_version: Option<&str>,
+    scan_enabled: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    stop_control: Option<&InstallStopControl>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_mod_core(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        mod_id,
+        requested_version,
+        scan_enabled,
+        ignore_low_space,
+        host_policy,
+        StopCheck::from_control(stop_control),
         is_game_running,
         defender_scanner,
         on_progress,
@@ -662,7 +1427,7 @@ async fn install_mod_core<F, G>(
     scan_enabled: bool,
     ignore_low_space: bool,
     host_policy: HostPolicy,
-    cancel_flag: Option<&AtomicBool>,
+    stop_check: StopCheck<'_>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
     mut on_progress: F,
@@ -672,7 +1437,7 @@ where
     F: FnMut(InstallProgressEvent),
     G: Fn() -> bool,
 {
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
     if !is_valid_mod_id(mod_id) {
@@ -729,15 +1494,26 @@ where
     };
 
     let mods_dir = mods_dir_for(data_dir);
-    if let Err(reason) =
-        ensure_not_reparse_point(data_dir).and_then(|()| ensure_not_reparse_point(&mods_dir))
+    let partials_dir = partial_downloads_dir(data_dir);
+    let wotw_mods_dir = data_dir.join("WotWMods");
+    if let Err(reason) = ensure_not_reparse_point(data_dir)
+        .and_then(|()| ensure_not_reparse_point(&mods_dir))
+        .and_then(|()| ensure_not_reparse_point(&wotw_mods_dir))
+        .and_then(|()| ensure_not_reparse_point(&partials_dir))
     {
         return InstallPipelineOutcome::Failed(reason);
     }
     if let Err(error) = fs::create_dir_all(&mods_dir) {
         return InstallPipelineOutcome::Failed(format!("Could not create Mods folder: {error}"));
     }
-    if let Err(reason) = ensure_not_reparse_point(&mods_dir) {
+    if let Err(error) = fs::create_dir_all(&partials_dir) {
+        return InstallPipelineOutcome::Failed(format!(
+            "Could not create Downloads folder: {error}"
+        ));
+    }
+    if let Err(reason) =
+        ensure_not_reparse_point(&mods_dir).and_then(|()| ensure_not_reparse_point(&partials_dir))
+    {
         return InstallPipelineOutcome::Failed(reason);
     }
 
@@ -750,93 +1526,42 @@ where
         };
     }
 
-    let nonce = next_nonce();
-    let temp_path = mods_dir.join(format!(".{mod_id}.redline-{nonce}.tmp"));
-    let mut temp_guard = TempFileGuard::new(temp_path);
-
-    let download_result = match stream_url_to_temp(
-        &primary_url,
-        false,
-        host_policy,
-        temp_guard.path(),
-        version.size_bytes,
+    let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
+    let (part_path, sidecar_path) = match part_paths(&partials_dir, mod_id, &expected_sha256_lower)
+    {
+        Ok(paths) => paths,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    let _ = remove_part_files_for_mod(
+        &partials_dir,
         mod_id,
-        cancel_flag,
+        Some(&expected_sha256_lower[..PART_HASH_PREFIX_LEN]),
+    );
+    let mut part_guard = PartFileGuard::new(part_path, sidecar_path);
+    let nonce = next_nonce();
+
+    let (downloaded_bytes, actual_sha256) = match download_and_verify_part(
+        &primary_url,
+        fallback_url.as_ref(),
+        host_policy,
+        &mut part_guard,
+        version,
+        &expected_sha256_lower,
+        mod_id,
+        ListingKind::Mod,
+        &saved.never_install_hashes,
+        stop_check,
+        "Could not download this mod right now. Check your connection and try again.",
         &mut on_progress,
     )
     .await
     {
-        Ok(pair) => Ok(pair),
-        Err(DownloadAttemptError::Cancelled) => return InstallPipelineOutcome::Cancelled,
-        Err(DownloadAttemptError::SizeMismatch) => Err(RECORD_MISMATCH_MESSAGE.to_string()),
-        Err(DownloadAttemptError::Transport(primary_err)) => {
-            let _ = fs::remove_file(temp_guard.path());
-            if is_cancelled(cancel_flag) {
-                return InstallPipelineOutcome::Cancelled;
-            }
-            if let Some(fb_url) = fallback_url {
-                match stream_url_to_temp(
-                    &fb_url,
-                    true,
-                    host_policy,
-                    temp_guard.path(),
-                    version.size_bytes,
-                    mod_id,
-                    cancel_flag,
-                    &mut on_progress,
-                )
-                .await
-                {
-                    Ok(pair) => Ok(pair),
-                    Err(DownloadAttemptError::Cancelled) => {
-                        return InstallPipelineOutcome::Cancelled;
-                    }
-                    Err(DownloadAttemptError::SizeMismatch) => {
-                        Err(RECORD_MISMATCH_MESSAGE.to_string())
-                    }
-                    Err(DownloadAttemptError::Transport(_)) => {
-                        Err("Could not download this mod right now. Check your connection and try again.".to_string())
-                    }
-                }
-            } else {
-                let _ = primary_err;
-                Err(
-                    "Could not download this mod right now. Check your connection and try again."
-                        .to_string(),
-                )
-            }
-        }
-    };
-
-    let (downloaded_bytes, actual_sha256) = match download_result {
         Ok(pair) => pair,
-        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+        Err(outcome) => return outcome,
     };
-
-    if is_cancelled(cancel_flag) {
-        return InstallPipelineOutcome::Cancelled;
-    }
-
-    // Check 1: exact size match.
-    if downloaded_bytes != version.size_bytes {
-        return InstallPipelineOutcome::Failed(RECORD_MISMATCH_MESSAGE.to_string());
-    }
-
-    // Check 2: exact SHA-256 match and never-install hash blocklist.
-    if !actual_sha256.eq_ignore_ascii_case(&version.bundle_sha256) {
-        return InstallPipelineOutcome::Failed(RECORD_MISMATCH_MESSAGE.to_string());
-    }
-    if is_hash_blocked(&actual_sha256, &saved.never_install_hashes) {
-        return InstallPipelineOutcome::Failed(BLOCKED_HASH_MESSAGE.to_string());
-    }
 
     // Check 3: inspect mod.json inside archive without extracting (<= 64 KiB).
-    on_progress(InstallProgressEvent {
-        mod_id: mod_id.to_string(),
-        stage: InstallStage::Verifying,
-        percent: 100,
-    });
-    let manifest = match read_manifest_from_archive(temp_guard.path()) {
+    let manifest = match read_manifest_from_archive(part_guard.part_path()) {
         Ok(manifest) => manifest,
         Err(_) => return InstallPipelineOutcome::Failed(LISTING_MISMATCH_MESSAGE.to_string()),
     };
@@ -850,8 +1575,10 @@ where
             mod_id: mod_id.to_string(),
             stage: InstallStage::Scanning,
             percent: 100,
+            bytes_done: Some(downloaded_bytes),
+            bytes_total: Some(version.size_bytes),
         });
-        let scan_path = temp_guard.path().to_path_buf();
+        let scan_path = part_guard.part_path().to_path_buf();
         let scanner = Arc::clone(&defender_scanner);
         let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
             Ok(outcome) => outcome,
@@ -872,7 +1599,7 @@ where
         (false, None)
     };
 
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
 
@@ -881,6 +1608,8 @@ where
         mod_id: mod_id.to_string(),
         stage: InstallStage::Installing,
         percent: 100,
+        bytes_done: Some(downloaded_bytes),
+        bytes_total: Some(version.size_bytes),
     });
 
     if is_game_running() {
@@ -968,11 +1697,11 @@ where
         moved_aside.push((old_entry.path.clone(), aside_path, old_entry.is_folder));
     }
 
-    if let Err(error) = fs::rename(temp_guard.path(), &target_path) {
+    if let Err(error) = fs::rename(part_guard.part_path(), &target_path) {
         restore_moved_aside(&moved_aside);
         return InstallPipelineOutcome::Failed(format!("Could not install the mod file: {error}"));
     }
-    temp_guard.disarm();
+    part_guard.disarm_part_only();
 
     for (_, aside_path, is_folder) in &moved_aside {
         if *is_folder {
@@ -1114,13 +1843,94 @@ pub async fn install_pack_into_dirs_with_options<F, G>(
     cancel_flag: Option<&AtomicBool>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_pack_core(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        pack_id,
+        requested_part_ids,
+        scan_enabled,
+        ignore_low_space,
+        host_policy,
+        StopCheck::from_cancel_flag(cancel_flag),
+        is_game_running,
+        defender_scanner,
+        on_progress,
+    )
+    .await
+}
+
+/// Pack install pipeline with pause/cancel control and low-disk-space override.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_pack_into_dirs_with_control<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    pack_id: &str,
+    requested_part_ids: &[String],
+    scan_enabled: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    stop_control: Option<&InstallStopControl>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
+    on_progress: F,
+) -> InstallPipelineOutcome
+where
+    F: FnMut(InstallProgressEvent),
+    G: Fn() -> bool,
+{
+    install_pack_core(
+        data_dir,
+        state_dir,
+        catalogue,
+        now_unix_secs,
+        current_build,
+        pack_id,
+        requested_part_ids,
+        scan_enabled,
+        ignore_low_space,
+        host_policy,
+        StopCheck::from_control(stop_control),
+        is_game_running,
+        defender_scanner,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_pack_core<F, G>(
+    data_dir: &Path,
+    state_dir: &Path,
+    catalogue: &Catalogue,
+    now_unix_secs: u64,
+    current_build: Option<u64>,
+    pack_id: &str,
+    requested_part_ids: &[String],
+    scan_enabled: bool,
+    ignore_low_space: bool,
+    host_policy: HostPolicy,
+    stop_check: StopCheck<'_>,
+    is_game_running: G,
+    defender_scanner: DefenderScannerFn,
     mut on_progress: F,
 ) -> InstallPipelineOutcome
 where
     F: FnMut(InstallProgressEvent),
     G: Fn() -> bool,
 {
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
     if !is_valid_mod_id(pack_id) {
@@ -1263,6 +2073,8 @@ where
             mod_id: pack_id.to_string(),
             stage: InstallStage::Installing,
             percent: 100,
+            bytes_done: None,
+            bytes_total: None,
         });
         remember_installed_pack(state_dir, pack_id);
         return InstallPipelineOutcome::Installed {
@@ -1275,7 +2087,7 @@ where
     let mut first_defender_notice: Option<String> = None;
 
     for (idx, (part_id, target_version)) in needed_parts.iter().enumerate() {
-        if is_cancelled(cancel_flag) {
+        if stop_check.is_cancelled() {
             return InstallPipelineOutcome::Cancelled;
         }
 
@@ -1290,23 +2102,29 @@ where
             scan_enabled,
             ignore_low_space,
             host_policy,
-            cancel_flag,
+            stop_check,
             &is_game_running,
             Arc::clone(&defender_scanner),
             |event| {
                 let stage = event.stage;
                 let part_progress: usize = match stage {
-                    InstallStage::Downloading => (usize::from(event.percent) * 85) / 100,
+                    InstallStage::Downloading | InstallStage::Paused => {
+                        (usize::from(event.percent) * 85) / 100
+                    }
                     InstallStage::Verifying => 90,
                     InstallStage::Scanning => 95,
                     InstallStage::Installing => 100,
                 };
                 let pack_percent = ((idx * 100 + part_progress) / total_parts).min(100) as u8;
+                let bytes_done = event.bytes_done;
+                let bytes_total = event.bytes_total;
                 on_progress(event);
                 on_progress(InstallProgressEvent {
                     mod_id: pack_id.to_string(),
                     stage,
                     percent: pack_percent,
+                    bytes_done,
+                    bytes_total,
                 });
             },
             true,
@@ -1324,6 +2142,17 @@ where
                 }
             }
             InstallPipelineOutcome::GameRunning => return InstallPipelineOutcome::GameRunning,
+            InstallPipelineOutcome::Paused {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            } => {
+                return InstallPipelineOutcome::Paused {
+                    downloaded_bytes,
+                    total_bytes,
+                    percent,
+                };
+            }
             InstallPipelineOutcome::Cancelled => return InstallPipelineOutcome::Cancelled,
             InstallPipelineOutcome::LowDiskSpace {
                 available_bytes,
@@ -1487,109 +2316,6 @@ fn select_version_for_tool_or_overlay<'a>(
     Err("No compatible version is available right now.".to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_and_verify_zip<F>(
-    primary_url: &url::Url,
-    fallback_url: Option<&url::Url>,
-    host_policy: HostPolicy,
-    temp_path: &Path,
-    version: &Version,
-    listing_id: &str,
-    never_install_hashes: &[String],
-    cancel_flag: Option<&AtomicBool>,
-    on_progress: &mut F,
-) -> Result<(u64, String), InstallPipelineOutcome>
-where
-    F: FnMut(InstallProgressEvent),
-{
-    let download_result = match stream_url_to_temp(
-        primary_url,
-        false,
-        host_policy,
-        temp_path,
-        version.size_bytes,
-        listing_id,
-        cancel_flag,
-        on_progress,
-    )
-    .await
-    {
-        Ok(pair) => Ok(pair),
-        Err(DownloadAttemptError::Cancelled) => return Err(InstallPipelineOutcome::Cancelled),
-        Err(DownloadAttemptError::SizeMismatch) => Err(RECORD_MISMATCH_MESSAGE.to_string()),
-        Err(DownloadAttemptError::Transport(_)) => {
-            let _ = fs::remove_file(temp_path);
-            if is_cancelled(cancel_flag) {
-                return Err(InstallPipelineOutcome::Cancelled);
-            }
-            if let Some(fb_url) = fallback_url {
-                match stream_url_to_temp(
-                    fb_url,
-                    true,
-                    host_policy,
-                    temp_path,
-                    version.size_bytes,
-                    listing_id,
-                    cancel_flag,
-                    on_progress,
-                )
-                .await
-                {
-                    Ok(pair) => Ok(pair),
-                    Err(DownloadAttemptError::Cancelled) => {
-                        return Err(InstallPipelineOutcome::Cancelled);
-                    }
-                    Err(DownloadAttemptError::SizeMismatch) => {
-                        Err(RECORD_MISMATCH_MESSAGE.to_string())
-                    }
-                    Err(DownloadAttemptError::Transport(_)) => Err(
-                        "Could not download this file right now. Check your connection and try again."
-                            .to_string(),
-                    ),
-                }
-            } else {
-                Err(
-                    "Could not download this file right now. Check your connection and try again."
-                        .to_string(),
-                )
-            }
-        }
-    };
-
-    let (downloaded_bytes, actual_sha256) = match download_result {
-        Ok(pair) => pair,
-        Err(reason) => return Err(InstallPipelineOutcome::Failed(reason)),
-    };
-
-    if is_cancelled(cancel_flag) {
-        return Err(InstallPipelineOutcome::Cancelled);
-    }
-
-    on_progress(InstallProgressEvent {
-        mod_id: listing_id.to_string(),
-        stage: InstallStage::Verifying,
-        percent: 100,
-    });
-
-    if downloaded_bytes != version.size_bytes {
-        return Err(InstallPipelineOutcome::Failed(
-            RECORD_MISMATCH_MESSAGE.to_string(),
-        ));
-    }
-    if !actual_sha256.eq_ignore_ascii_case(&version.bundle_sha256) {
-        return Err(InstallPipelineOutcome::Failed(
-            RECORD_MISMATCH_MESSAGE.to_string(),
-        ));
-    }
-    if is_hash_blocked(&actual_sha256, never_install_hashes) {
-        return Err(InstallPipelineOutcome::Failed(
-            BLOCKED_HASH_MESSAGE.to_string(),
-        ));
-    }
-
-    Ok((downloaded_bytes, actual_sha256))
-}
-
 /// Downloads, verifies, applies the player's Defender choice (Scan anyway or
 /// elevated Add exception), and safely unpacks a standalone Tool into
 /// `%LOCALAPPDATA%\Redline\Tools\<tool_id>\` (F14).
@@ -1605,7 +2331,7 @@ pub async fn install_tool_into_dirs<F>(
     defender_action: DefenderAction,
     ignore_low_space: bool,
     host_policy: HostPolicy,
-    cancel_flag: Option<&AtomicBool>,
+    stop_control: Option<&InstallStopControl>,
     defender_scanner: DefenderScannerFn,
     defender_excluder: DefenderExcluderFn,
     mut on_progress: F,
@@ -1613,7 +2339,8 @@ pub async fn install_tool_into_dirs<F>(
 where
     F: FnMut(InstallProgressEvent),
 {
-    if is_cancelled(cancel_flag) {
+    let stop_check = StopCheck::from_control(stop_control);
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
     if !is_valid_mod_id(tool_id) {
@@ -1660,13 +2387,18 @@ where
         _ => None,
     };
 
-    if let Err(reason) = ensure_not_reparse_point(tools_root) {
+    let partials_dir = tools_root.join(".downloads");
+    if let Err(reason) =
+        ensure_not_reparse_point(tools_root).and_then(|()| ensure_not_reparse_point(&partials_dir))
+    {
         return InstallPipelineOutcome::Failed(reason);
     }
-    if let Err(error) = fs::create_dir_all(tools_root) {
+    if let Err(error) = fs::create_dir_all(&partials_dir) {
         return InstallPipelineOutcome::Failed(format!("Could not create Tools folder: {error}"));
     }
-    if let Err(reason) = ensure_not_reparse_point(tools_root) {
+    if let Err(reason) =
+        ensure_not_reparse_point(tools_root).and_then(|()| ensure_not_reparse_point(&partials_dir))
+    {
         return InstallPipelineOutcome::Failed(reason);
     }
 
@@ -1708,19 +2440,31 @@ where
         DefenderAction::ScanAnyway => false,
     };
 
-    let nonce = next_nonce();
-    let temp_path = tools_root.join(format!(".{tool_id}.download-{nonce}.tmp"));
-    let temp_guard = TempFileGuard::new(temp_path);
+    let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
+    let (part_path, sidecar_path) = match part_paths(&partials_dir, tool_id, &expected_sha256_lower)
+    {
+        Ok(paths) => paths,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    let _ = remove_part_files_for_mod(
+        &partials_dir,
+        tool_id,
+        Some(&expected_sha256_lower[..PART_HASH_PREFIX_LEN]),
+    );
+    let mut part_guard = PartFileGuard::new(part_path, sidecar_path);
 
-    let (downloaded_bytes, actual_sha256) = match download_and_verify_zip(
+    let (downloaded_bytes, actual_sha256) = match download_and_verify_part(
         &primary_url,
         fallback_url.as_ref(),
         host_policy,
-        temp_guard.path(),
+        &mut part_guard,
         version,
+        &expected_sha256_lower,
         tool_id,
+        ListingKind::Tool,
         &saved.never_install_hashes,
-        cancel_flag,
+        stop_check,
+        "Could not download this file right now. Check your connection and try again.",
         &mut on_progress,
     )
     .await
@@ -1735,8 +2479,10 @@ where
                 mod_id: tool_id.to_string(),
                 stage: InstallStage::Scanning,
                 percent: 100,
+                bytes_done: Some(downloaded_bytes),
+                bytes_total: Some(version.size_bytes),
             });
-            let scan_path = temp_guard.path().to_path_buf();
+            let scan_path = part_guard.part_path().to_path_buf();
             let scanner = Arc::clone(&defender_scanner);
             let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
                 Ok(outcome) => outcome,
@@ -1757,7 +2503,7 @@ where
         DefenderAction::AddException => (false, None),
     };
 
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
 
@@ -1765,6 +2511,8 @@ where
         mod_id: tool_id.to_string(),
         stage: InstallStage::Installing,
         percent: 100,
+        bytes_done: Some(downloaded_bytes),
+        bytes_total: Some(version.size_bytes),
     });
 
     let tools_root_owned = tools_root.to_path_buf();
@@ -1772,7 +2520,7 @@ where
     let tool_id_owned = tool_id.to_string();
     let version_str = version.version.clone();
     let start_file_owned = version.start_file.clone();
-    let zip_path_owned = temp_guard.path().to_path_buf();
+    let zip_path_owned = part_guard.part_path().to_path_buf();
 
     let extract_result = tokio::task::spawn_blocking(move || {
         install_tool_from_verified_zip(
@@ -1822,7 +2570,7 @@ pub async fn install_overlay_into_dirs<F, G>(
     enable_after: bool,
     ignore_low_space: bool,
     host_policy: HostPolicy,
-    cancel_flag: Option<&AtomicBool>,
+    stop_control: Option<&InstallStopControl>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
     defender_excluder: DefenderExcluderFn,
@@ -1834,7 +2582,8 @@ where
     F: FnMut(InstallProgressEvent),
     G: Fn() -> bool,
 {
-    if is_cancelled(cancel_flag) {
+    let stop_check = StopCheck::from_control(stop_control);
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
     if !is_valid_mod_id(overlay_id) {
@@ -1915,15 +2664,20 @@ where
         _ => None,
     };
 
-    if let Err(reason) = ensure_not_reparse_point(overlays_root) {
+    let partials_dir = overlays_root.join(".downloads");
+    if let Err(reason) = ensure_not_reparse_point(overlays_root)
+        .and_then(|()| ensure_not_reparse_point(&partials_dir))
+    {
         return InstallPipelineOutcome::Failed(reason);
     }
-    if let Err(error) = fs::create_dir_all(overlays_root) {
+    if let Err(error) = fs::create_dir_all(&partials_dir) {
         return InstallPipelineOutcome::Failed(format!(
             "Could not create Overlays folder: {error}"
         ));
     }
-    if let Err(reason) = ensure_not_reparse_point(overlays_root) {
+    if let Err(reason) = ensure_not_reparse_point(overlays_root)
+        .and_then(|()| ensure_not_reparse_point(&partials_dir))
+    {
         return InstallPipelineOutcome::Failed(reason);
     }
 
@@ -1975,19 +2729,31 @@ where
         }
     };
 
-    let nonce = next_nonce();
-    let temp_path = overlays_root.join(format!(".{overlay_id}.download-{nonce}.tmp"));
-    let temp_guard = TempFileGuard::new(temp_path);
+    let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
+    let (part_path, sidecar_path) =
+        match part_paths(&partials_dir, overlay_id, &expected_sha256_lower) {
+            Ok(paths) => paths,
+            Err(reason) => return InstallPipelineOutcome::Failed(reason),
+        };
+    let _ = remove_part_files_for_mod(
+        &partials_dir,
+        overlay_id,
+        Some(&expected_sha256_lower[..PART_HASH_PREFIX_LEN]),
+    );
+    let mut part_guard = PartFileGuard::new(part_path, sidecar_path);
 
-    let (downloaded_bytes, actual_sha256) = match download_and_verify_zip(
+    let (downloaded_bytes, actual_sha256) = match download_and_verify_part(
         &primary_url,
         fallback_url.as_ref(),
         host_policy,
-        temp_guard.path(),
+        &mut part_guard,
         version,
+        &expected_sha256_lower,
         overlay_id,
+        ListingKind::Overlay,
         &saved.never_install_hashes,
-        cancel_flag,
+        stop_check,
+        "Could not download this file right now. Check your connection and try again.",
         &mut on_progress,
     )
     .await
@@ -2003,8 +2769,10 @@ where
                 mod_id: overlay_id.to_string(),
                 stage: InstallStage::Scanning,
                 percent: 100,
+                bytes_done: Some(downloaded_bytes),
+                bytes_total: Some(version.size_bytes),
             });
-            let scan_path = temp_guard.path().to_path_buf();
+            let scan_path = part_guard.part_path().to_path_buf();
             let scanner = Arc::clone(&defender_scanner);
             let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
                 Ok(outcome) => outcome,
@@ -2025,7 +2793,7 @@ where
         DefenderAction::AddException => (false, None),
     };
 
-    if is_cancelled(cancel_flag) {
+    if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
     }
     if (was_enabled || enable_after) && is_game_running() {
@@ -2036,6 +2804,8 @@ where
         mod_id: overlay_id.to_string(),
         stage: InstallStage::Installing,
         percent: 100,
+        bytes_done: Some(downloaded_bytes),
+        bytes_total: Some(version.size_bytes),
     });
 
     let overlays_root_owned = overlays_root.to_path_buf();
@@ -2044,7 +2814,7 @@ where
     let overlay_id_owned = overlay_id.to_string();
     let version_str = version.version.clone();
     let start_file_owned = version.start_file.clone();
-    let zip_path_owned = temp_guard.path().to_path_buf();
+    let zip_path_owned = part_guard.part_path().to_path_buf();
     let running_now = is_game_running();
 
     let extract_result = tokio::task::spawn_blocking(move || {
@@ -2080,5 +2850,509 @@ where
         }
         Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
         Err(_) => InstallPipelineOutcome::Failed("Could not unpack overlay archive.".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::catalogue::GameBuild;
+    use sha2::Digest as _;
+    use sha2::Sha256;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    static RESUME_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = RESUME_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path =
+                std::env::temp_dir().join(format!("redline-resume-test-{label}-{pid}-{seq}"));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create isolated temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn build_archive(mod_id: &str, payload_size: usize) -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("mod.json", options).unwrap();
+        let manifest = format!(
+            r#"{{"formatVersion":1,"id":"{mod_id}","displayName":"Resume Test","version":"1.0.0","slot":"tripod"}}"#
+        );
+        writer.write_all(manifest.as_bytes()).unwrap();
+        writer.start_file("payload.bin", options).unwrap();
+        let payload: Vec<u8> = (0..payload_size).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn sha256_lower(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    fn catalogue_for(mod_id: &str, archive: &[u8], file_url: String) -> Catalogue {
+        Catalogue {
+            schema_version: 1,
+            generated_at: "2026-12-23T12:00:00Z".to_string(),
+            number: 1,
+            status: Vec::new(),
+            news: Vec::new(),
+            builds: vec![GameBuild {
+                build: 27_174_492,
+                date: "2026-11-30".to_string(),
+                label: Some("current".to_string()),
+            }],
+            listings: vec![Listing {
+                id: mod_id.to_string(),
+                kind: ListingKind::Mod,
+                category: "tripod".to_string(),
+                title: "Resume Test".to_string(),
+                creator: "Tester".to_string(),
+                co_owners: Vec::new(),
+                description: "Test".to_string(),
+                screenshots: Vec::new(),
+                parts: Vec::new(),
+                dependencies: Vec::new(),
+                pack_only: false,
+                testing: false,
+                labels: Vec::new(),
+                addons: Vec::new(),
+                donation_link: None,
+                source_url: None,
+                license: None,
+                broken_for_builds: Vec::new(),
+                video: None,
+                versions: vec![Version {
+                    version: "1.0.0".to_string(),
+                    game_build: 27_174_492,
+                    date: "2026-12-23".to_string(),
+                    notes: String::new(),
+                    bundle_sha256: sha256_lower(archive),
+                    size_bytes: archive.len() as u64,
+                    file_url,
+                    fallback_url: None,
+                    pulled: None,
+                    not_working_on: Vec::new(),
+                    start_file: None,
+                    signature_paths: None,
+                }],
+            }],
+        }
+    }
+
+    fn run_rt<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(f)
+    }
+
+    #[test]
+    fn pause_keeps_part_and_resume_uses_range_206_and_passes_full_sha256() {
+        let dir = TempDir::new("pause-resume-206");
+        let data_dir = dir.path().join("data");
+        let state_dir = dir.path().join("state");
+        let mod_id = "resume.big-mod";
+        let archive = build_archive(mod_id, 128 * 1024);
+        let expected_sha = sha256_lower(&archive);
+        let total = archive.len();
+
+        let range_headers = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let range_headers_srv = Arc::clone(&range_headers);
+        let archive_srv = archive.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let range = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                range_headers_srv.lock().unwrap().push(range.clone());
+
+                if let Some(r) = range
+                    && let Some(start_str) =
+                        r.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                    && let Ok(start) = start_str.parse::<usize>()
+                    && start < archive_srv.len()
+                {
+                    let slice = &archive_srv[start..];
+                    let end = archive_srv.len() - 1;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive_srv.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    // Send the first quarter immediately, pause past PROGRESS_MIN_INTERVAL so the
+                    // client is guaranteed to emit a mid-download progress event and pause cleanly,
+                    // then stream the remainder if the client did not pause.
+                    let split = 32 * 1024;
+                    if stream.write_all(&archive_srv[..split]).is_ok() {
+                        let _ = stream.flush();
+                        thread::sleep(Duration::from_millis(200));
+                        for chunk in archive_srv[split..].chunks(8192) {
+                            if stream.write_all(chunk).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+        });
+
+        let catalogue = catalogue_for(mod_id, &archive, format!("http://{addr}/mod.wotwmod"));
+        let scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
+
+        // 1. Start download and request pause after first bytes arrive.
+        let control = Arc::new(InstallStopControl::new());
+        let control_cb = Arc::clone(&control);
+        let mut saw_paused_event = false;
+        let paused_outcome = run_rt(install_mod_into_dirs_with_control(
+            &data_dir,
+            &state_dir,
+            &catalogue,
+            1_798_070_400,
+            Some(27_174_492),
+            mod_id,
+            None,
+            false,
+            true,
+            HostPolicy::LoopbackOnly,
+            Some(control.as_ref()),
+            || false,
+            Arc::clone(&scanner),
+            |ev| {
+                if ev.stage == InstallStage::Downloading && ev.bytes_done.unwrap_or(0) > 0 {
+                    control_cb.request_pause();
+                }
+                if ev.stage == InstallStage::Paused {
+                    saw_paused_event = true;
+                }
+            },
+        ));
+
+        let paused_bytes = match paused_outcome {
+            InstallPipelineOutcome::Paused {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                assert!(downloaded_bytes > 0 && downloaded_bytes < total as u64);
+                assert_eq!(total_bytes, total as u64);
+                downloaded_bytes
+            }
+            other => panic!("expected Paused, got {other:?}"),
+        };
+        assert!(saw_paused_event);
+
+        // Sidecar and `.part` exist on disk and are reported by list_paused_downloads_in_dir.
+        let partials = partial_downloads_dir(&data_dir);
+        let listed = list_paused_downloads_in_dir(&partials);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].listing_id, mod_id);
+        assert_eq!(listed[0].expected_sha256, expected_sha);
+        assert_eq!(listed[0].downloaded_bytes, paused_bytes);
+        assert_eq!(listed[0].total_bytes, total as u64);
+
+        // 2. Resume with a fresh control -> sends Range header, gets 206, passes full SHA-256!
+        let resume_control = InstallStopControl::new();
+        let resumed_outcome = run_rt(install_mod_into_dirs_with_control(
+            &data_dir,
+            &state_dir,
+            &catalogue,
+            1_798_070_400,
+            Some(27_174_492),
+            mod_id,
+            None,
+            false,
+            true,
+            HostPolicy::LoopbackOnly,
+            Some(&resume_control),
+            || false,
+            scanner,
+            |_| {},
+        ));
+        server.join().unwrap();
+
+        assert_eq!(
+            resumed_outcome,
+            InstallPipelineOutcome::Installed {
+                scanned: false,
+                defender_notice: None,
+            }
+        );
+
+        let captured = range_headers.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0], None);
+        assert_eq!(
+            captured[1].as_deref(),
+            Some(format!("bytes={paused_bytes}-").as_str())
+        );
+
+        // Installed file matches exact archive bytes and no partial files remain.
+        let installed =
+            fs::read(mods_dir_for(&data_dir).join(format!("{mod_id}.wotwmod"))).unwrap();
+        assert_eq!(installed, archive);
+        assert!(list_paused_downloads_in_dir(&partials).is_empty());
+    }
+
+    #[test]
+    fn server_returning_200_despite_range_overwrites_cleanly_from_byte_zero() {
+        let dir = TempDir::new("range-200-fallback");
+        let data_dir = dir.path().join("data");
+        let state_dir = dir.path().join("state");
+        let mod_id = "fallback200.mod";
+        let archive = build_archive(mod_id, 32 * 1024);
+        let expected_sha = sha256_lower(&archive);
+
+        // Seed a partial file at 4096 bytes.
+        let partials = partial_downloads_dir(&data_dir);
+        fs::create_dir_all(&partials).unwrap();
+        let (part_path, sidecar_path) = part_paths(&partials, mod_id, &expected_sha).unwrap();
+        fs::write(&part_path, &archive[..4096]).unwrap();
+        write_part_sidecar(
+            &sidecar_path,
+            &PartSidecar {
+                listing_id: mod_id.to_string(),
+                version: "1.0.0".to_string(),
+                expected_sha256: expected_sha.clone(),
+                total_bytes: archive.len() as u64,
+                downloaded_bytes: 4096,
+                kind: "mod".to_string(),
+            },
+        )
+        .unwrap();
+
+        let saw_range = Arc::new(Mutex::new(None::<String>));
+        let saw_range_srv = Arc::clone(&saw_range);
+        let archive_srv = archive.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            *saw_range_srv.lock().unwrap() = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+            // Ignore Range header and respond 200 OK with full body.
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                archive_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&archive_srv);
+            let _ = stream.flush();
+        });
+
+        let catalogue = catalogue_for(mod_id, &archive, format!("http://{addr}/mod.wotwmod"));
+        let scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
+        let outcome = run_rt(install_mod_into_dirs_with_control(
+            &data_dir,
+            &state_dir,
+            &catalogue,
+            1_798_070_400,
+            Some(27_174_492),
+            mod_id,
+            None,
+            false,
+            true,
+            HostPolicy::LoopbackOnly,
+            None,
+            || false,
+            scanner,
+            |_| {},
+        ));
+        server.join().unwrap();
+
+        assert_eq!(saw_range.lock().unwrap().as_deref(), Some("bytes=4096-"));
+        assert_eq!(
+            outcome,
+            InstallPipelineOutcome::Installed {
+                scanned: false,
+                defender_notice: None,
+            }
+        );
+        let installed =
+            fs::read(mods_dir_for(&data_dir).join(format!("{mod_id}.wotwmod"))).unwrap();
+        assert_eq!(installed, archive);
+    }
+
+    #[test]
+    fn cancel_removes_paused_part_and_sidecar_without_touching_sibling_mod() {
+        let dir = TempDir::new("cancel-paused");
+        let partials = partial_downloads_dir(dir.path());
+        fs::create_dir_all(&partials).unwrap();
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let (part_a, sidecar_a) = part_paths(&partials, "alpha", &sha_a).unwrap();
+        let (part_b, sidecar_b) = part_paths(&partials, "alpha-extra", &sha_b).unwrap();
+        fs::write(&part_a, b"partial-a").unwrap();
+        write_part_sidecar(
+            &sidecar_a,
+            &PartSidecar {
+                listing_id: "alpha".to_string(),
+                version: "1.0.0".to_string(),
+                expected_sha256: sha_a,
+                total_bytes: 100,
+                downloaded_bytes: 9,
+                kind: "mod".to_string(),
+            },
+        )
+        .unwrap();
+        fs::write(&part_b, b"partial-b").unwrap();
+        write_part_sidecar(
+            &sidecar_b,
+            &PartSidecar {
+                listing_id: "alpha-extra".to_string(),
+                version: "1.0.0".to_string(),
+                expected_sha256: sha_b,
+                total_bytes: 100,
+                downloaded_bytes: 9,
+                kind: "mod".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(list_paused_downloads_in_dir(&partials).len(), 2);
+        assert!(remove_paused_downloads_for_mod(&partials, "alpha").unwrap());
+        assert!(!part_a.exists());
+        assert!(!sidecar_a.exists());
+        assert!(part_b.exists());
+        assert!(sidecar_b.exists());
+        let remaining = list_paused_downloads_in_dir(&partials);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].listing_id, "alpha-extra");
+    }
+
+    #[test]
+    fn corrupt_part_fails_full_sha256_and_is_deleted() {
+        let dir = TempDir::new("corrupt-part");
+        let data_dir = dir.path().join("data");
+        let state_dir = dir.path().join("state");
+        let mod_id = "corrupt.mod";
+        let archive = build_archive(mod_id, 24 * 1024);
+        let expected_sha = sha256_lower(&archive);
+
+        // Seed a corrupted prefix of 4096 bytes.
+        let partials = partial_downloads_dir(&data_dir);
+        fs::create_dir_all(&partials).unwrap();
+        let (part_path, sidecar_path) = part_paths(&partials, mod_id, &expected_sha).unwrap();
+        let mut corrupt_prefix = archive[..4096].to_vec();
+        corrupt_prefix[0] ^= 0xff;
+        fs::write(&part_path, &corrupt_prefix).unwrap();
+        write_part_sidecar(
+            &sidecar_path,
+            &PartSidecar {
+                listing_id: mod_id.to_string(),
+                version: "1.0.0".to_string(),
+                expected_sha256: expected_sha.clone(),
+                total_bytes: archive.len() as u64,
+                downloaded_bytes: 4096,
+                kind: "mod".to_string(),
+            },
+        )
+        .unwrap();
+
+        let archive_srv = archive.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let slice = &archive_srv[4096..];
+            let end = archive_srv.len() - 1;
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4096-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                archive_srv.len(),
+                slice.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(slice);
+            let _ = stream.flush();
+        });
+
+        let catalogue = catalogue_for(mod_id, &archive, format!("http://{addr}/mod.wotwmod"));
+        let scanner: DefenderScannerFn = Arc::new(|_| DefenderOutcome::Clean);
+        let outcome = run_rt(install_mod_into_dirs_with_control(
+            &data_dir,
+            &state_dir,
+            &catalogue,
+            1_798_070_400,
+            Some(27_174_492),
+            mod_id,
+            None,
+            false,
+            true,
+            HostPolicy::LoopbackOnly,
+            None,
+            || false,
+            scanner,
+            |_| {},
+        ));
+        server.join().unwrap();
+
+        assert_eq!(
+            outcome,
+            InstallPipelineOutcome::Failed(RECORD_MISMATCH_MESSAGE.to_string())
+        );
+        assert!(!part_path.exists(), "corrupt .part must be deleted");
+        assert!(!sidecar_path.exists(), "corrupt .part.json must be deleted");
+        assert!(
+            !mods_dir_for(&data_dir)
+                .join(format!("{mod_id}.wotwmod"))
+                .exists()
+        );
     }
 }

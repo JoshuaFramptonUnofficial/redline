@@ -1,6 +1,10 @@
 import { useMemo, useState } from "react";
 import { CloudOff, LayoutGrid, LayoutList, RefreshCw, Search } from "lucide-react";
-import type { CatalogueStatus, InstallProgressEvent } from "@/bridge/types";
+import type {
+  CatalogueStatus,
+  InstallProgressEvent,
+  PausedDownloadInfo,
+} from "@/bridge/types";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import { listingLabels } from "@/catalogue/labels";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
@@ -66,9 +70,11 @@ export interface BrowsePageProps {
   /** Packs installed through Redline (their tiles show as installed). */
   installedPacks?: readonly string[];
   installing?: Readonly<Record<string, InstallProgressEvent>>;
+  pausedDownloads?: Readonly<Record<string, PausedDownloadInfo>>;
   gameRunning?: boolean;
   onToggleMod?: (modId: string, enabled: boolean) => void;
   onUpdateMod?: (modId: string, version: string) => void;
+  onResumeInstall?: (listingId: string, version?: string | null) => void;
   offlineNotice?: string | null;
   onRefreshCatalogue?: () => void;
   refreshingCatalogue?: boolean;
@@ -87,9 +93,11 @@ export function BrowsePage({
   installedById,
   installedPacks,
   installing,
+  pausedDownloads,
   gameRunning = false,
   onToggleMod,
   onUpdateMod,
+  onResumeInstall,
   offlineNotice = null,
   onRefreshCatalogue,
   refreshingCatalogue = false,
@@ -377,6 +385,7 @@ export function BrowsePage({
             {results.map((item) => {
               const { listing, state, version, onToggle, onUpdate } =
                 buildTileData(item);
+              const paused = pausedDownloads?.[listing.id] ?? null;
               return (
                 <Tile
                   key={listing.id}
@@ -386,6 +395,12 @@ export function BrowsePage({
                   version={version}
                   labels={listingLabels(listing)}
                   state={state}
+                  pausedPercent={paused ? paused.percent : null}
+                  onResume={
+                    paused && onResumeInstall
+                      ? () => onResumeInstall(listing.id, paused.version)
+                      : undefined
+                  }
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}
                   onUpdate={onUpdate}
@@ -399,6 +414,7 @@ export function BrowsePage({
             {results.map((item) => {
               const { listing, state, version, onToggle, onUpdate } =
                 buildTileData(item);
+              const paused = pausedDownloads?.[listing.id] ?? null;
               return (
                 <TileRow
                   key={listing.id}
@@ -408,6 +424,12 @@ export function BrowsePage({
                   version={version}
                   labels={listingLabels(listing)}
                   state={state}
+                  pausedPercent={paused ? paused.percent : null}
+                  onResume={
+                    paused && onResumeInstall
+                      ? () => onResumeInstall(listing.id, paused.version)
+                      : undefined
+                  }
                   onOpen={() => onOpenListing(listing.id)}
                   onToggle={onToggle}
                   onUpdate={onUpdate}

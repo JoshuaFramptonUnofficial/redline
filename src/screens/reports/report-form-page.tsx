@@ -16,6 +16,7 @@ import type {
   DraftAttachment,
   InstalledModInfo,
   PickAttachmentsResult,
+  PlayerAccount,
   PreparedLogSummary,
   ReportSubject,
   SimilarBugReport,
@@ -96,6 +97,8 @@ export interface ReportFormPageProps {
   onSubmit: (input: SubmitBugReportInput) => Promise<SubmitBugReportResult>;
   /** True where there is no real window (a plain browser): the quick check passes without a frame. */
   humanCheckStandIn?: boolean;
+  /** Signed-in Discord player account, if any; enables optional name display (off by default). */
+  signedInAccount?: PlayerAccount | null;
   onDone: (result: {
     outcome: "submitted" | "queued";
     id: string;
@@ -127,6 +130,7 @@ export function ReportFormPage({
   onPrepareLauncherLog,
   onSubmit,
   humanCheckStandIn = false,
+  signedInAccount = null,
   onDone,
 }: ReportFormPageProps) {
   const humanCheck = useHumanCheck({ standIn: humanCheckStandIn });
@@ -184,6 +188,7 @@ export function ReportFormPage({
   const [steps, setSteps] = useState("");
   const [notWorkingOnBuild, setNotWorkingOnBuild] = useState(false);
   const [reporterDiscord, setReporterDiscord] = useState("");
+  const [showAuthorName, setShowAuthorName] = useState(false);
   const [errors, setErrors] = useState<ReportFormErrors>({});
 
   const [similarReports, setSimilarReports] = useState<SimilarBugReport[]>([]);
@@ -548,6 +553,7 @@ export function ReportFormPage({
       attachLauncherLog: Boolean(
         launcherLogSummary?.available && attachLauncherLog,
       ),
+      showAuthorName: signedInAccount ? showAuthorName : undefined,
     });
 
     try {
@@ -986,6 +992,20 @@ export function ReportFormPage({
                   label="Not working on this game build"
                 />
               )}
+
+              {signedInAccount ? (
+                <div className="flex flex-col gap-1.5 rounded-xl border border-line bg-raised/60 p-3.5">
+                  <TickBox
+                    checked={showAuthorName}
+                    onChange={setShowAuthorName}
+                    label="Show my Discord name on this report"
+                  />
+                  <p className="pl-6 text-small text-second">
+                    Off by default — your report stays anonymous on the public board, and you can
+                    still edit it while it&apos;s open.
+                  </p>
+                </div>
+              ) : null}
 
               <Field
                 label="Discord handle"

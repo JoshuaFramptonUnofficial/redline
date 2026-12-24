@@ -1,3 +1,4 @@
+import { Pause, Play } from "lucide-react";
 import { listingLabels } from "@/catalogue/labels";
 import { cn } from "@/lib/utils";
 import { ListingLabelPills, ProgressRing, Switch } from "@/parts/controls";
@@ -25,6 +26,8 @@ export function TileRow({
   onToggle,
   onUpdate,
   onFavourite,
+  pausedPercent = null,
+  onResume,
   className,
 }: TileProps) {
   const look = resolveTile(state);
@@ -88,6 +91,27 @@ export function TileRow({
           {rowMarks.map((mark) => (
             <TileMarkIcon key={mark} mark={mark} />
           ))}
+        </div>
+      )}
+
+      {!look.progress && pausedPercent !== null && (
+        <div className="relative z-10 shrink-0">
+          {onResume ? (
+            <button
+              type="button"
+              onClick={onResume}
+              aria-label={`Resume ${title} (${clampPercent(pausedPercent)}%)`}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-1 text-small text-text transition-colors hover:border-red hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Play className="size-3 fill-current" aria-hidden="true" />
+              <span className="numeral">Paused · {clampPercent(pausedPercent)}%</span>
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-1 text-small text-second">
+              <Pause className="size-3" aria-hidden="true" />
+              <span className="numeral">Paused · {clampPercent(pausedPercent)}%</span>
+            </span>
+          )}
         </div>
       )}
 

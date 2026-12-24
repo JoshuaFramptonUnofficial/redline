@@ -242,6 +242,17 @@ export function ReportsBoardPage({
               <span className="numeral shrink-0">{versionLabel}</span>
             </>
           )}
+          {report.authorDisplayName && report.authorDisplayName.trim().length > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">by {report.authorDisplayName.trim()}</span>
+            </>
+          )}
+          {report.editedAt && (
+            <span className="shrink-0 rounded-full border border-line bg-raised px-1.5 py-0 text-small text-second">
+              Edited
+            </span>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-0.5">

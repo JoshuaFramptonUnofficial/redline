@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   CloudOff,
+  Code2,
   Download,
   Folder,
   HardDrive,
@@ -14,12 +15,18 @@ import {
   MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
+  Pause,
+  Play,
   RefreshCw,
   ShieldCheck,
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { InstallProgressEvent, InstalledModInfo } from "@/bridge/types";
+import type {
+  InstallProgressEvent,
+  InstalledModInfo,
+  PausedDownloadInfo,
+} from "@/bridge/types";
 import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
@@ -58,7 +65,9 @@ import {
   clampInstallPercent,
   formatBytes,
   formatCount,
+  formatDownloadBytesPair,
   formatInstallStage,
+  formatPausedSummary,
   formatShortDate,
   initialOptionalParts,
   selectedPackPartIds,
@@ -99,6 +108,8 @@ export interface ModPageProps {
   reportCount?: number;
   onOpenReports?: () => void;
   onReportBug?: () => void;
+  /** Opens the listing's allowlisted source code repository in the browser. */
+  onOpenSourceCode?: () => void;
   installed?: ModInstalledState | null;
   installedById?: ReadonlyMap<string, InstalledModInfo>;
   onInstall?: (version: string, selectedPartIds?: string[]) => void;
@@ -113,8 +124,11 @@ export interface ModPageProps {
   /** Linux: Tools run only on Windows, so a Tool shows "Windows only" in place of Install and Open. */
   windowsOnly?: boolean;
   installing?: InstallProgressEvent | null;
+  pausedDownload?: PausedDownloadInfo | null;
   installError?: string | null;
   defenderNotice?: string | null;
+  onPauseInstall?: () => void;
+  onResumeInstall?: () => void;
   onCancelInstall?: () => void;
   onRetryInstall?: () => void;
   onDismissNotice?: () => void;
@@ -171,6 +185,90 @@ const PACK_ONLY_HOVER = "This mod comes with its pack. Install the pack to get i
 const MARKED_UPDATE_HOVER =
   "Auto-update skipped this version. Install manually below.";
 
+export interface DownloadActionControlsProps {
+  installing?: InstallProgressEvent | null;
+  pausedDownload?: PausedDownloadInfo | null;
+  onPauseInstall?: () => void;
+  onResumeInstall?: () => void;
+  onCancelInstall?: () => void;
+}
+
+/** Pure presentational controls for active downloading and paused download states. */
+export function DownloadActionControls({
+  installing = null,
+  pausedDownload = null,
+  onPauseInstall,
+  onResumeInstall,
+  onCancelInstall,
+}: DownloadActionControlsProps) {
+  if (installing) {
+    const percent = clampInstallPercent(installing.percent);
+    const stageLabel = formatInstallStage(installing.stage);
+    const bytesPair = formatDownloadBytesPair(
+      installing.bytesDone,
+      installing.bytesTotal,
+    );
+    return (
+      <div className="inline-flex flex-wrap items-center gap-2">
+        <div
+          className="inline-flex h-(--button-height) items-center gap-2.5 rounded-full border border-line bg-raised px-3.5 text-body text-text"
+          aria-live="polite"
+        >
+          <ProgressRing
+            value={percent}
+            size={20}
+            label={`${stageLabel} ${percent}%`}
+          />
+          <span className="headline text-label leading-none tracking-label">
+            {stageLabel}
+          </span>
+          <span className="numeral text-small text-second">
+            {bytesPair ? `${percent}% (${bytesPair})` : `${percent}%`}
+          </span>
+        </div>
+        {installing.stage === "downloading" && onPauseInstall && (
+          <Button variant="plain" icon={Pause} onClick={onPauseInstall}>
+            Pause
+          </Button>
+        )}
+        {onCancelInstall && (
+          <IconButton
+            icon={X}
+            label="Cancel install"
+            onClick={onCancelInstall}
+          />
+        )}
+      </div>
+    );
+  }
+
+  if (!pausedDownload) return null;
+  const summary = formatPausedSummary(pausedDownload);
+  return (
+    <div className="inline-flex flex-wrap items-center gap-2">
+      <div
+        className="inline-flex h-(--button-height) items-center gap-2 rounded-full border border-line bg-raised px-3.5 text-body text-text"
+        role="status"
+      >
+        <Pause className="size-4 shrink-0 text-second" aria-hidden="true" />
+        <span className="numeral text-small text-text">{summary}</span>
+      </div>
+      {onResumeInstall && (
+        <Button variant="primary" icon={Play} onClick={onResumeInstall}>
+          Resume
+        </Button>
+      )}
+      {onCancelInstall && (
+        <IconButton
+          icon={X}
+          label="Cancel download"
+          onClick={onCancelInstall}
+        />
+      )}
+    </div>
+  );
+}
+
 export function ModPage({
   listing,
   allListings,
@@ -183,6 +281,7 @@ export function ModPage({
   reportCount,
   onOpenReports,
   onReportBug,
+  onOpenSourceCode,
   installed,
   installedById,
   onInstall,
@@ -196,8 +295,11 @@ export function ModPage({
   onOpenTool,
   windowsOnly = false,
   installing = null,
+  pausedDownload = null,
   installError = null,
   defenderNotice = null,
+  onPauseInstall,
+  onResumeInstall,
   onCancelInstall,
   onRetryInstall,
   onDismissNotice,
@@ -640,32 +742,23 @@ export function ModPage({
     }
 
     if (installing) {
-      const percent = clampInstallPercent(installing.percent);
-      const stageLabel = formatInstallStage(installing.stage);
       return (
-        <div className="inline-flex items-center gap-2">
-          <div
-            className="inline-flex h-(--button-height) items-center gap-2.5 rounded-full border border-line bg-raised px-3.5 text-body text-text"
-            aria-live="polite"
-          >
-            <ProgressRing
-              value={percent}
-              size={20}
-              label={`${stageLabel} ${percent}%`}
-            />
-            <span className="headline text-label leading-none tracking-label">
-              {stageLabel}
-            </span>
-            <span className="numeral text-small text-second">{percent}%</span>
-          </div>
-          {onCancelInstall && (
-            <IconButton
-              icon={X}
-              label="Cancel install"
-              onClick={onCancelInstall}
-            />
-          )}
-        </div>
+        <DownloadActionControls
+          installing={installing}
+          onPauseInstall={onPauseInstall}
+          onCancelInstall={onCancelInstall}
+        />
+      );
+    }
+
+    function renderPausedControls() {
+      if (!pausedDownload) return null;
+      return (
+        <DownloadActionControls
+          pausedDownload={pausedDownload}
+          onResumeInstall={onResumeInstall}
+          onCancelInstall={onCancelInstall}
+        />
       );
     }
 
@@ -677,19 +770,21 @@ export function ModPage({
 
       return (
         <>
-          {queuedReason
-            ? renderQueuedPill()
-            : installed.updateWaiting &&
-              !listing.packOnly && (
-                <Button
-                  variant="primary"
-                  icon={RefreshCw}
-                  onClick={onUpdate}
-                  disabled={!onUpdate}
-                >
-                  Update
-                </Button>
-              )}
+          {pausedDownload
+            ? renderPausedControls()
+            : queuedReason
+              ? renderQueuedPill()
+              : installed.updateWaiting &&
+                !listing.packOnly && (
+                  <Button
+                    variant="primary"
+                    icon={RefreshCw}
+                    onClick={onUpdate}
+                    disabled={!onUpdate}
+                  >
+                    Update
+                  </Button>
+                )}
 
           {listing.kind === "pack" ? (
             <>
@@ -744,6 +839,10 @@ export function ModPage({
           />
         </>
       );
+    }
+
+    if (pausedDownload) {
+      return renderPausedControls();
     }
 
     if (queuedReason) {
@@ -1027,6 +1126,20 @@ export function ModPage({
 
           <div className="flex shrink-0 flex-col items-end gap-2">
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {listing.sourceUrl && !localOnly && (
+                <HoverText text={listing.sourceUrl}>
+                  <span>
+                    <Button
+                      variant="plain"
+                      icon={Code2}
+                      onClick={onOpenSourceCode}
+                      disabled={!onOpenSourceCode}
+                    >
+                      Source code
+                    </Button>
+                  </span>
+                </HoverText>
+              )}
               {onReportBug && !localOnly && (
                 <IconButton
                   icon={MessageSquarePlus}
