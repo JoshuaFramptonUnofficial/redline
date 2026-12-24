@@ -30,6 +30,7 @@ import type {
 import { findDependentsOf, planRequiredDependencies } from "@/catalogue/dependencies";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
+import { UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
 import { Confirm, TickBox } from "@/parts/controls";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
 import type { UiScaleSetting } from "@/lib/ui-scale";
@@ -92,10 +93,13 @@ import {
   usesModFileDescription,
 } from "@/screens/my-mods";
 import {
+  readPersistedExpandedStacks,
   ReportDetailPage,
   ReportFormPage,
   ReportsBoardPage,
   resolveReportSubjectTitle,
+  toggleExpandedStackKey,
+  writePersistedExpandedStacks,
   type ReportScope,
 } from "@/screens/reports";
 import { isPackagedUpdateReason, PACKAGED_UPDATE_TEXT, SettingsSheet } from "@/screens/settings";
@@ -115,6 +119,8 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   videoInApp: true,
   uiScale: "auto",
   theme: "dark",
+  autoDownloadLauncherUpdates: true,
+  skippedUpdateVersion: null,
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -286,6 +292,9 @@ export default function App() {
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFS);
   const [confirmAutoUpdateOpen, setConfirmAutoUpdateOpen] = useState(false);
   const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const settingsRef = useRef<LauncherSettings>(settings);
+  settingsRef.current = settings;
   // Read on its own and first, so the window is not drawn at the wrong size while the rest loads.
   const [uiScaleSetting, setUiScaleSetting] = useState<UiScaleSetting | null>(null);
   useUiScale(uiScaleSetting);
@@ -293,12 +302,17 @@ export default function App() {
     void bridge.settings
       .get()
       .then((saved) => {
+        setSettings(saved);
+        setSettingsLoaded(true);
         setUiScaleSetting((current) => current ?? saved.uiScale);
         if (saved.theme === "light" || saved.theme === "dark") {
           document.documentElement.dataset.theme = saved.theme;
         }
       })
-      .catch(() => setUiScaleSetting((current) => current ?? "auto"));
+      .catch(() => {
+        setSettingsLoaded(true);
+        setUiScaleSetting((current) => current ?? "auto");
+      });
   }, []);
   const activeTheme: LauncherTheme = settings.theme ?? snapshot?.theme ?? "dark";
   useEffect(() => {
@@ -312,6 +326,16 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   // True when the download was refused because Redline came from a package manager or Flatpak.
   const [updateByHand, setUpdateByHand] = useState(false);
+  const [dismissedUpdatePromptVersion, setDismissedUpdatePromptVersion] = useState<string | null>(
+    null,
+  );
+  const [installingUpdate, setInstallingUpdate] = useState<{
+    version: string;
+    error: string | null;
+  } | null>(null);
+  const [expandedReportStacks, setExpandedReportStacks] = useState<ReadonlySet<string>>(() =>
+    readPersistedExpandedStacks(),
+  );
   const [dismissedNoticeIds, setDismissedNoticeIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
@@ -430,13 +454,22 @@ export default function App() {
     }
   }, []);
 
-  // Checks quietly and, when something is waiting, downloads it in the background (F11).
+  // Checks quietly and, when something is waiting and background download is enabled, downloads it (F11).
   const checkLauncherUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     try {
       const status = await bridge.updater.check();
       setLauncherUpdate(status);
-      if (status.state === "available" && !status.downloaded) {
+      const currentSettings = settingsRef.current;
+      const autoDownload = currentSettings.autoDownloadLauncherUpdates ?? true;
+      const isSkipped =
+        status.state === "available" &&
+        (currentSettings.skippedUpdateVersion ?? null) === status.version;
+      if (
+        status.state === "available" &&
+        !status.downloaded &&
+        (status.required || (autoDownload && !isSkipped))
+      ) {
         await downloadLauncherUpdate(status);
       }
     } finally {
@@ -445,10 +478,12 @@ export default function App() {
   }, [downloadLauncherUpdate]);
 
   useEffect(() => {
+    if (!settingsLoaded) return;
     void checkLauncherUpdate();
-  }, [checkLauncherUpdate]);
+  }, [settingsLoaded, checkLauncherUpdate]);
 
   useEffect(() => bridge.updater.onProgress((percent) => setUpdateProgress(percent)), []);
+  useEffect(() => bridge.updater.onReady((status) => setLauncherUpdate(status)), []);
 
   // A `wotwmods://mod/<id>` link only asks for one mod's page. Only the id arrives here, already
   // shaped like a catalogue id; the effect further down decides what it may do.
@@ -2628,9 +2663,38 @@ export default function App() {
     void opened.catch(() => {});
   }, []);
 
-  const handleRestartToUpdate = useCallback(() => {
-    void bridge.updater.restartToInstall().catch(() => {});
+  const handleToggleReportStack = useCallback((stackKey: string) => {
+    setExpandedReportStacks((prev) => {
+      const next = toggleExpandedStackKey(prev, stackKey);
+      writePersistedExpandedStacks(next);
+      return next;
+    });
   }, []);
+
+  const handleRestartToUpdate = useCallback(() => {
+    const version = launcherUpdate?.state === "available" ? launcherUpdate.version : "";
+    setSettingsOpen(false);
+    setInstallingUpdate({ version, error: null });
+    window.setTimeout(() => {
+      void bridge.updater.restartToInstall().catch((error: unknown) => {
+        const message =
+          typeof error === "string"
+            ? error
+            : error instanceof Error && error.message
+              ? error.message
+              : "Could not start the Redline update.";
+        setInstallingUpdate({ version, error: message });
+      });
+    }, 350);
+  }, [launcherUpdate]);
+
+  const handleSkipLauncherUpdate = useCallback(
+    (version: string) => {
+      setDismissedUpdatePromptVersion(version);
+      handleChangeSettings({ ...settingsRef.current, skippedUpdateVersion: version });
+    },
+    [handleChangeSettings],
+  );
 
   // Acts on a link once the catalogue is loaded (a cold start by a link must not race the
   // catalogue fetch; a cached or offline catalogue counts as loaded). It opens the same page
@@ -2712,7 +2776,13 @@ export default function App() {
             : undefined,
       });
     }
-    if (launcherUpdate?.state === "available") {
+    if (
+      launcherUpdate?.state === "available" &&
+      (launcherUpdate.required ||
+        ((settings.skippedUpdateVersion ?? null) !== launcherUpdate.version &&
+          (!launcherUpdate.downloaded ||
+            dismissedUpdatePromptVersion === launcherUpdate.version)))
+    ) {
       list.push({
         id: `launcher-update-${launcherUpdate.version}`,
         level: launcherUpdate.required ? "critical" : "info",
@@ -2723,7 +2793,7 @@ export default function App() {
             : `Redline ${launcherUpdate.version} is available.`,
         dismissible: !launcherUpdate.required,
         action: launcherUpdate.downloaded
-          ? { label: "Restart to update", onClick: handleRestartToUpdate }
+          ? { label: "Restart and install", onClick: handleRestartToUpdate }
           : undefined,
       });
     }
@@ -2735,6 +2805,8 @@ export default function App() {
     loadedCatalogue,
     cacheStatus,
     launcherUpdate,
+    settings.skippedUpdateVersion,
+    dismissedUpdatePromptVersion,
     updateByHand,
     linkNotice,
     dismissedNoticeIds,
@@ -3272,6 +3344,8 @@ export default function App() {
             selectedModId={reportSelectedModId}
             myReportsOnly={myReportsOnly}
             showGameBugs={showGameBugs}
+            expandedStacks={expandedReportStacks}
+            onToggleStack={handleToggleReportStack}
             onScopeChange={setReportScope}
             onSelectedModIdChange={setReportSelectedModId}
             onMyReportsOnlyChange={setMyReportsOnly}
@@ -3473,14 +3547,32 @@ export default function App() {
           : null}
       </Confirm>
 
+      {/* Discord-style popup when a verified update is downloaded and ready to install. */}
+      {launcherUpdate?.state === "available" &&
+        launcherUpdate.downloaded &&
+        !launcherUpdate.required &&
+        installingUpdate === null && (
+          <UpdatePrompt
+            open={
+              (settings.skippedUpdateVersion ?? null) !== launcherUpdate.version &&
+              dismissedUpdatePromptVersion !== launcherUpdate.version
+            }
+            version={launcherUpdate.version}
+            notes={launcherUpdate.notes}
+            onRestartAndInstall={handleRestartToUpdate}
+            onSkip={() => handleSkipLauncherUpdate(launcherUpdate.version)}
+            onClose={() => setDismissedUpdatePromptVersion(launcherUpdate.version)}
+          />
+        )}
+
       {/* A security update the player cannot skip (F11). */}
       <Confirm
         title="Redline update required"
-        open={requiredUpdate !== null}
+        open={requiredUpdate !== null && installingUpdate === null}
         dismissible={false}
         confirmLabel={
           requiredUpdate?.downloaded
-            ? "Restart to update"
+            ? "Restart and install"
             : updateByHand
               ? "Got it"
               : updateProgress !== null
@@ -3501,6 +3593,14 @@ export default function App() {
         Redline goes on.
         {updateByHand && !requiredUpdate?.downloaded ? ` ${PACKAGED_UPDATE_TEXT}` : ""}
       </Confirm>
+
+      {/* Full-window Discord-style loading screen while handing off to the silent installer. */}
+      <UpdateInstallingScreen
+        open={installingUpdate !== null}
+        version={installingUpdate?.version ?? ""}
+        error={installingUpdate?.error ?? null}
+        onDismissError={() => setInstallingUpdate(null)}
+      />
 
       {/* Auto-update opt-in save-pinning warning (FIRST-BUILD-SPEC F6). */}
       <Confirm

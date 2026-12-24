@@ -57,11 +57,26 @@ export type ReportScope =
   | "launcher"
   | "suggestion";
 
+export type ReportBoardColumnStatus = "open" | "known" | "fixed";
+
 export interface GroupedReports {
   open: BugReport[];
   known: BugReport[];
   fixed: BugReport[];
 }
+
+export interface ReportStackGroup {
+  stackKey: string;
+  subjectKey: string;
+  title: string;
+  reports: BugReport[];
+  totalMeToo: number;
+  hasNotWorkingOnBuild: boolean;
+  hasReply: boolean;
+}
+
+export const EXPANDED_REPORT_STACKS_STORAGE_KEY =
+  "redline.reports.expandedStacks.v1";
 
 export interface ReportModPickerOption {
   id: string;
@@ -348,6 +363,128 @@ export function groupReportsByStatus(
   }
 
   return grouped;
+}
+
+function resolveReportSubjectKey(report: {
+  subject: ReportSubject;
+  modId: string | null;
+}): string {
+  if (report.subject === "suggestion") {
+    return "suggestion";
+  }
+  if (report.subject === "launcher" || report.modId === null) {
+    return "launcher";
+  }
+  return `mod:${report.modId}`;
+}
+
+function reportHasReply(report: BugReport): boolean {
+  const isAdminReport =
+    report.subject === "launcher" || report.subject === "suggestion";
+  const replyText = isAdminReport
+    ? (report.adminReply ?? report.creatorReply)
+    : report.creatorReply;
+  return replyText !== null && replyText !== undefined && replyText.trim().length > 0;
+}
+
+/**
+ * Groups reports within a single board column (`open`, `known`, or `fixed`) by subject
+ * (mod ID, Redline launcher, or Suggestion). Preserves group order by each group's first
+ * report in `items` and preserves report order within each group.
+ */
+export function groupColumnReportsBySubject(
+  statusKey: ReportBoardColumnStatus,
+  items: readonly BugReport[],
+  listings: readonly CatalogueListing[],
+): ReportStackGroup[] {
+  const groups = new Map<string, ReportStackGroup>();
+
+  for (const report of items) {
+    const subjectKey = resolveReportSubjectKey(report);
+    const stackKey = `${statusKey}:${subjectKey}`;
+    const hasReply = reportHasReply(report);
+    const existing = groups.get(stackKey);
+
+    if (existing) {
+      existing.reports.push(report);
+      existing.totalMeToo += report.meTooCount;
+      existing.hasNotWorkingOnBuild ||= report.notWorkingOnBuild;
+      existing.hasReply ||= hasReply;
+    } else {
+      groups.set(stackKey, {
+        stackKey,
+        subjectKey,
+        title: resolveReportSubjectTitle(report, listings),
+        reports: [report],
+        totalMeToo: report.meTooCount,
+        hasNotWorkingOnBuild: report.notWorkingOnBuild,
+        hasReply,
+      });
+    }
+  }
+
+  return [...groups.values()];
+}
+
+function resolveDefaultStorage(): Pick<Storage, "getItem" | "setItem"> | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads persisted expanded report stack keys from localStorage (returns empty set when unavailable). */
+export function readPersistedExpandedStacks(
+  storage?: Pick<Storage, "getItem"> | null,
+): Set<string> {
+  try {
+    const target = storage !== undefined ? storage : resolveDefaultStorage();
+    if (!target) return new Set();
+    const raw = target.getItem(EXPANDED_REPORT_STACKS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.filter(
+        (entry): entry is string => typeof entry === "string" && entry.length > 0,
+      ),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/** Persists expanded report stack keys to localStorage, ignoring unavailable or quota-limited storage. */
+export function writePersistedExpandedStacks(
+  expanded: ReadonlySet<string>,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const target = storage !== undefined ? storage : resolveDefaultStorage();
+    if (!target) return;
+    target.setItem(
+      EXPANDED_REPORT_STACKS_STORAGE_KEY,
+      JSON.stringify([...expanded]),
+    );
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+/** Returns a new set with `stackKey` toggled on or off. */
+export function toggleExpandedStackKey(
+  current: ReadonlySet<string>,
+  stackKey: string,
+): Set<string> {
+  const next = new Set(current);
+  if (next.has(stackKey)) {
+    next.delete(stackKey);
+  } else {
+    next.add(stackKey);
+  }
+  return next;
 }
 
 /** Player-facing status label for detail headers and pills. */

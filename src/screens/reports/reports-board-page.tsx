@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   CloudOff,
   Copy,
   LifeBuoy,
@@ -39,12 +41,18 @@ import {
   formatCount,
   formatReportCardSubLabel,
   formatShortDate,
+  groupColumnReportsBySubject,
   groupReportsByStatus,
   isReportScope,
+  readPersistedExpandedStacks,
   resolveModTitle,
   resolveReportSubjectTitle,
   resolveReportVersionLabel,
+  toggleExpandedStackKey,
+  writePersistedExpandedStacks,
+  type ReportBoardColumnStatus,
   type ReportScope,
+  type ReportStackGroup,
 } from "./reports-logic";
 
 const SCOPE_OPTIONS: RadioOption[] = [
@@ -83,6 +91,10 @@ export interface ReportsBoardPageProps {
   flushingOutbox: boolean;
   flashNotice?: { text: string; queued?: boolean } | null;
   onDismissFlashNotice?: () => void;
+  /** Controlled set of expanded stack keys (`${status}:${subjectKey}`); falls back to localStorage when omitted. */
+  expandedStacks?: ReadonlySet<string>;
+  /** Called when the player expands or collapses a stacked subject group. */
+  onToggleStack?: (stackKey: string) => void;
 }
 
 export function ReportsBoardPage({
@@ -111,9 +123,29 @@ export function ReportsBoardPage({
   flushingOutbox,
   flashNotice = null,
   onDismissFlashNotice,
+  expandedStacks,
+  onToggleStack,
 }: ReportsBoardPageProps) {
   const [copiedDiscord, setCopiedDiscord] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [uncontrolledExpandedStacks, setUncontrolledExpandedStacks] = useState<
+    Set<string>
+  >(() => readPersistedExpandedStacks());
+
+  const activeExpandedStacks = expandedStacks ?? uncontrolledExpandedStacks;
+
+  function handleToggleStack(stackKey: string) {
+    if (onToggleStack) {
+      onToggleStack(stackKey);
+    }
+    if (expandedStacks === undefined) {
+      setUncontrolledExpandedStacks((prev) => {
+        const next = toggleExpandedStackKey(prev, stackKey);
+        writePersistedExpandedStacks(next);
+        return next;
+      });
+    }
+  }
 
   useEffect(() => {
     if (!copiedDiscord) return;
@@ -252,7 +284,18 @@ export function ReportsBoardPage({
     );
   }
 
-  function renderColumn(title: string, items: BugReport[]) {
+  const useSubjectStacks =
+    myReportsOnly || scope === "all" || scope === "installed";
+
+  function renderColumn(
+    statusKey: ReportBoardColumnStatus,
+    title: string,
+    items: BugReport[],
+  ) {
+    const groups = useSubjectStacks
+      ? groupColumnReportsBySubject(statusKey, items, listings)
+      : null;
+
     return (
       <div className="flex min-w-0 flex-col gap-3">
         <div className="flex flex-col items-start gap-2">
@@ -273,7 +316,23 @@ export function ReportsBoardPage({
         {items.length === 0 ? (
           <p className="py-2 text-small text-second">None</p>
         ) : (
-          <div className="flex flex-col gap-3">{items.map(renderCard)}</div>
+          <div className="flex flex-col gap-3">
+            {groups
+              ? groups.map((group) =>
+                  group.reports.length <= 1 ? (
+                    renderCard(group.reports[0])
+                  ) : (
+                    <ReportStackGroupView
+                      key={group.stackKey}
+                      group={group}
+                      expanded={activeExpandedStacks.has(group.stackKey)}
+                      onToggle={handleToggleStack}
+                      renderCard={renderCard}
+                    />
+                  ),
+                )
+              : items.map(renderCard)}
+          </div>
         )}
       </div>
     );
@@ -610,12 +669,148 @@ export function ReportsBoardPage({
           />
         ) : (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-            {renderColumn("Open", grouped.open)}
-            {renderColumn("Known", grouped.known)}
-            {renderColumn("Fixed", grouped.fixed)}
+            {renderColumn("open", "Open", grouped.open)}
+            {renderColumn("known", "Known", grouped.known)}
+            {renderColumn("fixed", "Fixed", grouped.fixed)}
           </div>
         )}
       </section>
+    </div>
+  );
+}
+
+export interface ReportStackGroupViewProps {
+  group: ReportStackGroup;
+  expanded: boolean;
+  onToggle: (stackKey: string) => void;
+  renderCard: (report: BugReport) => ReactNode;
+}
+
+export function ReportStackGroupView({
+  group,
+  expanded,
+  onToggle,
+  renderCard,
+}: ReportStackGroupViewProps) {
+  const isAdminSubject =
+    group.subjectKey === "launcher" || group.subjectKey === "suggestion";
+  const replyLabel = isAdminSubject ? "Admin replied" : "Creator replied";
+
+  if (expanded) {
+    return (
+      <div
+        data-report-stack-expanded={group.stackKey}
+        className="flex flex-col gap-3"
+      >
+        <button
+          type="button"
+          data-report-stack={group.stackKey}
+          aria-expanded={true}
+          onClick={() => onToggle(group.stackKey)}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-left transition-colors duration-(--time-state) hover:bg-raised-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-body font-semibold text-text">
+              {group.title}
+            </span>
+            <span className="numeral shrink-0 rounded-full border border-line bg-card px-2 py-0.5 text-small text-second">
+              {group.reports.length} reports
+            </span>
+          </div>
+          <ChevronDown
+            className="size-4 shrink-0 text-second"
+            aria-hidden="true"
+          />
+        </button>
+
+        <div className="flex flex-col gap-3">
+          {group.reports.map(renderCard)}
+        </div>
+      </div>
+    );
+  }
+
+  const hasThreeOrMore = group.reports.length >= 3;
+
+  return (
+    <div className={hasThreeOrMore ? "relative pb-3" : "relative pb-2"}>
+      {hasThreeOrMore && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-3 top-2 bottom-0 rounded-2xl border border-line bg-raised/70"
+        />
+      )}
+      <span
+        aria-hidden="true"
+        className={
+          hasThreeOrMore
+            ? "pointer-events-none absolute inset-x-1.5 top-1 bottom-1.5 rounded-2xl border border-line bg-raised"
+            : "pointer-events-none absolute inset-x-1.5 top-1 bottom-0 rounded-2xl border border-line bg-raised"
+        }
+      />
+
+      <button
+        type="button"
+        data-report-stack={group.stackKey}
+        aria-expanded={false}
+        onClick={() => onToggle(group.stackKey)}
+        className="relative z-10 flex w-full cursor-pointer flex-col gap-2.5 rounded-2xl border border-line bg-card p-4 text-left transition-colors duration-(--time-state) hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-body font-semibold text-text">
+              {group.title}
+            </span>
+            <span className="numeral shrink-0 rounded-full border border-line bg-raised px-2 py-0.5 text-small text-second">
+              {group.reports.length} reports
+            </span>
+          </div>
+          <ChevronRight
+            className="size-4 shrink-0 text-second"
+            aria-hidden="true"
+          />
+        </div>
+
+        <p className="line-clamp-2 text-body font-medium whitespace-pre-wrap break-words text-second">
+          {group.reports[0].title}
+        </p>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5 text-small text-second">
+          <span className="truncate">Click to expand</span>
+
+          <div className="flex shrink-0 items-center gap-3">
+            {group.hasNotWorkingOnBuild && (
+              <HoverText text="Includes report marked not working on this game build">
+                <span
+                  className="inline-flex shrink-0 items-center text-amber"
+                  aria-label="Includes report marked not working on this game build"
+                >
+                  <TriangleAlert className="size-3.5" aria-hidden="true" />
+                </span>
+              </HoverText>
+            )}
+
+            {group.hasReply && (
+              <HoverText text={replyLabel}>
+                <span
+                  className="inline-flex items-center text-second"
+                  aria-label={replyLabel}
+                >
+                  <MessageSquare className="size-3.5" aria-hidden="true" />
+                </span>
+              </HoverText>
+            )}
+
+            <span
+              className="inline-flex items-center gap-1 text-second"
+              aria-label={`${group.totalMeToo} me too`}
+            >
+              <Users className="size-3.5" aria-hidden="true" />
+              <span className="numeral">{formatCount(group.totalMeToo)}</span>
+            </span>
+          </div>
+        </div>
+      </button>
     </div>
   );
 }

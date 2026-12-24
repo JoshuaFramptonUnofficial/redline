@@ -393,6 +393,25 @@ pub struct LauncherSettings {
     /// Local-only walkthrough answer: `"playing"`, `"creating"`, `"research"`, or `None`.
     #[serde(default)]
     pub intent: Option<String>,
+    /// Download verified Redline launcher updates in the background. Absent means on.
+    #[serde(default = "default_auto_download_launcher_updates")]
+    pub auto_download_launcher_updates: bool,
+    /// Launcher version the player chose to skip, if any.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+}
+
+fn default_auto_download_launcher_updates() -> bool {
+    true
+}
+
+/// Trims a skipped launcher update version, collapsing empty strings to `None` and capping at 64 chars.
+pub fn sanitize_skipped_update_version(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
 }
 
 fn default_ui_scale() -> String {

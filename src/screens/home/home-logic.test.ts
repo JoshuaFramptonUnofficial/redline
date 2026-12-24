@@ -11,6 +11,7 @@ import {
   formatCatalogueAge,
   formatOfflineHoverText,
   isCatalogueExpiredForDownloads,
+  selectHomeFeatured,
   selectHomeNews,
   selectHomeTrending,
   selectHomeYourMods,
@@ -125,7 +126,7 @@ describe("selectHomeYourMods", () => {
 });
 
 describe("selectHomeNews", () => {
-  it("sorts newest-first by date, preserves original order on ties, and caps at 6 by default", () => {
+  it("sorts newest-first by date, preserves original order on ties, returns all when limit is omitted, and respects explicit limits", () => {
     const posts: NewsPost[] = [
       makePost({ id: "old", date: "2026-10-01" }),
       makePost({ id: "tie-first", date: "2026-12-10" }),
@@ -144,6 +145,7 @@ describe("selectHomeNews", () => {
       "mid-1",
       "mid-2",
       "mid-3",
+      "old",
     ]);
 
     expect(selectHomeNews(posts, 3).map((post) => post.id)).toEqual([
@@ -151,7 +153,136 @@ describe("selectHomeNews", () => {
       "tie-first",
       "tie-second",
     ]);
+    expect(selectHomeNews(posts, 0)).toEqual([]);
     expect(selectHomeNews([])).toEqual([]);
+  });
+});
+
+describe("selectHomeFeatured", () => {
+  it("picks the single featured listing and preserves its favourite flag", () => {
+    const listings: CatalogueListing[] = [
+      makeListing({ id: "mod.regular", title: "Regular Mod" }),
+      makeListing({
+        id: "mod.featured",
+        title: "Featured Spotlight",
+        labels: ["featured"],
+      }),
+    ];
+
+    const selected = selectHomeFeatured(listings, {
+      gameBuild: BUILD,
+      favourites: new Set(["mod.featured"]),
+    });
+
+    expect(selected).not.toBeNull();
+    expect(selected?.listing.id).toBe("mod.featured");
+    expect(selected?.favourite).toBe(true);
+  });
+
+  it("ignores packOnly, brokenForBuilds, needsNewerGame, and marked listings", () => {
+    const listings: CatalogueListing[] = [
+      makeListing({
+        id: "mod.pack-only",
+        title: "Pack Only Featured",
+        labels: ["featured"],
+        packOnly: true,
+      }),
+      makeListing({
+        id: "mod.broken",
+        title: "Broken Featured",
+        labels: ["featured"],
+        brokenForBuilds: [BUILD],
+      }),
+      makeListing({
+        id: "mod.future",
+        title: "Future Featured",
+        labels: ["featured"],
+        versions: [makeVersion({ gameBuild: BUILD + 100 })],
+      }),
+      makeListing({
+        id: "mod.marked",
+        title: "Marked Featured",
+        labels: ["featured"],
+        versions: [makeVersion({ notWorkingOn: [BUILD] })],
+      }),
+    ];
+
+    const selected = selectHomeFeatured(listings, {
+      gameBuild: BUILD,
+      downloadCounts: {
+        "mod.pack-only": { total: 50_000, recent7d: 5_000 },
+        "mod.broken": { total: 40_000, recent7d: 4_000 },
+      },
+    });
+    expect(selected).toBeNull();
+  });
+
+  it("picks the highest-ranked featured listing by total downloads, then latest version date, then title", () => {
+    const listings: CatalogueListing[] = [
+      makeListing({
+        id: "mod.low-dl",
+        title: "Alpha Featured",
+        labels: ["featured"],
+        versions: [makeVersion({ date: "2026-12-15" })],
+      }),
+      makeListing({
+        id: "mod.high-dl",
+        title: "Zeta Featured",
+        labels: ["featured"],
+        versions: [makeVersion({ date: "2026-11-01" })],
+      }),
+      makeListing({
+        id: "mod.not-featured",
+        title: "Most Downloaded Non-Featured",
+        labels: ["updated"],
+      }),
+    ];
+
+    const selected = selectHomeFeatured(listings, {
+      gameBuild: BUILD,
+      downloadCounts: {
+        "mod.not-featured": { total: 999_999, recent7d: 9_999 },
+        "mod.low-dl": { total: 200, recent7d: 50 },
+        "mod.high-dl": { total: 1_500, recent7d: 20 },
+      },
+    });
+    expect(selected?.listing.id).toBe("mod.high-dl");
+
+    // On equal downloads, latest version date desc wins, then title asc.
+    const dateTiebreak = selectHomeFeatured(
+      [
+        makeListing({
+          id: "mod.older",
+          title: "Alpha",
+          labels: ["featured"],
+          versions: [makeVersion({ date: "2026-12-01" })],
+        }),
+        makeListing({
+          id: "mod.newer-b",
+          title: "Bravo",
+          labels: ["featured"],
+          versions: [makeVersion({ date: "2026-12-10" })],
+        }),
+        makeListing({
+          id: "mod.newer-a",
+          title: "Alpha New",
+          labels: ["featured"],
+          versions: [makeVersion({ date: "2026-12-10" })],
+        }),
+      ],
+      { gameBuild: BUILD },
+    );
+    expect(dateTiebreak?.listing.id).toBe("mod.newer-a");
+  });
+
+  it("returns null when no listing is featured", () => {
+    expect(selectHomeFeatured([], { gameBuild: BUILD })).toBeNull();
+    expect(
+      selectHomeFeatured(
+        [makeListing({ id: "mod.a", labels: ["testing", "updated"] })],
+        { gameBuild: BUILD },
+      ),
+    ).toBeNull();
   });
 });
 

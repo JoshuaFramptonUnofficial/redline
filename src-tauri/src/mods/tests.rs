@@ -3419,6 +3419,21 @@ fn settings_without_an_interface_size_read_as_auto_and_odd_sizes_are_refused() {
         assert_eq!(super::normalize_ui_scale(bad), "auto");
     }
     assert_eq!(super::normalize_ui_scale("175"), "175");
+    assert!(settings.auto_download_launcher_updates);
+    assert_eq!(settings.skipped_update_version, None);
+    assert_eq!(super::sanitize_skipped_update_version(None), None);
+    assert_eq!(super::sanitize_skipped_update_version(Some("   ")), None);
+    assert_eq!(
+        super::sanitize_skipped_update_version(Some("  0.3.0  ")).as_deref(),
+        Some("0.3.0")
+    );
+    let long = "a".repeat(80);
+    assert_eq!(
+        super::sanitize_skipped_update_version(Some(&long))
+            .as_deref()
+            .map(str::len),
+        Some(64)
+    );
 }
 
 #[test]

@@ -1120,6 +1120,10 @@ where
     }
 }
 
+/// Arguments passed to the verified NSIS installer on Windows for a silent in-place update
+/// that preserves settings and automatically relaunches Redline when finished.
+pub const WINDOWS_SILENT_UPDATE_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
+
 /// Re-verifies the downloaded installer stored in [`UpdaterRuntime`] (never
 /// taking a path from the interface) and launches it. Returns the installer
 /// version on success so the caller can exit the app cleanly.
@@ -1137,6 +1141,10 @@ pub fn launch_verified_update_installer(runtime: &UpdaterRuntime) -> Result<Stri
     match current_update_target() {
         UpdateTarget::LinuxAppImage(appimage) => {
             swap_appimage(&installer.path, &appimage)?;
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new(&appimage).spawn();
+            }
             Ok(installer.version)
         }
         UpdateTarget::WindowsInstaller => start_windows_installer(&installer),
@@ -1149,7 +1157,13 @@ pub fn launch_verified_update_installer(runtime: &UpdaterRuntime) -> Result<Stri
 
 #[cfg(windows)]
 fn start_windows_installer(installer: &DownloadedInstaller) -> Result<String, String> {
-    crate::mods::tools::shell_open_file(&installer.path, installer.path.parent())?;
+    let mut cmd = std::process::Command::new(&installer.path);
+    cmd.args(WINDOWS_SILENT_UPDATE_ARGS);
+    if let Some(parent) = installer.path.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .map_err(|error| format!("Could not start the update installer: {error}"))?;
     Ok(installer.version.clone())
 }
 
@@ -1908,5 +1922,10 @@ mod tests {
         fs::write(&elsewhere, b"x").expect("write");
         assert!(swap_appimage(&elsewhere, &target).is_err());
         assert_eq!(fs::read(&target).expect("read"), b"new build");
+    }
+
+    #[test]
+    fn windows_silent_update_args_include_silent_update_and_relaunch_flags() {
+        assert_eq!(WINDOWS_SILENT_UPDATE_ARGS, &["/S", "/UPDATE", "/R"]);
     }
 }

@@ -24,6 +24,7 @@ import {
   type InstalledModEntry,
 } from "@/screens/my-mods";
 import {
+  selectHomeFeatured,
   selectHomeNews,
   selectHomeTrending,
   selectHomeYourMods,
@@ -104,8 +105,18 @@ export function HomePage({
   );
 
   const newsPosts = useMemo(
-    () => selectHomeNews(catalogue?.news ?? [], 6),
+    () => selectHomeNews(catalogue?.news ?? []),
     [catalogue],
+  );
+
+  const featured = useMemo(
+    () =>
+      selectHomeFeatured(allListings, {
+        gameBuild,
+        downloadCounts,
+        favourites,
+      }),
+    [allListings, gameBuild, downloadCounts, favourites],
   );
 
   const trending = useMemo(
@@ -121,7 +132,10 @@ export function HomePage({
   );
 
   const hasAnySection =
-    yourMods.length > 0 || newsPosts.length > 0 || trending.length > 0;
+    yourMods.length > 0 ||
+    newsPosts.length > 0 ||
+    featured !== null ||
+    trending.length > 0;
 
   if (!hasAnySection && catalogueStatus === null) {
     return <div className="min-h-full" aria-busy="true" />;
@@ -133,7 +147,7 @@ export function HomePage({
     );
   }
 
-  function buildTrendingTile(item: (typeof trending)[number]) {
+  function buildListingTile(item: (typeof trending)[number]) {
     const { listing, availability, favourite } = item;
 
     if (listing.kind === "pack") {
@@ -323,48 +337,100 @@ export function HomePage({
             </section>
           )}
 
-          {newsPosts.length > 0 && (
-            <section aria-label="News" className="flex flex-col gap-4">
-              <SectionTitle>News</SectionTitle>
+          {(newsPosts.length > 0 || featured !== null) && (
+            <div
+              className={
+                featured !== null
+                  ? "grid grid-cols-1 items-start gap-6 lg:grid-cols-2"
+                  : "flex flex-col gap-4"
+              }
+            >
+              <section
+                aria-label="News"
+                className="flex min-w-0 flex-col gap-4"
+              >
+                <SectionTitle>News</SectionTitle>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {newsPosts.map((post) => {
-                  const pictureSrc = resolvePictureUrl(post.picture ?? undefined);
-                  const showPicture =
-                    pictureSrc.length > 0 && !failedNewsPictures[post.id];
+                {newsPosts.length === 0 ? (
+                  <div className="flex min-h-[120px] items-center justify-center rounded-2xl border border-line bg-card/60 px-4 py-6 text-body text-second">
+                    No news yet.
+                  </div>
+                ) : (
+                  <div
+                    data-home-news-list=""
+                    className="flex max-h-[420px] flex-col gap-3 overflow-y-auto pr-1"
+                  >
+                    {newsPosts.map((post) => {
+                      const pictureSrc = resolvePictureUrl(
+                        post.picture ?? undefined,
+                      );
+                      const showPicture =
+                        pictureSrc.length > 0 && !failedNewsPictures[post.id];
 
-                  return (
-                    <button
-                      key={post.id}
-                      type="button"
-                      onClick={() => onOpenNews(post.id)}
-                      className="flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-line bg-raised/60 text-left transition-colors duration-(--time-state) hover:border-second focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                    >
-                      <div className="aspect-video w-full overflow-hidden bg-window">
-                        {showPicture && (
-                          <img
-                            src={pictureSrc}
-                            alt=""
-                            draggable={false}
-                            onError={() => markNewsPictureFailed(post.id)}
-                            className="size-full object-cover select-none"
-                          />
-                        )}
-                      </div>
+                      return (
+                        <button
+                          key={post.id}
+                          type="button"
+                          onClick={() => onOpenNews(post.id)}
+                          className="flex w-full shrink-0 cursor-pointer flex-col overflow-hidden rounded-2xl border border-line bg-card text-left transition-colors duration-(--time-state) hover:border-second hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex-row sm:items-stretch"
+                        >
+                          <div className="aspect-video w-full shrink-0 overflow-hidden bg-window sm:w-40">
+                            {showPicture && (
+                              <img
+                                src={pictureSrc}
+                                alt=""
+                                draggable={false}
+                                onError={() => markNewsPictureFailed(post.id)}
+                                className="size-full object-cover select-none"
+                              />
+                            )}
+                          </div>
 
-                      <div className="flex flex-col gap-1 border-t border-line bg-card px-4 py-3">
-                        <span className="truncate text-body font-semibold text-text">
-                          {post.title}
-                        </span>
-                        <span className="numeral text-small text-second">
-                          {formatShortDate(post.date)}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+                          <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 px-4 py-3">
+                            <span className="line-clamp-2 text-body font-semibold text-text">
+                              {post.title}
+                            </span>
+                            <span className="numeral text-small text-second">
+                              {formatShortDate(post.date)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {featured !== null && (
+                <section
+                  aria-label="Featured"
+                  className="flex min-w-0 flex-col gap-4"
+                >
+                  <SectionTitle>Featured</SectionTitle>
+                  {(() => {
+                    const { listing, state, version, onToggle, onUpdate } =
+                      buildListingTile(featured);
+                    return (
+                      <Tile
+                        key={listing.id}
+                        title={listing.title}
+                        creator={listing.creator}
+                        picture={resolvePictureUrl(listing.screenshots[0])}
+                        version={version}
+                        labels={listingLabels(listing)}
+                        state={state}
+                        onOpen={() => onOpenListing(listing.id)}
+                        onToggle={onToggle}
+                        onUpdate={onUpdate}
+                        onFavourite={(next) =>
+                          onToggleFavourite(listing.id, next)
+                        }
+                      />
+                    );
+                  })()}
+                </section>
+              )}
+            </div>
           )}
 
           {trending.length > 0 && (
@@ -388,7 +454,7 @@ export function HomePage({
               <TileGrid>
                 {trending.map((item) => {
                   const { listing, state, version, onToggle, onUpdate } =
-                    buildTrendingTile(item);
+                    buildListingTile(item);
                   return (
                     <Tile
                       key={listing.id}

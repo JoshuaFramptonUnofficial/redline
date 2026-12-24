@@ -1,3 +1,4 @@
+import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, NewsPost } from "@/catalogue/types";
 import {
   formatCatalogueAge,
@@ -29,6 +30,12 @@ export interface SelectHomeTrendingOptions {
   limit?: number;
 }
 
+export interface SelectHomeFeaturedOptions {
+  gameBuild: number | null;
+  downloadCounts?: DownloadCountsMap;
+  favourites?: ReadonlySet<string>;
+}
+
 /**
  * Selects up to `limit` (default 5) installed entries for the Home "Your Mods"
  * shelf, preserving the favourites-first alphabetical order from `buildInstalledModEntries`.
@@ -42,17 +49,18 @@ export function selectHomeYourMods(
 }
 
 /**
- * Selects up to `limit` (default 6) news posts sorted newest-first by `date`,
- * preserving original order on ties.
+ * Selects news posts sorted newest-first by `date`, preserving original order on ties.
+ * When `limit` is omitted, returns all posts; when provided, returns at most `limit`.
  */
 export function selectHomeNews(
   news: readonly NewsPost[],
-  limit = 6,
+  limit?: number,
 ): NewsPost[] {
-  const cap = Math.max(0, Math.floor(limit));
-  if (cap === 0 || news.length === 0) return [];
+  if (news.length === 0) return [];
+  const cap = limit === undefined ? undefined : Math.max(0, Math.floor(limit));
+  if (cap === 0) return [];
 
-  return news
+  const sorted = news
     .map((post, index) => ({
       post,
       index,
@@ -72,8 +80,9 @@ export function selectHomeNews(
       }
       return a.index - b.index;
     })
-    .slice(0, cap)
     .map((entry) => entry.post);
+
+  return cap === undefined ? sorted : sorted.slice(0, cap);
 }
 
 function latestVersionDate(listing: CatalogueListing): string {
@@ -142,4 +151,55 @@ export function selectHomeTrending(
   });
 
   return eligible.slice(0, cap);
+}
+
+/**
+ * Selects at most 1 featured listing for the Home spotlight.
+ * Only considers non-`packOnly`, compatible listings carrying the `"featured"` label.
+ * When multiple listings are featured, picks the highest-ranked by total downloads desc,
+ * latest version date desc, then title asc.
+ */
+export function selectHomeFeatured(
+  listings: readonly CatalogueListing[],
+  options: SelectHomeFeaturedOptions,
+): ResolvedBrowseListing | null {
+  if (listings.length === 0) return null;
+
+  const counts = withPackDownloadTotals(listings, options.downloadCounts ?? {});
+  const favourites = options.favourites;
+
+  const eligible: ResolvedBrowseListing[] = [];
+  for (const listing of listings) {
+    if (listing.packOnly) continue;
+    if (!listingLabels(listing).includes("featured")) continue;
+
+    const availability = resolveListingAvailability(
+      listing,
+      options.gameBuild,
+      listings,
+    );
+    if (availability.hiddenForBuild || !availability.worksOnGame) continue;
+
+    eligible.push({
+      listing,
+      availability,
+      favourite: favourites ? favourites.has(listing.id) : false,
+    });
+  }
+
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    const countDiff =
+      (counts[b.listing.id]?.total ?? 0) - (counts[a.listing.id]?.total ?? 0);
+    if (countDiff !== 0) return countDiff;
+
+    const dateDiff = compareDateDesc(
+      latestVersionDate(a.listing),
+      latestVersionDate(b.listing),
+    );
+    return dateDiff !== 0 ? dateDiff : compareTitleAsc(a.listing, b.listing);
+  });
+
+  return eligible[0];
 }

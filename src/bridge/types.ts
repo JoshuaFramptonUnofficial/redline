@@ -819,6 +819,10 @@ export interface LauncherSettings {
   theme?: LauncherTheme;
   /** Local-only walkthrough answer (`"playing"`, `"creating"`, `"research"`, or `null`). */
   intent?: LauncherIntent | null;
+  /** Download verified launcher updates in the background and ask before restarting. Defaults to `true`. */
+  autoDownloadLauncherUpdates?: boolean;
+  /** Launcher version the player chose to skip, if any. */
+  skippedUpdateVersion?: string | null;
 }
 
 export interface SettingsBridge {
@@ -876,6 +880,8 @@ export interface UpdaterBridge {
   /** Closes Redline and runs the downloaded installer. */
   restartToInstall(): Promise<void>;
   onProgress(listener: (percent: number) => void): () => void;
+  /** Fires when a background-downloaded launcher update is verified and ready to install. */
+  onReady(listener: (status: LauncherUpdateStatus) => void): () => void;
 }
 
 export interface Bridge {

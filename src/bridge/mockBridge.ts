@@ -732,6 +732,13 @@ function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): S
   };
 }
 
+function sanitizeSkippedUpdateVersion(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 64);
+}
+
 function createMockSettings(prefs: MockPrefsState): SettingsBridge {
   let current: LauncherSettings = {
     startPage: "home",
@@ -742,6 +749,8 @@ function createMockSettings(prefs: MockPrefsState): SettingsBridge {
     uiScale: "auto",
     theme: prefs.theme,
     intent: prefs.intent,
+    autoDownloadLauncherUpdates: true,
+    skippedUpdateVersion: null,
   };
   return {
     async get() {
@@ -760,9 +769,21 @@ function createMockSettings(prefs: MockPrefsState): SettingsBridge {
       if (!isLauncherIntent(nextIntent)) {
         throw new Error("Choose a valid setup option.");
       }
+      const nextAutoDownload =
+        next.autoDownloadLauncherUpdates ?? current.autoDownloadLauncherUpdates ?? true;
+      const nextSkippedVersion =
+        next.skippedUpdateVersion === undefined
+          ? (current.skippedUpdateVersion ?? null)
+          : sanitizeSkippedUpdateVersion(next.skippedUpdateVersion);
       prefs.theme = nextTheme;
       prefs.intent = nextIntent;
-      current = { ...next, theme: nextTheme, intent: nextIntent };
+      current = {
+        ...next,
+        theme: nextTheme,
+        intent: nextIntent,
+        autoDownloadLauncherUpdates: nextAutoDownload,
+        skippedUpdateVersion: nextSkippedVersion,
+      };
       return { ...current };
     },
   };
@@ -908,6 +929,7 @@ const mockUpdater: UpdaterBridge = {
   download: async () => ({ outcome: "unavailable" }),
   restartToInstall: async () => {},
   onProgress: () => () => {},
+  onReady: () => () => {},
 };
 
 const MOCK_PNG_DATA_URL =

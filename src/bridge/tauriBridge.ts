@@ -356,6 +356,16 @@ export const tauriBridge: Bridge = {
         void pending.then((unlisten) => unlisten());
       };
     },
+    onReady(listener) {
+      let disposed = false;
+      const pending = listen<LauncherUpdateStatus>("redline://update-ready", (event) => {
+        if (!disposed) listener(event.payload);
+      });
+      return () => {
+        disposed = true;
+        void pending.then((unlisten) => unlisten());
+      };
+    },
   },
   window: {
     // A window with a bar of its own has the system's buttons; one without has none.

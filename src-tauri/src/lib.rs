@@ -1970,6 +1970,10 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         ui_scale: mods::normalize_ui_scale(&saved.ui_scale),
         theme: mods::normalize_theme(&saved.theme),
         intent: mods::normalize_intent(saved.intent.as_deref()),
+        auto_download_launcher_updates: saved.auto_download_launcher_updates,
+        skipped_update_version: mods::sanitize_skipped_update_version(
+            saved.skipped_update_version.as_deref(),
+        ),
     }
 }
 
@@ -1985,13 +1989,15 @@ fn get_launcher_settings(app: tauri::AppHandle) -> Result<mods::LauncherSettings
 /// page other than `home`, `browse` or `my-mods`.
 #[tauri::command]
 fn set_launcher_settings(
-    settings: mods::LauncherSettings,
+    mut settings: mods::LauncherSettings,
     app: tauri::AppHandle,
 ) -> Result<mods::LauncherSettings, String> {
     mods::validate_start_page(&settings.start_page)?;
     mods::validate_ui_scale(&settings.ui_scale)?;
     mods::validate_theme(&settings.theme)?;
     mods::validate_intent(settings.intent.as_deref())?;
+    settings.skipped_update_version =
+        mods::sanitize_skipped_update_version(settings.skipped_update_version.as_deref());
     let dir = state_dir(&app)?;
     let _write_guard = state::lock_state_writes();
     let mut saved = state::load_state(&dir);
@@ -2003,6 +2009,8 @@ fn set_launcher_settings(
     saved.ui_scale = settings.ui_scale.clone();
     saved.theme = settings.theme.clone();
     saved.intent = settings.intent.clone();
+    saved.auto_download_launcher_updates = settings.auto_download_launcher_updates;
+    saved.skipped_update_version = settings.skipped_update_version.clone();
     state::save_state(&dir, &saved)?;
     Ok(settings)
 }
@@ -2843,6 +2851,15 @@ fn spawn_startup_background_tasks(app: tauri::AppHandle) {
         else {
             return;
         };
+        let saved = state_dir(&app)
+            .map(|dir| state::load_state(&dir))
+            .unwrap_or_default();
+        let should_auto_download = required
+            || (saved.auto_download_launcher_updates
+                && saved.skipped_update_version.as_deref() != Some(version.as_str()));
+        if !should_auto_download {
+            return;
+        }
         let emit_app = app.clone();
         let result = updater::download_launcher_update(&runtime, move |percent| {
             let _ = emit_app.emit(

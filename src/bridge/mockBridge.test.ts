@@ -621,6 +621,10 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
 
   it("keeps settings and cleans the cache once", async () => {
     const bridge = bridgeWithExtras();
+    const initial = await bridge.settings.get();
+    expect(initial.autoDownloadLauncherUpdates).toBe(true);
+    expect(initial.skippedUpdateVersion).toBeNull();
+
     const saved = await bridge.settings.set({
       startPage: "browse",
       glassEnabled: false,
@@ -628,10 +632,20 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       crashReports: true,
       videoInApp: true,
       uiScale: "150",
+      autoDownloadLauncherUpdates: false,
+      skippedUpdateVersion: "  0.4.0  ",
     });
     expect(await bridge.settings.get()).toEqual(saved);
     expect(saved.videoInApp).toBe(true);
     expect(saved.uiScale).toBe("150");
+    expect(saved.autoDownloadLauncherUpdates).toBe(false);
+    expect(saved.skippedUpdateVersion).toBe("0.4.0");
+
+    const cleared = await bridge.settings.set({
+      ...saved,
+      skippedUpdateVersion: "   ",
+    });
+    expect(cleared.skippedUpdateVersion).toBeNull();
 
     const before = await bridge.cache.status();
     expect(before.overThreshold).toBe(true);

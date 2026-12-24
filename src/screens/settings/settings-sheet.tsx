@@ -327,6 +327,19 @@ export function SettingsSheet({
           ) : null}
           <Row
             divided
+            title="Download Redline updates automatically"
+            detail="Downloads verified launcher updates in the background and asks before restarting to install."
+          >
+            <Switch
+              checked={settings.autoDownloadLauncherUpdates ?? true}
+              onChange={(autoDownloadLauncherUpdates) =>
+                onChangeSettings({ ...settings, autoDownloadLauncherUpdates })
+              }
+              label="Download Redline updates automatically"
+            />
+          </Row>
+          <Row
+            divided
             title="Redline updates"
             detail={
               <>
@@ -345,7 +358,7 @@ export function SettingsSheet({
             {update?.state === "available" && !(updateByHand && !update.downloaded) ? (
               update.downloaded ? (
                 <Button variant="primary" icon={RotateCw} onClick={onRestartToUpdate}>
-                  Restart to update
+                  Restart and install
                 </Button>
               ) : (
                 <Button

@@ -197,6 +197,13 @@ pub struct LauncherState {
     /// `game_folder`. Absent from a Windows state file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wine_data_dir: Option<String>,
+    /// Download verified Redline launcher updates in the background and prompt before restarting.
+    /// Defaults to `true` for existing and new state files.
+    #[serde(default = "default_true")]
+    pub auto_download_launcher_updates: bool,
+    /// Launcher version the player chose to skip updating to, if any.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -233,6 +240,8 @@ impl Default for LauncherState {
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
             wine_data_dir: None,
+            auto_download_launcher_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -481,12 +490,47 @@ mod tests {
             installed_tools: BTreeMap::new(),
             installed_overlays: BTreeMap::new(),
             wine_data_dir: Some("/home/a/pfx/drive_c/users/steamuser".to_string()),
+            auto_download_launcher_updates: false,
+            skipped_update_version: Some("0.3.0".to_string()),
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");
         let loaded = load_state(dir.path());
         assert_eq!(loaded, saved);
         assert!(!dir.path().join(STATE_TEMP_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn launcher_update_preferences_default_for_old_state_files_and_round_trip() {
+        let dir = TempDir::new("launcher-update-prefs");
+        let old_json = r#"{ "schemaVersion": 1, "termsAcceptedVersion": 2 }"#;
+        fs::write(dir.path().join(STATE_FILE_NAME), old_json).expect("write old state");
+
+        let loaded = load_state(dir.path());
+        assert!(loaded.auto_download_launcher_updates);
+        assert_eq!(loaded.skipped_update_version, None);
+        assert!(LauncherState::default().auto_download_launcher_updates);
+        assert_eq!(LauncherState::default().skipped_update_version, None);
+
+        let updated = LauncherState {
+            auto_download_launcher_updates: false,
+            skipped_update_version: Some("0.4.0".to_string()),
+            ..loaded
+        };
+        save_state(dir.path(), &updated).expect("save updated state");
+        let reloaded = load_state(dir.path());
+        assert!(!reloaded.auto_download_launcher_updates);
+        assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.4.0"));
+
+        let cleared = LauncherState {
+            auto_download_launcher_updates: true,
+            skipped_update_version: None,
+            ..reloaded
+        };
+        save_state(dir.path(), &cleared).expect("save cleared state");
+        let reloaded_again = load_state(dir.path());
+        assert!(reloaded_again.auto_download_launcher_updates);
+        assert_eq!(reloaded_again.skipped_update_version, None);
     }
 
     #[test]

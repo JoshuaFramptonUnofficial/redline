@@ -63,3 +63,8 @@ export {
   type HumanCheckGate,
   type HumanCheckState,
 } from "./human-check-logic";
+export { UpdatePrompt, type UpdatePromptProps } from "./update-prompt";
+export {
+  UpdateInstallingScreen,
+  type UpdateInstallingScreenProps,
+} from "./update-installing-screen";

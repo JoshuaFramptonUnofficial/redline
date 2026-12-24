@@ -26,18 +26,22 @@ import {
   formatReportCardSubLabel,
   formatReportStatusLabel,
   formatRetryAfter,
+  groupColumnReportsBySubject,
   groupReportsByStatus,
   hasReportFormErrors,
   isReportScope,
   parseGameBuild,
+  readPersistedExpandedStacks,
   resolveDefaultLogAttachments,
   resolveDefaultModVersion,
   resolveModTitle,
   resolveReportSubjectTitle,
   resolveReportVersionLabel,
+  toggleExpandedStackKey,
   totalRedactions,
   validateFlagReason,
   validateReportForm,
+  writePersistedExpandedStacks,
 } from "./reports-logic";
 
 function makeListing(
@@ -971,5 +975,142 @@ describe("hasUnsavedReportText", () => {
     expect(hasUnsavedReportText({ ...empty, steps: "1. Start" })).toBe(true);
     expect(hasUnsavedReportText({ ...empty, reporterDiscord: "me" })).toBe(true);
     expect(hasUnsavedReportText({ ...empty, attachmentCount: 1 })).toBe(true);
+  });
+});
+
+describe("groupColumnReportsBySubject and stack persistence helpers", () => {
+  const listings: CatalogueListing[] = [
+    makeListing({ id: "mod.alpha", title: "Alpha Mod" }),
+    makeListing({ id: "mod.beta", title: "Beta Mod" }),
+  ];
+
+  it("groups reports by mod, launcher, and suggestion while preserving first-seen group order and internal report order", () => {
+    const items: BugReport[] = [
+      makeReport({
+        id: "r1",
+        subject: "mod",
+        modId: "mod.alpha",
+        meTooCount: 5,
+        notWorkingOnBuild: false,
+        creatorReply: null,
+      }),
+      makeReport({
+        id: "r2",
+        subject: "launcher",
+        modId: null,
+        meTooCount: 2,
+        adminReply: "Looking into it.",
+      }),
+      makeReport({
+        id: "r3",
+        subject: "mod",
+        modId: "mod.alpha",
+        meTooCount: 3,
+        notWorkingOnBuild: true,
+        creatorReply: "Fixed locally.",
+      }),
+      makeReport({
+        id: "r4",
+        subject: "suggestion",
+        modId: null,
+        meTooCount: 4,
+      }),
+      makeReport({
+        id: "r5",
+        subject: "mod",
+        modId: "mod.beta",
+        meTooCount: 1,
+      }),
+      makeReport({
+        id: "r6",
+        subject: "launcher",
+        modId: null,
+        meTooCount: 7,
+      }),
+    ];
+
+    const groups = groupColumnReportsBySubject("open", items, listings);
+    expect(groups.map((g) => g.stackKey)).toEqual([
+      "open:mod:mod.alpha",
+      "open:launcher",
+      "open:suggestion",
+      "open:mod:mod.beta",
+    ]);
+
+    expect(groups[0]).toMatchObject({
+      stackKey: "open:mod:mod.alpha",
+      subjectKey: "mod:mod.alpha",
+      title: "Alpha Mod",
+      totalMeToo: 8,
+      hasNotWorkingOnBuild: true,
+      hasReply: true,
+    });
+    expect(groups[0].reports.map((r) => r.id)).toEqual(["r1", "r3"]);
+
+    expect(groups[1]).toMatchObject({
+      stackKey: "open:launcher",
+      subjectKey: "launcher",
+      title: REDLINE_SUBJECT_LABEL,
+      totalMeToo: 9,
+      hasNotWorkingOnBuild: false,
+      hasReply: true,
+    });
+    expect(groups[1].reports.map((r) => r.id)).toEqual(["r2", "r6"]);
+
+    expect(groups[2]).toMatchObject({
+      stackKey: "open:suggestion",
+      subjectKey: "suggestion",
+      title: SUGGESTION_SUBJECT_LABEL,
+      totalMeToo: 4,
+      hasNotWorkingOnBuild: false,
+      hasReply: false,
+    });
+    expect(groups[2].reports.map((r) => r.id)).toEqual(["r4"]);
+
+    expect(groups[3]).toMatchObject({
+      stackKey: "open:mod:mod.beta",
+      subjectKey: "mod:mod.beta",
+      title: "Beta Mod",
+      totalMeToo: 1,
+    });
+  });
+
+  it("scopes stackKey by status column so open/known/fixed stacks expand independently", () => {
+    const r = makeReport({ id: "r1", subject: "mod", modId: "mod.alpha" });
+    expect(groupColumnReportsBySubject("open", [r], listings)[0].stackKey).toBe(
+      "open:mod:mod.alpha",
+    );
+    expect(groupColumnReportsBySubject("known", [r], listings)[0].stackKey).toBe(
+      "known:mod:mod.alpha",
+    );
+    expect(groupColumnReportsBySubject("fixed", [r], listings)[0].stackKey).toBe(
+      "fixed:mod:mod.alpha",
+    );
+  });
+
+  it("reads, writes, and toggles persisted expanded stack keys safely", () => {
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    };
+
+    expect(readPersistedExpandedStacks(fakeStorage).size).toBe(0);
+
+    const expanded = toggleExpandedStackKey(new Set(), "open:mod:mod.alpha");
+    expect(expanded.has("open:mod:mod.alpha")).toBe(true);
+    writePersistedExpandedStacks(expanded, fakeStorage);
+
+    const reloaded = readPersistedExpandedStacks(fakeStorage);
+    expect([...reloaded]).toEqual(["open:mod:mod.alpha"]);
+
+    const collapsed = toggleExpandedStackKey(reloaded, "open:mod:mod.alpha");
+    expect(collapsed.size).toBe(0);
+
+    // Malformed JSON falls back cleanly to an empty set.
+    fakeStorage.setItem("redline.reports.expandedStacks.v1", "{bad-json");
+    expect(readPersistedExpandedStacks(fakeStorage).size).toBe(0);
   });
 });
