@@ -4,21 +4,19 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cloud,
   CloudDownload,
   CloudUpload,
   KeyRound,
   LifeBuoy,
   LogIn,
   LogOut,
-  MessageSquareReply,
   Pencil,
   Plus,
   RefreshCw,
   Send,
   Shield,
-  Sparkles,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import type {
   CloudLoadout,
@@ -51,6 +49,7 @@ import {
   formatSyncTimestamp,
   getDisplayInitial,
 } from "./account-logic";
+import { AccountPerks, PERKS_INTRO } from "./account-perks";
 
 export interface ApplyLoadoutResult {
   appliedCount: number;
@@ -101,24 +100,6 @@ export interface AccountSheetProps {
   onOpenReport: (report: PlayerReportSummary) => void;
   onWithdrawReport: (reportId: string) => Promise<void>;
 }
-
-const SIGNED_OUT_PERKS = [
-  {
-    icon: Cloud,
-    title: "Sync favourites, mod loadouts & settings",
-    detail: "Carry your mod lists and preferences across PCs without ever uploading game files.",
-  },
-  {
-    icon: Pencil,
-    title: "Edit or withdraw your bug reports",
-    detail: "Update details or remove an open report anytime. Reports remain anonymous by default.",
-  },
-  {
-    icon: MessageSquareReply,
-    title: "Two-way support conversations",
-    detail: "See staff replies and respond directly inside Redline.",
-  },
-] as const;
 
 export function AccountSheet({
   open,
@@ -334,15 +315,13 @@ export function AccountSheet({
       <div className="flex flex-col gap-6 p-6">
         <div className="flex flex-col gap-1 pr-10">
           <h1 className="headline text-section leading-none text-text">Account</h1>
-          <p className="text-small text-second">
-            Optional Discord sign-in for cloud sync, editable reports, and support replies.
-          </p>
+          {!account ? <p className="text-small text-second">{PERKS_INTRO}</p> : null}
         </div>
 
         {authSuccessMessage ? (
           <div
             role="status"
-            className="flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2.5 text-small text-text"
+            className="flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-3 text-small text-text"
           >
             <Check className="size-4 shrink-0 text-green" aria-hidden="true" />
             <span>{authSuccessMessage}</span>
@@ -350,110 +329,80 @@ export function AccountSheet({
         ) : null}
 
         {!account ? (
-          <div className="flex max-w-[680px] flex-col gap-5">
-            <div className="flex flex-col gap-4 rounded-2xl border border-line bg-raised/40 p-5">
-              <div className="flex flex-col gap-1">
-                <h2 className="text-name font-semibold text-text">Sign in with Discord</h2>
-                <p className="text-small text-second">
-                  Redline works without an account. Sign in anytime to unlock these extras:
-                </p>
-              </div>
+          <div className="flex flex-col gap-4">
+            <AccountPerks />
 
-              <ul className="flex flex-col gap-3">
-                {SIGNED_OUT_PERKS.map((perk) => {
-                  const Icon = perk.icon;
-                  return (
-                    <li
-                      key={perk.title}
-                      className="flex items-start gap-3 rounded-xl border border-line bg-card/80 p-3.5"
-                    >
-                      <span
-                        className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-raised text-red"
-                        aria-hidden="true"
-                      >
-                        <Icon className="size-4" />
-                      </span>
-                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="text-body font-medium text-text">{perk.title}</span>
-                        <span className="text-small text-second">{perk.detail}</span>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <Button
-                  variant="primary"
-                  icon={LogIn}
-                  disabled={authBusy}
-                  onClick={() => void onStartDiscordLogin()}
-                >
-                  {authBusy ? "Connecting…" : "Sign in with Discord"}
-                </Button>
-                <button
-                  type="button"
-                  onClick={() => setShowCodeBox((prev) => !prev)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 text-small text-second transition-colors hover:text-text focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
-                >
-                  <KeyRound className="size-3.5" aria-hidden="true" />
-                  <span>Have a sign-in code?</span>
-                  {showCodeBox ? (
-                    <ChevronDown className="size-3.5" aria-hidden="true" />
-                  ) : (
-                    <ChevronRight className="size-3.5" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-
-              {waitingForBrowser ? (
-                <p role="status" className="text-small text-second">
-                  Waiting for Discord in your browser… if Redline doesn&apos;t pop back
-                  automatically, paste the code here.
-                </p>
-              ) : null}
-
-              {showCodeBox ? (
-                <form
-                  onSubmit={handleCodeSubmit}
-                  className="flex flex-col gap-3 border-t border-line pt-4"
-                >
-                  <Field label="Sign-in code" htmlFor="account-signin-code">
-                    <TextField
-                      id="account-signin-code"
-                      value={manualCode}
-                      onChange={(val) => {
-                        setManualCode(val);
-                        if (localAuthError) setLocalAuthError(null);
-                      }}
-                      placeholder="Paste code from browser"
-                      disabled={authBusy}
-                    />
-                  </Field>
-                  <div className="flex justify-end">
-                    <Button
-                      type="submit"
-                      variant="plain"
-                      disabled={authBusy || manualCode.trim().length === 0}
-                    >
-                      {authBusy ? "Signing in…" : "Complete sign-in"}
-                    </Button>
-                  </div>
-                </form>
-              ) : null}
-
-              {displayAuthError ? (
-                <p role="alert" className="text-small text-amber">
-                  {displayAuthError}
-                </p>
-              ) : null}
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Button
+                variant="primary"
+                icon={LogIn}
+                disabled={authBusy}
+                onClick={() => void onStartDiscordLogin()}
+              >
+                {authBusy ? "Connecting…" : "Sign in with Discord"}
+              </Button>
+              <button
+                type="button"
+                onClick={() => setShowCodeBox((prev) => !prev)}
+                className="inline-flex cursor-pointer items-center gap-2 text-small text-second transition-colors hover:text-text focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+              >
+                <KeyRound className="size-3.5" aria-hidden="true" />
+                <span>Have a sign-in code?</span>
+                {showCodeBox ? (
+                  <ChevronDown className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
+                )}
+              </button>
             </div>
+
+            {waitingForBrowser ? (
+              <p role="status" className="text-small text-second">
+                Waiting for Discord in your browser… if Redline doesn&apos;t pop back
+                automatically, paste the code here.
+              </p>
+            ) : null}
+
+            {showCodeBox ? (
+              <form
+                onSubmit={handleCodeSubmit}
+                className="flex flex-col gap-3 border-t border-line pt-4"
+              >
+                <Field label="Sign-in code" htmlFor="account-signin-code">
+                  <TextField
+                    id="account-signin-code"
+                    value={manualCode}
+                    onChange={(val) => {
+                      setManualCode(val);
+                      if (localAuthError) setLocalAuthError(null);
+                    }}
+                    placeholder="Paste code from browser"
+                    disabled={authBusy}
+                  />
+                </Field>
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    variant="plain"
+                    disabled={authBusy || manualCode.trim().length === 0}
+                  >
+                    {authBusy ? "Signing in…" : "Complete sign-in"}
+                  </Button>
+                </div>
+              </form>
+            ) : null}
+
+            {displayAuthError ? (
+              <p role="alert" className="text-small text-amber">
+                {displayAuthError}
+              </p>
+            ) : null}
           </div>
         ) : (
           <div className="flex max-w-[720px] flex-col gap-6">
             {/* Signed-in profile header card (CSP-clean monogram badge — no external avatar images) */}
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-raised/40 p-5">
-              <div className="flex min-w-0 items-center gap-3.5">
+              <div className="flex min-w-0 items-center gap-4">
                 <span
                   aria-hidden="true"
                   className="flex size-12 shrink-0 items-center justify-center rounded-full border border-red/40 bg-red/20 text-name font-bold text-text"
@@ -466,13 +415,13 @@ export function AccountSheet({
                       {account.displayName}
                     </span>
                     {account.roles.creator ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-line bg-card px-2.5 py-0.5 text-small text-text">
-                        <Sparkles className="size-3 text-red" aria-hidden="true" />
+                      <span className="inline-flex items-center gap-1 rounded-full border border-line bg-card px-2 py-0.5 text-small text-text">
+                        <Wrench className="size-3 text-second" aria-hidden="true" />
                         Creator
                       </span>
                     ) : null}
                     {account.roles.admin ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-line bg-card px-2.5 py-0.5 text-small text-text">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-line bg-card px-2 py-0.5 text-small text-text">
                         <Shield className="size-3 text-amber" aria-hidden="true" />
                         Admin
                       </span>
@@ -600,13 +549,13 @@ export function AccountSheet({
                       No saved loadouts yet. Enable the mods you want and save a loadout above.
                     </p>
                   ) : (
-                    <ul className="flex flex-col gap-2.5">
+                    <ul className="flex flex-col gap-3">
                       {loadouts.map((loadout) => (
                         <li
                           key={loadout.id}
                           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-card px-4 py-3"
                         >
-                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
                             <span className="truncate text-body font-medium text-text">
                               {loadout.name}
                             </span>
@@ -650,7 +599,7 @@ export function AccountSheet({
                       >
                         All support requests
                       </Button>
-                      <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
+                      <span className="rounded-full border border-line bg-raised px-2 py-0.5 text-small text-text">
                         {formatSupportStatusLabel(activeThread.ticket.status)}
                       </span>
                     </div>
@@ -681,7 +630,7 @@ export function AccountSheet({
                           return (
                             <div
                               key={msg.id}
-                              className={`flex flex-col gap-1.5 rounded-xl border p-4 ${
+                              className={`flex flex-col gap-2 rounded-xl border p-4 ${
                                 isAdmin
                                   ? "border-red/30 bg-red/5"
                                   : "border-line bg-card"
@@ -786,7 +735,7 @@ export function AccountSheet({
                         signed in will appear here so you can reply directly.
                       </div>
                     ) : (
-                      <ul className="flex flex-col gap-2.5">
+                      <ul className="flex flex-col gap-3">
                         {supportTickets.map((ticket) => (
                           <li key={ticket.id}>
                             <button
@@ -798,11 +747,11 @@ export function AccountSheet({
                                 <span className="min-w-0 flex-1 truncate text-body font-medium text-text">
                                   {ticket.subject}
                                 </span>
-                                <span className="shrink-0 rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
+                                <span className="shrink-0 rounded-full border border-line bg-raised px-2 py-0.5 text-small text-text">
                                   {formatSupportStatusLabel(ticket.status)}
                                 </span>
                               </div>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-small text-second">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-small text-second">
                                 <span>{formatSupportTopicLabel(ticket.topic)}</span>
                                 <span aria-hidden="true">·</span>
                                 <span className="numeral">
@@ -850,7 +799,7 @@ export function AccountSheet({
                     stay anonymous by default and can be edited or withdrawn while open.
                   </div>
                 ) : (
-                  <ul className="flex flex-col gap-2.5">
+                  <ul className="flex flex-col gap-3">
                     {playerReports.map((report) => (
                       <li
                         key={report.id}
@@ -882,7 +831,7 @@ export function AccountSheet({
                         </button>
 
                         {report.canEdit ? (
-                          <div className="flex shrink-0 items-center gap-1.5">
+                          <div className="flex shrink-0 items-center gap-2">
                             <Button
                               variant="plain"
                               icon={Pencil}

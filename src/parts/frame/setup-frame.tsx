@@ -41,7 +41,9 @@ export function SetupFrame({ glass = true, className, children }: SetupFrameProp
       {/* Same shape as the main frame's page panel: straight under the title bar, flush to the
           window's edges, bending only at the bottom-right corner. */}
       <div className="relative z-10 min-h-0 min-w-0">
-        <main className="flex h-full w-full flex-col items-center justify-center overflow-y-auto rounded-br-2xl bg-card p-6">
+        {/* Each page centres itself with my-auto; justify-center here would push the top of a page
+            taller than the window out of reach. */}
+        <main className="flex h-full w-full flex-col items-center overflow-y-auto rounded-br-2xl bg-card p-6">
           {children}
         </main>
       </div>

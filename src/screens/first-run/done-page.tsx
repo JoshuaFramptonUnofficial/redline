@@ -36,12 +36,12 @@ export function DonePage({
 
   return (
     <section className="my-auto flex w-full max-w-[600px] flex-col gap-5">
-      <header className="flex flex-col items-start gap-2.5">
+      <header className="flex flex-col items-start gap-3">
         <Wordmark size="hero" />
         <h1 className="headline text-section leading-none text-text">READY</h1>
       </header>
 
-      <dl className="flex flex-col gap-2.5 rounded-2xl border border-line bg-raised/40 px-5 py-4">
+      <dl className="flex flex-col gap-3 rounded-2xl border border-line bg-raised/40 px-5 py-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <dt className="text-small text-second">Game build</dt>
           <dd className="flex flex-wrap items-baseline gap-2">
@@ -52,26 +52,26 @@ export function DonePage({
           </dd>
         </div>
 
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-3">
           <dt className="text-small text-second">Crash reports</dt>
           <dd className="text-small text-text">{crashReports ? "On" : "Off"}</dd>
         </div>
 
         {game.updateWaiting ? (
-          <div className="flex items-center gap-2 border-t border-line pt-2.5 text-small text-text">
+          <div className="flex items-center gap-2 border-t border-line pt-3 text-small text-text">
             <TriangleAlert className="size-4 shrink-0 text-amber" aria-hidden="true" />
             <span>Steam update waiting</span>
           </div>
         ) : null}
 
         {game.source === "manual" ? (
-          <p className="border-t border-line pt-2.5 text-small text-second">
+          <p className="border-t border-line pt-3 text-small text-second">
             Start the game from its folder.
           </p>
         ) : null}
       </dl>
 
-      <div className="flex flex-col gap-2.5">
+      <div className="flex flex-col gap-3">
         <div className="flex items-baseline justify-between gap-2">
           <h2 className="headline text-label tracking-label text-second">
             Recommended mods to try
@@ -81,7 +81,7 @@ export function DonePage({
           ) : null}
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {recommended.map((item) => {
             const pictureUrl = resolvePictureUrl(item.screenshot ?? undefined);
             const interactive = item.modId !== null && Boolean(onOpenMod);
@@ -92,7 +92,7 @@ export function DonePage({
                     <img
                       src={pictureUrl}
                       alt=""
-                      className="h-full w-full object-cover transition-transform duration-(--time-state) group-hover:scale-[1.03]"
+                      className="h-full w-full object-cover"
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center px-3 text-center">
@@ -103,7 +103,7 @@ export function DonePage({
                   )}
                 </div>
                 <div className="flex flex-1 flex-col gap-1">
-                  <div className="flex items-start justify-between gap-1.5">
+                  <div className="flex items-start justify-between gap-2">
                     <span className="text-body font-medium leading-snug text-text">
                       {item.title}
                     </span>
@@ -130,7 +130,7 @@ export function DonePage({
                   type="button"
                   onClick={() => onOpenMod(targetModId)}
                   className={cn(
-                    "group flex flex-col gap-2.5 rounded-2xl border border-line bg-raised/40 p-3 text-left transition-colors duration-(--time-state)",
+                    "group flex flex-col gap-3 rounded-2xl border border-line bg-raised/40 p-3 text-left transition-colors duration-(--time-state)",
                     "hover:border-accent/60 hover:bg-raised/70",
                     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   )}
@@ -143,7 +143,7 @@ export function DonePage({
             return (
               <div
                 key={item.key}
-                className="flex flex-col gap-2.5 rounded-2xl border border-line bg-raised/40 p-3 text-left"
+                className="flex flex-col gap-3 rounded-2xl border border-line bg-raised/40 p-3 text-left"
               >
                 {cardContent}
               </div>

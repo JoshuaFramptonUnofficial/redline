@@ -1,4 +1,4 @@
-import { FlaskConical, Sparkles, Star, type LucideIcon } from "lucide-react";
+import { Clock, FlaskConical, Star, type LucideIcon } from "lucide-react";
 import { normalizeListingLabels } from "@/catalogue/labels";
 import type { ListingLabel } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
@@ -26,7 +26,7 @@ const LABEL_STYLES: Readonly<Record<ListingLabel, LabelStyle>> = {
     icon: Star,
     iconClass: "fill-current",
     compactClass:
-      "gap-1 border-featured-pill-border bg-featured-pill-bg px-1.5 py-0.5 text-[11px] text-featured-pill-text",
+      "gap-1 border-featured-pill-border bg-featured-pill-bg px-1.5 py-0.5 text-small text-featured-pill-text",
     defaultClass:
       "gap-1.5 border-featured-border bg-featured-bg px-2.5 py-1 text-small text-featured-text",
   },
@@ -35,16 +35,16 @@ const LABEL_STYLES: Readonly<Record<ListingLabel, LabelStyle>> = {
     hover: LABEL_PILL_HOVER.testing,
     icon: FlaskConical,
     compactClass:
-      "gap-1 border-testing-pill-border bg-testing-pill-bg px-1.5 py-0.5 text-[11px] text-testing-pill-text",
+      "gap-1 border-testing-pill-border bg-testing-pill-bg px-1.5 py-0.5 text-small text-testing-pill-text",
     defaultClass:
       "gap-1.5 border-testing-border bg-testing-bg px-2.5 py-1 text-small text-testing-text",
   },
   updated: {
     text: "Updated",
     hover: LABEL_PILL_HOVER.updated,
-    icon: Sparkles,
+    icon: Clock,
     compactClass:
-      "gap-1 border-updated-pill-border bg-updated-pill-bg px-1.5 py-0.5 text-[11px] text-updated-pill-text",
+      "gap-1 border-updated-pill-border bg-updated-pill-bg px-1.5 py-0.5 text-small text-updated-pill-text",
     defaultClass:
       "gap-1.5 border-updated-border bg-updated-bg px-2.5 py-1 text-small text-updated-text",
   },

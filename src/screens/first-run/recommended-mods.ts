@@ -20,7 +20,7 @@ const RECOMMENDED_SPECS: readonly RecommendedModSpec[] = [
   {
     key: "project-05-revive",
     fallbackTitle: "Project 05 Revive",
-    fallbackTagline: "2005-movie tripod overhaul, audio, and visuals.",
+    fallbackTagline: "The 2005 movie tripod, with its own sounds and effects",
     matches: (listing) =>
       listing.id === "legacy05.module3-active-26369083" ||
       listing.title.toLowerCase().includes("05 revive"),
@@ -28,7 +28,7 @@ const RECOMMENDED_SPECS: readonly RecommendedModSpec[] = [
   {
     key: "birds-eye-view",
     fallbackTitle: "Bird's Eye View",
-    fallbackTagline: "Enhance your modding experience with custom ReShade styles for each era.",
+    fallbackTagline: "ReShade looks for the invasion, like old VHS tape or an alien visor",
     matches: (listing) =>
       listing.id === "kybercrow.birds-eye-view" ||
       listing.title.toLowerCase().includes("bird's eye view"),
@@ -36,7 +36,7 @@ const RECOMMENDED_SPECS: readonly RecommendedModSpec[] = [
   {
     key: "jeffy",
     fallbackTitle: "Jeffy",
-    fallbackTagline: "Community favourite mod ready to try in-game.",
+    fallbackTagline: "A Jeff Wayne-inspired tripod with its own walk, sounds and heat rays",
     matches: (listing) =>
       listing.id.toLowerCase().includes("jeffy") ||
       listing.title.trim().toLowerCase() === "jeffy",

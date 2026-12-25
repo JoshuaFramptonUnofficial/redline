@@ -7,6 +7,7 @@ export { Field, type FieldProps } from "./field";
 export { HoverText, type HoverTextProps } from "./hover-text";
 export { IconButton, type IconButtonProps } from "./icon-button";
 export { Menu, type MenuItemOption, type MenuProps } from "./menu";
+export { PathText } from "./path-text";
 export { ProgressRing, type ProgressRingProps } from "./progress-ring";
 export {
   RadioGroup,

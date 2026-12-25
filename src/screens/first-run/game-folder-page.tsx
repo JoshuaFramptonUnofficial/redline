@@ -10,7 +10,7 @@ import type {
 import type { GameBuild } from "@/catalogue/types";
 import { cn } from "@/lib/utils";
 import { NoticeBar } from "@/parts/blocks";
-import { Button, Field, Select } from "@/parts/controls";
+import { Button, Field, PathText, Select } from "@/parts/controls";
 import { Wordmark } from "@/parts/frame";
 import {
   findKnownBuild,
@@ -247,14 +247,16 @@ export function GameFolderPage({
             </div>
             <div className="flex flex-col gap-1">
               <span className="text-small text-second">Game folder</span>
-              <span className="text-body break-all text-text">
-                {displayedFolder ?? layout.gameFolder}
+              <span className="text-body text-text">
+                <PathText path={displayedFolder ?? layout.gameFolder ?? ""} />
               </span>
             </div>
             {layout.prefix ? (
               <div className="flex flex-col gap-1">
                 <span className="text-small text-second">Wine prefix</span>
-                <span className="text-body break-all text-text">{layout.prefix}</span>
+                <span className="text-body text-text">
+                  <PathText path={layout.prefix} />
+                </span>
               </div>
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -280,11 +282,11 @@ export function GameFolderPage({
           <div className="flex items-start gap-2">
             <div
               className={cn(
-                "flex min-h-(--button-height) min-w-0 flex-1 items-center rounded-lg border border-line bg-raised px-3 py-1.5 text-body break-all",
+                "min-h-(--button-height) min-w-0 flex-1 rounded-lg border border-line bg-raised px-3 py-[7px] text-body",
                 displayedFolder ? "text-text" : "text-second",
               )}
             >
-              {displayedFolder ?? "No folder chosen"}
+              {displayedFolder ? <PathText path={displayedFolder} /> : "No folder chosen"}
             </div>
             <Button
               variant="plain"

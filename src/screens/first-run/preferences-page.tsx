@@ -92,7 +92,7 @@ export function PreferencesPage({
           <span className="text-small text-second">Optional</span>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {INTENT_OPTIONS.map((option) => {
             const Icon = option.icon;
             const selected = selectedIntent === option.id;
@@ -110,12 +110,12 @@ export function PreferencesPage({
                   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   "disabled:pointer-events-none disabled:opacity-50",
                   selected
-                    ? "border-accent bg-accent/10 text-text"
+                    ? "border-red bg-raised text-text"
                     : "border-line bg-raised/40 text-text hover:bg-raised/70",
                 )}
               >
                 <Icon
-                  className={cn("size-4 shrink-0", selected ? "text-accent" : "text-second")}
+                  className={cn("size-4 shrink-0", selected ? "text-text" : "text-second")}
                   aria-hidden="true"
                 />
                 <div className="flex flex-col gap-1">
