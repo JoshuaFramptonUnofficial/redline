@@ -116,9 +116,8 @@ export function NavStrip({
                 onClick={onAccount}
                 className={cn(
                   "relative inline-flex size-10 cursor-pointer items-center justify-center rounded-lg transition-[color,background-color,transform] duration-(--time-state) ease-(--ease-out) active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text",
-                  signedIn
-                    ? "bg-red/15 text-text hover:bg-red/25"
-                    : "text-second hover:bg-hover hover:text-text",
+                  "hover:bg-hover hover:text-text",
+                  signedIn ? "text-text" : "text-second",
                 )}
               >
                 {signedIn ? (
