@@ -1,7 +1,7 @@
 import { type ComponentProps, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { CreatorReport } from "@/bridge/creator";
+import { CreatorError, type CreatorReport } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
 import { ModPage, type ModPageProps } from "@/screens/mod-page";
 import { ConflictValues } from "./conflict-dialog";
@@ -9,7 +9,7 @@ import { EditBar } from "./edit-bar";
 import { creatorPageParts } from "./mod-page-parts";
 import { NewVersionForm, SentVersionCard } from "./new-version-panel";
 import { ReportControls, ReportReply } from "./report-tools";
-import { UnlockStepsView } from "./unlock-dialog";
+import { ClosedView } from "./closed-dialog";
 import type { CreatorTools } from "./use-creator-tools";
 import { modFacts } from "./your-mods";
 
@@ -119,34 +119,21 @@ describe("the bar", () => {
   });
 });
 
-describe("the unlock dialog", () => {
-  const view = (change: Partial<ComponentProps<typeof UnlockStepsView>>) =>
+describe("closed creator tools", () => {
+  const view = (code: string) =>
     renderToStaticMarkup(
-      createElement(UnlockStepsView, {
-        view: "code",
+      createElement(ClosedView, {
+        problem: new CreatorError(code, "Turn your VPN off."),
         busy: false,
-        error: null,
-        onCode: never,
-        onStartDiscord: never,
-        onDiscordCode: never,
-        onCheckAgain: none,
-        ...change,
+        onAgain: none,
       }),
     );
 
-  it("asks for a code, or for Discord without 2FA", () => {
-    expect(view({})).toContain("Code from your authenticator app");
-    expect(view({ view: "discord" })).toContain("Sign in with Discord again");
-    expect(view({ view: "discord" })).not.toContain("authenticator");
-  });
-
-  it("shows why a code did not work", () => {
-    expect(view({ error: "Too many wrong codes." })).toContain("Too many wrong codes.");
-  });
-
-  it("sends to the portal for the terms and when switched off", () => {
-    expect(view({ view: "terms" })).toContain("Open Creator Portal");
-    expect(view({ view: "off" })).toContain("switched off");
+  it("say why, and send to the portal", () => {
+    expect(view("TERMS_REQUIRED")).toContain("Accept the creator terms");
+    expect(view("CREATOR_TOOLS_OFF")).toContain("switched off");
+    expect(view("VPN_BLOCKED")).toContain("Turn your VPN off.");
+    expect(view("VPN_BLOCKED")).toContain("Open Creator Portal");
   });
 });
 

@@ -6,7 +6,7 @@ import {
   CreatorError,
 } from "@/bridge/creator";
 import type { BugReport } from "@/bridge/types";
-import { ownsListing, unlockView, viewAfterError } from "./creator-access";
+import { closedReason, ownsListing } from "./creator-access";
 import {
   EMPTY_VERSION,
   canTakeBack,
@@ -48,7 +48,7 @@ describe("whose mod it is", () => {
     expect(ownsListing(status(null), new Set(["a"]), mine)).toBe(false);
   });
 
-  it("goes by the names before unlocking", () => {
+  it("goes by the names before the tools are open", () => {
     expect([mine, shared, theirs].map((item) => ownsListing(status({}), null, item))).toEqual([
       true,
       true,
@@ -66,27 +66,13 @@ describe("whose mod it is", () => {
   });
 });
 
-describe("which way to unlock", () => {
-  it("follows what the server says about the creator", () => {
-    expect(unlockView(null)).toBe("refused");
-    expect(unlockView(status(null))).toBe("refused");
-    expect(unlockView(status({}))).toBe("code");
-    expect(unlockView(status({ hasTwoFactor: false }))).toBe("discord");
-    expect(unlockView(status({ termsAccepted: false }))).toBe("terms");
-    expect(unlockView({ ...status({}), enabled: false })).toBe("off");
-  });
-
-  it("moves on when an answer says so, and stays for a wrong code or a lockout", () => {
-    const after = (code: string) => viewAfterError(new CreatorError(code, "x"));
-    expect(after("CREATOR_TOOLS_OFF")).toBe("off");
-    expect(after("TERMS_REQUIRED")).toBe("terms");
-    expect(after("CODE_REQUIRED")).toBe("code");
-    expect(after("CODE_NOT_SET_UP")).toBe("discord");
-    expect(after("NOT_A_CREATOR")).toBe("refused");
-    expect(after("INVALID_CODE")).toBeNull();
-    expect(after("MFA_LOCKED")).toBeNull();
-    expect(after("WRONG_DISCORD_ACCOUNT")).toBeNull();
-  });
+it("tells apart what the creator can do about closed tools", () => {
+  const why = (code: string) => closedReason(new CreatorError(code, "x"));
+  expect(why("CREATOR_TOOLS_OFF")).toBe("off");
+  expect(why("TERMS_REQUIRED")).toBe("terms");
+  expect(why("NOT_A_CREATOR")).toBe("refused");
+  expect(why("SIGNIN_REQUIRED")).toBe("refused");
+  expect(why("VPN_BLOCKED")).toBe("other");
 });
 
 function submission(change: Partial<CreatorSubmission> = {}): CreatorSubmission {

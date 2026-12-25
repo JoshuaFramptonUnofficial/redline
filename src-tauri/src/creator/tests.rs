@@ -27,9 +27,7 @@ use super::session::CreatorRuntime;
 use super::types::*;
 use crate::account;
 use crate::account::PlayerAccount;
-use crate::account::SignInRuntime;
 use crate::account::StoredPlayerSession;
-use crate::account::WaitingFor;
 use crate::catalogue::fetch::ApiHostPolicy;
 
 const PLAYER_TOKEN: &str = "rlp_the-player-token-that-opens-nothing-here";
@@ -67,7 +65,6 @@ impl Seen {
 struct World {
     server: CreatorServer,
     runtime: Arc<CreatorRuntime>,
-    sign_in: SignInRuntime,
     seen: Arc<Mutex<Vec<Seen>>>,
     locked: Arc<AtomicUsize>,
     dir: PathBuf,
@@ -172,7 +169,6 @@ fn world(answer: impl Fn(&Seen) -> (u16, Value) + Send + 'static) -> World {
             config_dir: dir.clone(),
         },
         runtime,
-        sign_in: SignInRuntime::default(),
         seen,
         locked,
         dir,
@@ -189,12 +185,7 @@ impl World {
     }
 
     fn unlock(&self) {
-        run(session::unlock_with_code(
-            &self.server,
-            &self.runtime,
-            "123456",
-        ))
-        .unwrap();
+        run(session::open(&self.server, &self.runtime)).unwrap();
         self.seen.lock().unwrap().clear();
     }
 
@@ -242,10 +233,10 @@ fn a_mod(title: &str) -> Value {
     })
 }
 
-/// Answers the unlock, and everything else with `answer`.
+/// Answers the opening, and everything else with `answer`.
 fn unlocked(answer: impl Fn(&Seen) -> (u16, Value) + Send + 'static) -> World {
     let world = world(move |seen| match seen.route().as_str() {
-        "POST unlock/code" => (200, session_answer(TOKEN)),
+        "POST session" => (200, session_answer(TOKEN)),
         _ => answer(seen),
     });
     world.unlock();
@@ -279,7 +270,9 @@ fn status_uses_the_player_token_and_says_whether_the_tools_are_open() {
     let status = run(session::status(&world.server, &world.runtime)).unwrap();
     assert!(status.unlocked.is_none());
     assert_eq!(world.last().token(), PLAYER_TOKEN);
-    world.unlock();
+    run(session::open(&world.server, &world.runtime)).unwrap();
+    assert_eq!(world.last().route(), "POST session");
+    assert_eq!(world.last().token(), PLAYER_TOKEN);
     let status = run(session::status(&world.server, &world.runtime)).unwrap();
     assert_eq!(status.unlocked.unwrap().creator.display_name, "Maker");
 }
@@ -293,42 +286,16 @@ fn switching_the_tools_off_locks_them() {
 }
 
 #[test]
-fn a_code_that_is_not_six_digits_is_never_sent() {
-    let world = world(|_| (200, session_answer(TOKEN)));
-    for code in ["", "12345", "1234567", "12a456", "１２３４５６"] {
-        let result = run(session::unlock_with_code(
-            &world.server,
-            &world.runtime,
-            code,
-        ));
-        assert!(result.unwrap_err().is("INVALID_CODE"), "{code}");
-    }
-    assert!(world.routes().is_empty());
-    run(session::unlock_with_code(
-        &world.server,
-        &world.runtime,
-        " 123 456 ",
-    ))
-    .unwrap();
-    assert_eq!(world.last().json(), json!({ "code": "123456" }));
-}
-
-#[test]
-fn a_refused_unlock_keeps_the_servers_code_and_opens_nothing() {
+fn a_refusal_keeps_the_servers_code_and_opens_nothing() {
     for (status, code) in [
-        (400, "INVALID_CODE"),
-        (429, "MFA_LOCKED"),
+        (429, "RATE_LIMITED"),
+        (403, "VPN_BLOCKED"),
         (403, "TERMS_REQUIRED"),
-        (403, "CODE_NOT_SET_UP"),
         (403, "NOT_A_CREATOR"),
         (503, "CREATOR_TOOLS_OFF"),
     ] {
         let world = world(move |_| (status, error(code)));
-        let failed = run(session::unlock_with_code(
-            &world.server,
-            &world.runtime,
-            "123456",
-        ));
+        let failed = run(session::open(&world.server, &world.runtime));
         let failed = failed.unwrap_err();
         assert_eq!(
             (failed.code.as_str(), failed.message),
@@ -348,18 +315,14 @@ fn a_session_token_of_another_kind_is_refused() {
         "rls_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nX: y",
     ] {
         let world = world(move |_| (200, session_answer(token)));
-        let failed = run(session::unlock_with_code(
-            &world.server,
-            &world.runtime,
-            "123456",
-        ));
+        let failed = run(session::open(&world.server, &world.runtime));
         assert!(failed.unwrap_err().is(api::UNEXPECTED));
         assert!(world.runtime.unlocked().is_none());
     }
 }
 
 #[test]
-fn an_unlock_that_answers_after_signing_out_opens_nothing() {
+fn an_answer_that_comes_after_signing_out_opens_nothing() {
     let dir = Arc::new(Mutex::new(PathBuf::new()));
     let signed_out = Arc::clone(&dir);
     let world = world(move |_| {
@@ -367,93 +330,9 @@ fn an_unlock_that_answers_after_signing_out_opens_nothing() {
         (200, session_answer(TOKEN))
     });
     *dir.lock().unwrap() = world.dir.clone();
-    let failed = run(session::unlock_with_code(
-        &world.server,
-        &world.runtime,
-        "123456",
-    ));
+    let failed = run(session::open(&world.server, &world.runtime));
     assert!(failed.unwrap_err().is(api::SIGNIN_REQUIRED));
     assert!(world.runtime.unlocked().is_none());
-}
-
-fn discord_world() -> World {
-    world(|seen| match seen.route().as_str() {
-        "POST unlock/discord/start" => (
-            200,
-            json!({ "authorizeUrl": "https://discord.com/oauth2/authorize?client_id=1&state=s", "expiresAt": "x" }),
-        ),
-        "POST unlock/discord/finish" => match seen.json()["code"].as_str() {
-            Some("good-code") => (200, session_answer(TOKEN)),
-            _ => (400, error("INVALID_CODE")),
-        },
-        _ => (404, error("NOT_FOUND")),
-    })
-}
-
-#[test]
-fn unlocking_with_discord_sends_the_hash_first_and_the_secret_last() {
-    let world = discord_world();
-    let address = run(session::start_discord_unlock(&world.server, &world.sign_in)).unwrap();
-    assert!(address.starts_with("https://discord.com/"));
-    let hash = world.last().json()["secretHash"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let finish = |code: &'static str| {
-        run(session::finish_discord_unlock(
-            &world.server,
-            &world.runtime,
-            &world.sign_in,
-            code,
-        ))
-    };
-    assert!(finish("wrong-code").unwrap_err().is("INVALID_CODE"));
-    assert_eq!(world.sign_in.waiting_for(), Some(WaitingFor::CreatorUnlock));
-    finish("good-code").unwrap();
-    let secret = world.last().json()["secret"].as_str().unwrap().to_string();
-    assert_eq!(account::secret_hash(&secret), hash);
-    assert_eq!(world.sign_in.waiting_for(), None);
-    assert!(world.runtime.unlocked().is_some());
-}
-
-#[test]
-fn an_address_that_is_not_discord_is_never_opened() {
-    let world = world(|_| {
-        (
-            200,
-            json!({ "authorizeUrl": "https://discord.com.evil.example/x", "expiresAt": "x" }),
-        )
-    });
-    assert!(run(session::start_discord_unlock(&world.server, &world.sign_in)).is_err());
-    assert_eq!(world.sign_in.waiting_for(), None);
-}
-
-#[test]
-fn a_code_never_finishes_what_it_was_not_started_for() {
-    let world = discord_world();
-    // A sign-in waits: its code does not unlock anything.
-    world.sign_in.begin(WaitingFor::SignIn).unwrap();
-    let failed = run(session::finish_discord_unlock(
-        &world.server,
-        &world.runtime,
-        &world.sign_in,
-        "good-code",
-    ));
-    assert!(failed.unwrap_err().is(api::BAD_INPUT));
-    assert!(world.runtime.unlocked().is_none());
-
-    // An unlock waits: its code does not sign anybody in.
-    world.sign_in.begin(WaitingFor::CreatorUnlock).unwrap();
-    let failed = run(account::complete_login(
-        &world.sign_in,
-        &world.dir,
-        &world.server.api_base,
-        ApiHostPolicy::LoopbackOnly,
-        "good-code",
-    ));
-    assert!(failed.is_err());
-    assert!(world.routes().is_empty());
 }
 
 #[test]
@@ -1194,7 +1073,7 @@ fn an_upload_pauses_goes_on_and_can_be_cancelled() {
 }
 
 #[test]
-fn a_session_that_ends_halfway_keeps_the_upload_for_after_the_unlock() {
+fn a_session_that_ends_halfway_keeps_the_upload_for_after_the_next_opening() {
     let world = upload_world(|seen, count| {
         (seen.method == "PUT" && count == 2).then(|| (401, error("CREATOR_LOCKED")))
     });

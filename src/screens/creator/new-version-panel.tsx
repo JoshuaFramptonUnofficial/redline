@@ -27,7 +27,7 @@ import {
   versionProblem,
 } from "./new-version-logic";
 import type { NewVersionState, UploadPhase } from "./use-new-version";
-import { openPortal } from "./unlock-dialog";
+import { openPortal } from "./closed-dialog";
 
 /** Above the version history, for the mod's creator only. */
 export function NewVersion({

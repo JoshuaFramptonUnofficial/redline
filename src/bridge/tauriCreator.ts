@@ -38,15 +38,7 @@ function subscribe<T>(event: string, listener: (payload: T) => void): () => void
 
 export const tauriCreator: CreatorBridge = {
   status: () => call<CreatorStatus>("creator_status"),
-  unlockWithCode: (code) => call<UnlockedSession>("creator_unlock_with_code", { code }),
-  startDiscordUnlock: () => call<void>("creator_start_discord_unlock"),
-  finishDiscordUnlock: (code) => call<UnlockedSession>("creator_finish_discord_unlock", { code }),
-  cancelDiscordUnlock: () => call<void>("creator_cancel_discord_unlock"),
-  onUnlockCode: (listener) =>
-    subscribe<unknown>("redline://creator-unlock-code", (code) => {
-      if (typeof code === "string") listener(code);
-    }),
-  lock: () => call<void>("creator_lock"),
+  open: () => call<UnlockedSession>("creator_open"),
   onLocked: (listener) => subscribe<unknown>("redline://creator-locked", () => listener()),
 
   listMods: () => call<CreatorModSummary[]>("creator_list_mods"),

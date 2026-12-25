@@ -1,6 +1,6 @@
 import { Confirm } from "@/parts/controls";
 import { ModEditConflict } from "./mod-editor";
-import { UnlockDialog } from "./unlock-dialog";
+import { ClosedDialog } from "./closed-dialog";
 import type { CreatorTools } from "./use-creator-tools";
 
 /** The pop-ups of creator tools. They belong to no single page. */
@@ -23,7 +23,7 @@ export function CreatorDialogs({ tools }: { tools: CreatorTools }) {
             ? "The new version was not sent. Its file and text are lost when you leave."
             : "Your changes were not saved. They are lost when you leave."}
       </Confirm>
-      <UnlockDialog access={access} />
+      <ClosedDialog access={access} />
     </>
   );
 }

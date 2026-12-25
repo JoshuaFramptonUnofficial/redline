@@ -2161,7 +2161,7 @@ async fn account_start_discord_login(
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     let started = account::start_discord_login(&sign_in, &api_base, policy).await?;
     account::open_authorize_url_in_browser(&started.authorize_url).inspect_err(|_| {
-        sign_in.cancel(account::WaitingFor::SignIn);
+        sign_in.cancel();
     })?;
     if let Ok(dir) = state_dir(&app) {
         logging::log_event(&dir, "account_login_start", &[("outcome", "ok")]);
@@ -2172,7 +2172,7 @@ async fn account_start_discord_login(
 /// Stops waiting for a started sign-in: a code or link that comes later does nothing.
 #[tauri::command]
 fn account_cancel_login(sign_in: tauri::State<'_, account::SignInRuntime>) {
-    sign_in.cancel(account::WaitingFor::SignIn);
+    sign_in.cancel();
 }
 
 /// Exchanges a one-time sign-in code for a persistent player session stored in `player-session.json`.
@@ -2201,12 +2201,10 @@ async fn account_complete_login(
 #[tauri::command]
 async fn account_logout(
     app: tauri::AppHandle,
-    sign_in: tauri::State<'_, account::SignInRuntime>,
     creator: tauri::State<'_, creator::CreatorRuntime>,
 ) -> Result<(), String> {
     let dir = state_dir(&app)?;
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    sign_in.cancel(account::WaitingFor::CreatorUnlock);
     creator::files::forget_here(&creator);
     if let Ok(server) = creator::commands::server(&app) {
         creator::session::lock(&server, &creator).await;
@@ -3374,11 +3372,7 @@ pub fn run() {
         account_get_support_thread,
         account_reply_support,
         creator::commands::creator_status,
-        creator::commands::creator_unlock_with_code,
-        creator::commands::creator_start_discord_unlock,
-        creator::commands::creator_finish_discord_unlock,
-        creator::commands::creator_cancel_discord_unlock,
-        creator::commands::creator_lock,
+        creator::commands::creator_open,
         creator::commands::creator_list_mods,
         creator::commands::creator_open_mod,
         creator::commands::creator_save_mod,
@@ -3501,11 +3495,7 @@ pub fn run() {
         account_get_support_thread,
         account_reply_support,
         creator::commands::creator_status,
-        creator::commands::creator_unlock_with_code,
-        creator::commands::creator_start_discord_unlock,
-        creator::commands::creator_finish_discord_unlock,
-        creator::commands::creator_cancel_discord_unlock,
-        creator::commands::creator_lock,
+        creator::commands::creator_open,
         creator::commands::creator_list_mods,
         creator::commands::creator_open_mod,
         creator::commands::creator_save_mod,

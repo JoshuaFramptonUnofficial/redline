@@ -48,6 +48,94 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
+/// Encrypts `bytes` so that only this Windows account on this PC can read them. `None` when
+/// Windows refuses.
+#[cfg(windows)]
+pub fn protect(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::ptr::null;
+    use windows_sys::Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN;
+    use windows_sys::Win32::Security::Cryptography::CryptProtectData;
+    dpapi(bytes, |input, output| {
+        // SAFETY: both blobs are valid for the call and every optional pointer may be null.
+        unsafe {
+            CryptProtectData(
+                input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                output,
+            )
+        }
+    })
+}
+
+/// Reads what [`protect`] made. `None` for anything else, or from another account or PC.
+#[cfg(windows)]
+pub fn unprotect(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::ptr::null;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN;
+    use windows_sys::Win32::Security::Cryptography::CryptUnprotectData;
+    dpapi(bytes, |input, output| {
+        // SAFETY: as in `protect`.
+        unsafe {
+            CryptUnprotectData(
+                input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                output,
+            )
+        }
+    })
+}
+
+#[cfg(windows)]
+fn dpapi(
+    bytes: &[u8],
+    call: impl FnOnce(
+        *const windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+        *mut windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+    ) -> i32,
+) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB;
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len()).ok()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    if call(&input, &mut output) == 0 || output.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: on success Windows filled `output` with `cbData` readable bytes, which are ours to
+    // free with LocalFree once.
+    unsafe {
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Some(result)
+    }
+}
+
+/// There is nothing like it here that works on every desktop.
+#[cfg(not(windows))]
+pub fn protect(_bytes: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(_bytes: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
 /// The player's home folder from `HOME`; only an absolute, non-empty value counts.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn home_dir() -> Option<PathBuf> {

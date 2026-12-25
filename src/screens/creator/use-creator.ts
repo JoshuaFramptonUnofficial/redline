@@ -1,11 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "@/bridge";
-import {
-  type CreatorStatus,
-  type UnlockedSession,
-  CreatorError,
-  toCreatorError,
-} from "@/bridge/creator";
+import { type CreatorStatus, CreatorError, toCreatorError } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
 import { ownsListing } from "./creator-access";
 
@@ -15,56 +10,83 @@ export interface CreatorAccess {
   unlocked: boolean;
   trusted: boolean;
   owns: (listing: Pick<CatalogueListing, "id" | "creator" | "coOwners">) => boolean;
-  /** Opens the dialog when the tools are locked. Answers whether they are open now. */
-  unlock: () => Promise<boolean>;
+  /** Why the tools did not open the last time, or null. */
+  problem: CreatorError | null;
+  /** Opens the tools, and shows why when they do not. Answers whether they are open now. */
+  open: () => Promise<boolean>;
   /**
-   * Does something that needs the tools open. When the session has ended the dialog comes back,
-   * and after unlocking the same thing is done; nothing typed is lost meanwhile.
+   * Does something that needs the tools open. When the session has ended it is opened again and
+   * the same thing is done; nothing typed is lost meanwhile.
    */
   run: <T>(task: () => Promise<T>) => Promise<T>;
-  lock: () => void;
   dialogOpen: boolean;
-  /** The dialog reports how it ended: the open session, or null when it was closed. */
-  finishUnlock: (session: UnlockedSession | null) => void;
-  /** Asks the server again, and answers what it said. */
-  refresh: () => Promise<CreatorStatus | null>;
+  closeDialog: () => void;
 }
 
-/** Whether creator tools are open, and opening them. `accountId` is a signed-in creator, or null. */
+/**
+ * Creator tools open by themselves for a signed-in creator, and again when their session ends.
+ * `accountId` is a signed-in creator, or null.
+ */
 export function useCreator(accountId: string | null): CreatorAccess {
   const [status, setStatus] = useState<CreatorStatus | null>(null);
   const [ownIds, setOwnIds] = useState<ReadonlySet<string> | null>(null);
+  const [problem, setProblem] = useState<CreatorError | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const waiting = useRef<((unlocked: boolean) => void)[]>([]);
+  const opening = useRef<Promise<CreatorError | null> | null>(null);
   const accountRef = useRef(accountId);
   accountRef.current = accountId;
   const unlockedRef = useRef(false);
   const unlocked = Boolean(status?.unlocked);
   unlockedRef.current = unlocked;
 
-  const refresh = useCallback(async () => {
+  /** One opening at a time, whoever asks. Answers what went wrong, or null. */
+  const openOnce = useCallback((): Promise<CreatorError | null> => {
+    if (unlockedRef.current) return Promise.resolve(null);
+    if (opening.current) return opening.current;
     const asked = accountRef.current;
-    if (!asked) return null;
-    const found = await bridge.creator.status().catch(() => null);
-    if (accountRef.current !== asked) return null;
-    if (found) setStatus(found);
-    return found;
-  }, []);
-
-  const finishUnlock = useCallback((session: UnlockedSession | null) => {
-    const open = session !== null;
-    unlockedRef.current = open;
-    if (session) setStatus((prev) => (prev ? { ...prev, unlocked: session } : prev));
-    setDialogOpen(false);
-    for (const resolve of waiting.current.splice(0)) resolve(open);
+    const attempt = bridge.creator.open().then(
+      (session) => {
+        if (accountRef.current !== asked) {
+          return new CreatorError("SIGNIN_REQUIRED", "Sign in with Discord first.");
+        }
+        unlockedRef.current = true;
+        setProblem(null);
+        setDialogOpen(false);
+        setStatus((prev) => (prev ? { ...prev, unlocked: session } : prev));
+        return null;
+      },
+      (cause: unknown) => {
+        const failed = toCreatorError(cause);
+        if (accountRef.current === asked) setProblem(failed);
+        return failed;
+      },
+    );
+    opening.current = attempt;
+    void attempt.finally(() => {
+      if (opening.current === attempt) opening.current = null;
+    });
+    return attempt;
   }, []);
 
   useEffect(() => {
     setStatus(null);
     setOwnIds(null);
-    finishUnlock(null);
-    if (accountId) void refresh();
-  }, [accountId, refresh, finishUnlock]);
+    setProblem(null);
+    setDialogOpen(false);
+    opening.current = null;
+    if (!accountId) return;
+    void bridge.creator
+      .status()
+      .then((found) => {
+        if (accountRef.current === accountId) setStatus(found);
+      })
+      .catch(() => {});
+  }, [accountId]);
+
+  const isCreator = Boolean(status?.creator);
+  useEffect(() => {
+    if (isCreator && !unlocked && !problem) void openOnce();
+  }, [isCreator, unlocked, problem, openOnce]);
 
   useEffect(
     () =>
@@ -89,18 +111,18 @@ export function useCreator(accountId: string | null): CreatorAccess {
     };
   }, [unlocked]);
 
-  const unlock = useCallback((): Promise<boolean> => {
-    if (unlockedRef.current) return Promise.resolve(true);
-    if (!accountRef.current) return Promise.resolve(false);
-    setDialogOpen(true);
-    return new Promise((resolve) => waiting.current.push(resolve));
-  }, []);
+  const open = useCallback(async (): Promise<boolean> => {
+    if (!accountRef.current) return false;
+    const failed = await openOnce();
+    if (failed) setDialogOpen(true);
+    return failed === null;
+  }, [openOnce]);
 
   const run = useCallback(
     async <T,>(task: () => Promise<T>): Promise<T> => {
-      const locked = () =>
-        new CreatorError("CREATOR_LOCKED", "Creator tools are locked. Unlock them to go on.");
-      if (!(await unlock())) throw locked();
+      if (!(await open())) {
+        throw new CreatorError("CREATOR_LOCKED", "Creator tools are closed right now. Try again.");
+      }
       try {
         return await task();
       } catch (cause) {
@@ -108,16 +130,14 @@ export function useCreator(accountId: string | null): CreatorAccess {
         if (error.code !== "CREATOR_LOCKED") throw error;
         // The event that says so may still be on its way.
         unlockedRef.current = false;
-        if (!(await unlock())) throw error;
+        if (!(await open())) throw error;
         return task();
       }
     },
-    [unlock],
+    [open],
   );
 
-  const lock = useCallback(() => {
-    void bridge.creator.lock().catch(() => {});
-  }, []);
+  const closeDialog = useCallback(() => setDialogOpen(false), []);
 
   const owns = useCallback(
     (listing: Pick<CatalogueListing, "id" | "creator" | "coOwners">) =>
@@ -127,18 +147,7 @@ export function useCreator(accountId: string | null): CreatorAccess {
 
   const trusted = (status?.unlocked?.creator ?? status?.creator)?.trusted === true;
   return useMemo(
-    () => ({
-      status,
-      unlocked,
-      trusted,
-      owns,
-      unlock,
-      run,
-      lock,
-      dialogOpen,
-      finishUnlock,
-      refresh,
-    }),
-    [status, unlocked, trusted, owns, unlock, run, lock, dialogOpen, finishUnlock, refresh],
+    () => ({ status, unlocked, trusted, owns, problem, open, run, dialogOpen, closeDialog }),
+    [status, unlocked, trusted, owns, problem, open, run, dialogOpen, closeDialog],
   );
 }

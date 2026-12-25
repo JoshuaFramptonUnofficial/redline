@@ -1,4 +1,4 @@
-//! Whether creator tools are unlocked, and unlocking them.
+//! Whether creator tools are open, and opening them. The Discord sign-in is all it takes.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -6,7 +6,6 @@ use std::sync::MutexGuard;
 
 use reqwest::Method;
 use serde::Deserialize;
-use serde::Serialize;
 
 use super::api::Body;
 use super::api::CreatorError;
@@ -18,11 +17,7 @@ use super::types::CreatorPerson;
 use super::types::CreatorStatus;
 use super::types::Done;
 use super::types::UnlockedSession;
-use crate::account::SignInRuntime;
-use crate::account::WaitingFor;
 use crate::account::load_bearer_token;
-use crate::account::secret_hash;
-use crate::account::validate_authorize_url;
 
 const TOKEN_PREFIX: &str = "rls_";
 
@@ -101,7 +96,7 @@ impl CreatorRuntime {
     }
 
     /// Forgets the session only while it is still the one `token` belongs to: a late answer to
-    /// an old request must not end a new unlock.
+    /// an old request must not end a new session.
     pub(super) fn lock_if(&self, token: &SessionToken) {
         let ended = {
             let mut session = self.session();
@@ -123,7 +118,7 @@ impl CreatorRuntime {
     }
 }
 
-/// What the server answers to an unlock. Read here and split at once; it is never kept or passed on.
+/// What the server answers when the tools open. Read here and split at once; it is never kept or passed on.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionAnswer {
@@ -185,95 +180,14 @@ pub async fn status(
     }
 }
 
-/// `POST unlock/code`: a creator with 2FA types the code their app shows.
-pub async fn unlock_with_code(
+/// `POST session`: opens the tools for the creator who is signed in.
+pub async fn open(
     server: &CreatorServer,
     runtime: &CreatorRuntime,
-    code: &str,
 ) -> Result<UnlockedSession, CreatorError> {
-    #[derive(Serialize)]
-    struct CodeBody<'a> {
-        code: &'a str,
-    }
-    let code = check_code(code)?;
     let answer = server
-        .as_player(
-            Method::POST,
-            "unlock/code",
-            Body::json(&CodeBody { code: &code })?,
-        )
+        .as_player(Method::POST, "session", Body::Empty)
         .await?;
-    keep_session(server, runtime, answer)
-}
-
-/// `POST unlock/discord/start`: returns the checked address for the browser, which stays in Rust.
-pub async fn start_discord_unlock(
-    server: &CreatorServer,
-    sign_in: &SignInRuntime,
-) -> Result<String, CreatorError> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StartBody {
-        secret_hash: String,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StartAnswer {
-        authorize_url: String,
-    }
-    let secret = sign_in
-        .begin(WaitingFor::CreatorUnlock)
-        .map_err(CreatorError::bad_input)?;
-    let started = async {
-        let body = Body::json(&StartBody {
-            secret_hash: secret_hash(&secret),
-        })?;
-        let answer: StartAnswer = server
-            .as_player(Method::POST, "unlock/discord/start", body)
-            .await?;
-        validate_authorize_url(&answer.authorize_url, server.policy)
-            .map_err(CreatorError::bad_input)
-    }
-    .await;
-    if started.is_err() {
-        sign_in.end(&secret);
-    }
-    started
-}
-
-/// `POST unlock/discord/finish`. A refused code leaves the unlock waiting, as with the sign-in.
-pub async fn finish_discord_unlock(
-    server: &CreatorServer,
-    runtime: &CreatorRuntime,
-    sign_in: &SignInRuntime,
-    code: &str,
-) -> Result<UnlockedSession, CreatorError> {
-    #[derive(Serialize)]
-    struct FinishBody<'a> {
-        code: &'a str,
-        secret: &'a str,
-    }
-    let code = code.trim();
-    let well_formed = (8..=200).contains(&code.len())
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !well_formed {
-        return Err(CreatorError::bad_input(
-            "Paste the full code shown in your browser.",
-        ));
-    }
-    let secret = sign_in
-        .secret(WaitingFor::CreatorUnlock)
-        .map_err(CreatorError::bad_input)?;
-    let body = Body::json(&FinishBody {
-        code,
-        secret: &secret,
-    })?;
-    let answer = server
-        .as_player(Method::POST, "unlock/discord/finish", body)
-        .await?;
-    sign_in.end(&secret);
     keep_session(server, runtime, answer)
 }
 

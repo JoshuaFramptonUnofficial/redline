@@ -1095,7 +1095,7 @@ export interface Bridge {
   readonly metrics: MetricsBridge;
   /** Optional Discord player account, cloud sync, report editing, and support conversations. */
   readonly account: AccountBridge;
-  /** Creator tools: a creator edits their own mods, after unlocking them. */
+  /** Creator tools: a creator edits their own mods. */
   readonly creator: CreatorBridge;
   /** Persisted favourited listing IDs. */
   readonly favourites: FavouritesBridge;

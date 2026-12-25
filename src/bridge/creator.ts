@@ -27,7 +27,7 @@ export interface CreatorStatus {
   enabled: boolean;
   /** Null for somebody who is not a creator, or not signed in. */
   creator: CreatorProfile | null;
-  /** Null while the tools are locked. */
+  /** Null while the tools are not open. */
   unlocked: UnlockedSession | null;
 }
 
@@ -289,15 +289,8 @@ export function toCreatorError(cause: unknown): CreatorError {
 /** Every call that fails throws a `CreatorError`. */
 export interface CreatorBridge {
   status(): Promise<CreatorStatus>;
-  unlockWithCode(code: string): Promise<UnlockedSession>;
-  /** Opens Discord in the browser, for a creator without 2FA. */
-  startDiscordUnlock(): Promise<void>;
-  /** Finishes the unlock this window started; without one it is refused. */
-  finishDiscordUnlock(code: string): Promise<UnlockedSession>;
-  cancelDiscordUnlock(): Promise<void>;
-  /** Calls `listener` with the code from the browser's link, only while an unlock is waiting. */
-  onUnlockCode(listener: (code: string) => void): () => void;
-  lock(): Promise<void>;
+  /** Opens the tools. The Discord sign-in is all it takes. */
+  open(): Promise<UnlockedSession>;
   /** Calls `listener` once each time the open session ends, whatever ended it. */
   onLocked(listener: () => void): () => void;
 

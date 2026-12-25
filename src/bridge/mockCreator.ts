@@ -19,7 +19,6 @@ export interface MockCreatorOptions {
   /** Whose mods these are: null for a player who is no creator, "first" for the first mod's maker. */
   displayName: string | null;
   trusted?: boolean;
-  /** False: unlocking goes through Discord. */
   twoFactor?: boolean;
   /** The Admin off switch. */
   off?: boolean;
@@ -39,9 +38,6 @@ export interface MockCreatorOptions {
 
 /** The code that always works in the stand-in; any other six digits are refused. */
 export const MOCK_CODE = "123456";
-/** What the stand-in's "browser" sends back after Sign in with Discord again. */
-export const MOCK_UNLOCK_CODE = "mock-unlock-code";
-const MAX_WRONG_CODES = 5;
 const HOLD_MS = 15 * 60_000;
 const FILE_BYTES = 148 * 1024 * 1024;
 
@@ -114,18 +110,15 @@ export function createMockCreator(
   load: () => Promise<Catalogue>,
   options: MockCreatorOptions,
   seedReports: readonly BugReport[] = [],
-): CreatorBridge {
+): CreatorBridge & { lock(): Promise<void> } {
   const trusted = options.trusted === true;
   const twoFactor = options.twoFactor !== false;
   const delay = options.delay ?? 250;
   const lockedListeners = new Set<() => void>();
-  const codeListeners = new Set<(code: string) => void>();
   const progressListeners = new Set<(progress: UploadProgress) => void>();
 
   let maker = options.displayName;
   let session: UnlockedSession | null = null;
-  let unlockWaiting = false;
-  let wrongCodes = 0;
   let conflictLeft = options.conflict === true;
   let lockLeft = options.lockOnSave === true;
   let sequence = 0;
@@ -150,11 +143,11 @@ export function createMockCreator(
   async function needSession(): Promise<void> {
     await wait();
     if (!session) {
-      throw new CreatorError("CREATOR_LOCKED", "Creator tools are locked. Unlock them to go on.");
+      throw new CreatorError("CREATOR_LOCKED", "Creator tools are closed right now. Try again.");
     }
   }
 
-  function needUnlockable() {
+  function needOpenable() {
     if (options.off) {
       throw new CreatorError("CREATOR_TOOLS_OFF", "Creator tools are switched off right now.");
     }
@@ -166,7 +159,7 @@ export function createMockCreator(
     }
   }
 
-  function open(): UnlockedSession {
+  function openNow(): UnlockedSession {
     session = {
       creator: {
         id: "mock-creator",
@@ -259,7 +252,7 @@ export function createMockCreator(
     if (lockLeft) {
       lockLeft = false;
       lockNow();
-      throw new CreatorError("CREATOR_LOCKED", "Creator tools are locked. Unlock them to go on.");
+      throw new CreatorError("CREATOR_LOCKED", "Creator tools are closed right now. Try again.");
     }
     if (conflictLeft) {
       conflictLeft = false;
@@ -323,50 +316,10 @@ export function createMockCreator(
         unlocked: session,
       };
     },
-    async unlockWithCode(code) {
+    async open() {
       await wait();
-      needUnlockable();
-      if (!twoFactor) {
-        throw new CreatorError("CODE_NOT_SET_UP", "Two-factor codes are not set up.");
-      }
-      if (wrongCodes >= MAX_WRONG_CODES) {
-        throw new CreatorError("MFA_LOCKED", "Too many wrong codes today. Use the Creator Portal, or try again tomorrow.");
-      }
-      if (code.replace(/\s/g, "") !== MOCK_CODE) {
-        wrongCodes += 1;
-        throw new CreatorError("INVALID_CODE", "That code is not right. Try the next one.");
-      }
-      wrongCodes = 0;
-      return open();
-    },
-    async startDiscordUnlock() {
-      await wait();
-      needUnlockable();
-      if (twoFactor) throw new CreatorError("CODE_REQUIRED", "Use the code from your app.");
-      unlockWaiting = true;
-      // The browser comes back on its own after a moment, as the real one does.
-      setTimeout(() => {
-        if (!unlockWaiting) return;
-        for (const listener of codeListeners) listener(MOCK_UNLOCK_CODE);
-      }, delay * 10);
-    },
-    async finishDiscordUnlock(code) {
-      await wait();
-      if (!unlockWaiting) {
-        throw new CreatorError("BAD_INPUT", "Click Sign in with Discord first.");
-      }
-      if (code.trim() !== MOCK_UNLOCK_CODE) {
-        throw new CreatorError("INVALID_CODE", "That code is not right.");
-      }
-      unlockWaiting = false;
-      return open();
-    },
-    async cancelDiscordUnlock() {
-      unlockWaiting = false;
-    },
-    onUnlockCode(listener) {
-      codeListeners.add(listener);
-      return () => codeListeners.delete(listener);
+      needOpenable();
+      return openNow();
     },
     async lock() {
       lockNow();

@@ -1,9 +1,9 @@
 //! Creator tools: a creator edits their own mods from the launcher.
 //!
-//! Signing in to Redline changes nothing on a mod. A creator unlocks these tools first, with a
-//! 2FA code or a second trip to Discord, and gets a separate creator session for it. Its token
-//! lives in this module's memory only: never on disk, in a log, in an error or in an answer to
-//! the interface. Closing Redline, signing out or the server ends it.
+//! Being signed in with the creator's Discord account is all it takes. The tools get a creator
+//! session of their own, opened with that sign-in. Its token lives in this module's memory only:
+//! never on disk, in a log, in an error or in an answer to the interface. Closing Redline,
+//! signing out or the server ends it.
 //!
 //! The interface asks for named actions with checked plain fields. It never gives an address, a
 //! token or a path.

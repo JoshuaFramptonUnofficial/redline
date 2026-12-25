@@ -81,7 +81,7 @@ export function useModEdit(access: CreatorAccess, onSaved: () => void) {
       await task();
     } catch (cause) {
       const failed = toCreatorError(cause);
-      // Closing the unlock dialog is an answer, not a problem.
+      // The dialog has already said why the tools are closed.
       if (failed.code !== "CREATOR_LOCKED") setError(failed.message);
     } finally {
       busyRef.current = false;

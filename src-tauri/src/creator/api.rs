@@ -58,7 +58,7 @@ impl CreatorError {
     }
 
     pub fn locked() -> Self {
-        Self::new(LOCKED, "Creator tools are locked. Unlock them to go on.")
+        Self::new(LOCKED, "Creator tools are closed right now. Try again.")
     }
 
     pub fn unexpected() -> Self {
@@ -113,7 +113,7 @@ impl Body {
 }
 
 impl CreatorServer {
-    /// A request with the player's own token: the status and the unlock, nothing else.
+    /// A request with the player's own token: the status and opening the tools, nothing else.
     pub async fn as_player<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -139,7 +139,7 @@ impl CreatorServer {
     }
 
     /// A request with the creator session. The answers that mean the session is over lock the
-    /// tools, unless they have been unlocked again since.
+    /// tools, unless they have been opened again since.
     pub async fn as_creator<T: DeserializeOwned>(
         &self,
         runtime: &CreatorRuntime,

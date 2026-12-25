@@ -3,7 +3,7 @@
 | Folder or file | What it is |
 | --- | --- |
 | `../src-tauri/tauri.linux.conf.json` | Bundle targets (deb, rpm, AppImage), category, package dependencies. Tauri merges it over `tauri.conf.json` on Linux only, so the Windows NSIS build is untouched. |
-| `../.github/workflows/linux.yml` | CI: checks, then the four packages and `SHA256SUMS`; a `v*` tag attaches them to a draft release. |
+| `../.github/workflows/linux.yml` | CI: checks, then the packages and their SHA-256 sums, kept as artifacts of the run. Attach them to a release by hand once they were tried on a Linux PC. |
 | `arch/PKGBUILD` | AUR package `redline-launcher-bin` (repackages the release `.deb`). |
 | `flatpak/` | Flatpak manifest, desktop entry, metainfo and its own README. |
 

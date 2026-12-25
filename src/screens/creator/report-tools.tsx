@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { LockOpen, Send } from "lucide-react";
+import { Send } from "lucide-react";
 import { bridge } from "@/bridge";
 import { type CreatorReport, toCreatorError } from "@/bridge/creator";
 import { NoticeBar } from "@/parts/blocks";
 import { Button, Field, Select, Switch, TextArea } from "@/parts/controls";
+import { closedText } from "./closed-dialog";
 import {
   type ReportChoice,
   type ReportStep,
@@ -29,7 +30,7 @@ export interface ReportToolsProps {
 
 /** On a report about the creator's own mod: its state, whose bug it is, and one public reply. */
 export function ReportTools({ reportId, versions, access, onChanged }: ReportToolsProps) {
-  const { run, unlock, unlocked } = access;
+  const { run, open, unlocked, problem } = access;
   const [report, setReport] = useState<CreatorReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,13 +82,13 @@ export function ReportTools({ reportId, versions, access, onChanged }: ReportToo
           <h2 className="headline text-name text-text">This is about your mod</h2>
           {report ? null : (
             <p className="text-small text-second">
-              {unlocked ? (error ? "" : "Loading…") : "Unlock creator tools to answer it."}
+              {!unlocked && problem ? closedText(problem) : error ? "" : "Loading…"}
             </p>
           )}
         </div>
-        {!unlocked ? (
-          <Button variant="plain" icon={LockOpen} onClick={() => void unlock()}>
-            Unlock
+        {!unlocked && problem ? (
+          <Button variant="plain" onClick={() => void open()}>
+            Try again
           </Button>
         ) : !report && error ? (
           <Button variant="plain" onClick={() => void load()}>

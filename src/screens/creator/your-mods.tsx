@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronRight, ExternalLink, ImageOff, Lock } from "lucide-react";
+import { ChevronRight, ExternalLink, ImageOff } from "lucide-react";
 import { bridge } from "@/bridge";
 import {
   type CreatorModSummary,
@@ -10,7 +10,7 @@ import { EmptyState, NoticeBar } from "@/parts/blocks";
 import { Button } from "@/parts/controls";
 import { kindLabel, resolvePictureUrl } from "@/screens/browse";
 import { canTakeBack, submissionWords, waitingSubmissions } from "./new-version-logic";
-import { openPortal } from "./unlock-dialog";
+import { closedText, openPortal } from "./closed-dialog";
 import type { CreatorAccess } from "./use-creator";
 
 export interface YourModsProps {
@@ -22,7 +22,7 @@ export interface YourModsProps {
 
 /** The Account sheet's "Your mods": what the creator has, and what waits. */
 export function YourMods({ access, listedIds, onOpenMod }: YourModsProps) {
-  const { run, unlock, unlocked } = access;
+  const { run, open, unlocked, problem } = access;
   const [mods, setMods] = useState<CreatorModSummary[] | null>(null);
   const [submissions, setSubmissions] = useState<CreatorSubmission[]>([]);
   const [busy, setBusy] = useState(false);
@@ -61,12 +61,11 @@ export function YourMods({ access, listedIds, onOpenMod }: YourModsProps) {
     }
   };
 
-  if (!unlocked) {
+  if (!unlocked && problem) {
     return (
-      <EmptyState
-        title="Creator tools are locked"
-        action={{ label: "Unlock", onClick: () => void unlock() }}
-      />
+      <NoticeBar action={{ label: "Try again", onClick: () => void open() }}>
+        {closedText(problem)}
+      </NoticeBar>
     );
   }
   return (
@@ -95,9 +94,6 @@ export function YourMods({ access, listedIds, onOpenMod }: YourModsProps) {
           New mods, packs, co-owners, deleting and your security settings are in the Creator Portal.
         </p>
         <div className="flex flex-wrap gap-2">
-          <Button variant="plain" icon={Lock} onClick={access.lock}>
-            Lock
-          </Button>
           <Button variant="plain" icon={ExternalLink} onClick={openPortal}>
             Open Creator Portal
           </Button>

@@ -1,6 +1,6 @@
 # Builds the Linux packages of Redline: deb, rpm, AppImage and a Flatpak bundle, plus SHA256SUMS.
-# Runs on a version tag (v*) and by hand. A tag also attaches the files to a DRAFT release;
-# nothing is ever published from here. No secrets are used besides the default GITHUB_TOKEN.
+# Runs on a version tag (v*) and by hand. The files stay with the run (Artifacts); nothing is ever
+# attached to a release or published from here. No secrets are used.
 name: Linux packages
 
 on:
@@ -17,7 +17,6 @@ permissions:
 
 env:
   FLATPAK_ID: download.wotwmods.launcher
-  FLATPAK_RUNTIME_VERSION: "49"
 
 jobs:
   checks:
@@ -53,6 +52,8 @@ jobs:
     name: Build the packages
     needs: checks
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,13 +64,13 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Install Tauri system libraries and Flatpak tools
+      - name: Install Tauri system libraries and packaging tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential curl wget file patchelf libssl-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
-            xdg-utils flatpak flatpak-builder
+            xdg-utils
 
       - name: Read the version and check the tag
         id: version
@@ -108,18 +109,6 @@ jobs:
           cp "$appimage" "out/Redline_${VERSION}_amd64.AppImage"
           chmod +x "out/Redline_${VERSION}_amd64.AppImage"
 
-      # The Flatpak wraps the deb built above (see packaging/flatpak/README.md).
-      - name: Build the Flatpak bundle
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          cp "out/Redline_${VERSION}_amd64.deb" packaging/flatpak/redline.deb
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak-builder --user --disable-rofiles-fuse --force-clean \
-            --install-deps-from=flathub --repo=flatpak-repo \
-            flatpak-build "packaging/flatpak/${FLATPAK_ID}.yml"
-          flatpak build-bundle flatpak-repo "out/Redline_${VERSION}_x86_64.flatpak" "${FLATPAK_ID}"
-
       - name: Write SHA256SUMS
         working-directory: out
         run: |
@@ -132,21 +121,44 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-  release:
-    name: Attach to the draft release
-    # Tags only. The release stays a draft: publishing it is a manual step.
-    if: startsWith(github.ref, 'refs/tags/v')
+  flatpak:
+    name: Build the Flatpak bundle
+    # Apart from the others: a new GNOME runtime that breaks it must not cost the other packages.
+    # 24.04, because the flatpak-builder of 22.04 needs a tool that current runtimes dropped.
     needs: package
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: redline-linux-${{ needs.package.outputs.version }}
           path: out
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Install Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream elfutils
+          # Lets the builder make its sandbox as an ordinary user.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The Flatpak wraps the deb built above (see packaging/flatpak/README.md).
+      - name: Build the bundle
+        run: |
+          manifest="packaging/flatpak/${FLATPAK_ID}.yml"
+          cp "out/Redline_${VERSION}_amd64.deb" packaging/flatpak/redline.deb
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --disable-rofiles-fuse --force-clean \
+            --install-deps-from=flathub --repo=flatpak-repo flatpak-build "$manifest"
+          # The runtime has to bring every library the program needs, webkit2gtk-4.1 above all.
+          if flatpak-builder --run flatpak-build "$manifest" ldd /app/bin/redline | grep "not found"; then
+            echo "The runtime does not have the libraries above." >&2
+            exit 1
+          fi
+          mkdir -p bundle
+          flatpak build-bundle flatpak-repo "bundle/Redline_${VERSION}_x86_64.flatpak" "${FLATPAK_ID}"
+          cd bundle && sha256sum -- * | tee SHA256SUMS.flatpak
+      - uses: actions/upload-artifact@v4
         with:
-          draft: true
-          fail_on_unmatched_files: true
-          files: out/*
+          name: redline-linux-flatpak-${{ needs.package.outputs.version }}
+          path: bundle/*
+          if-no-files-found: error

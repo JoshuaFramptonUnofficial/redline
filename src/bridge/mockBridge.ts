@@ -2051,16 +2051,15 @@ const previewStatus = previewParams.get("linux");
 
 /**
  * ?creator shows creator tools for the maker of the first mod. Its value is a list of states:
- * discord (no 2FA), trusted, donation, off, terms, conflict, lock (the session ends at the first
+ * trusted, donation, off, terms, conflict, lock (the session ends at the first
  * save), badfile (a new version fails its checks), waiting (an edit waits already). For example
- * ?creator=trusted,conflict. The code is 123456.
+ * ?creator=trusted,conflict. The code for a new version is 123456.
  */
 function previewCreator(value: string | null): MockCreatorOptions | undefined {
   if (value === null) return undefined;
   const states = new Set(value.split(","));
   return {
     displayName: "first",
-    twoFactor: !states.has("discord"),
     trusted: states.has("trusted"),
     canSetDonationLink: states.has("donation"),
     off: states.has("off"),

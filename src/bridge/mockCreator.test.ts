@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { validateCatalogue } from "@/catalogue/validate";
 import { type CreatorBridge, CreatorError, toCreatorError } from "./creator";
-import { type MockCreatorOptions, MOCK_CODE, MOCK_UNLOCK_CODE, createMockCreator } from "./mockCreator";
+import { type MockCreatorOptions, MOCK_CODE, createMockCreator } from "./mockCreator";
 
 const envelope = JSON.parse(
   readFileSync(new URL("../../fixtures/catalogue/catalogue.json", import.meta.url), "utf8"),
@@ -30,7 +30,7 @@ async function failure(work: Promise<unknown>): Promise<CreatorError> {
 
 async function unlocked(options: Partial<MockCreatorOptions> = {}): Promise<CreatorBridge> {
   const creator = make(options);
-  await creator.unlockWithCode(MOCK_CODE);
+  await creator.open();
   return creator;
 }
 
@@ -49,33 +49,14 @@ describe("createMockCreator", () => {
     const creator = make();
     expect((await creator.status()).unlocked).toBeNull();
     expect((await failure(creator.listMods())).code).toBe("CREATOR_LOCKED");
-    await creator.unlockWithCode(MOCK_CODE);
+    await creator.open();
     expect((await creator.status()).unlocked).not.toBeNull();
     expect((await creator.listMods()).map((mod) => mod.id)).toEqual([MOD]);
   });
 
-  it("refuses the ways in that do not fit", async () => {
-    expect((await failure(make().unlockWithCode("000000"))).code).toBe("INVALID_CODE");
-    expect((await failure(make({ twoFactor: false }).unlockWithCode(MOCK_CODE))).code).toBe(
-      "CODE_NOT_SET_UP",
-    );
-    expect((await failure(make().startDiscordUnlock())).code).toBe("CODE_REQUIRED");
-    expect((await failure(make({ off: true }).unlockWithCode(MOCK_CODE))).code).toBe("CREATOR_TOOLS_OFF");
-    expect((await failure(make({ termsMissing: true }).unlockWithCode(MOCK_CODE))).code).toBe(
-      "TERMS_REQUIRED",
-    );
-    const creator = make();
-    for (let i = 0; i < 5; i += 1) await failure(creator.unlockWithCode("000000"));
-    expect((await failure(creator.unlockWithCode(MOCK_CODE))).code).toBe("MFA_LOCKED");
-  });
-
-  it("unlocks with Discord only when it was started", async () => {
-    const creator = make({ twoFactor: false });
-    await failure(creator.finishDiscordUnlock(MOCK_UNLOCK_CODE));
-    const code = new Promise<string>((resolve) => creator.onUnlockCode(resolve));
-    await creator.startDiscordUnlock();
-    await creator.finishDiscordUnlock(await code);
-    expect((await creator.status()).unlocked).not.toBeNull();
+  it("does not open while switched off or before the terms", async () => {
+    expect((await failure(make({ off: true }).open())).code).toBe("CREATOR_TOOLS_OFF");
+    expect((await failure(make({ termsMissing: true }).open())).code).toBe("TERMS_REQUIRED");
   });
 
   it("puts a reviewed change in the queue and a Trusted one live", async () => {

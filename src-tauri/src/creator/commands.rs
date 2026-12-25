@@ -14,8 +14,6 @@ use super::reports;
 use super::session;
 use super::types::*;
 use crate::account;
-use crate::account::SignInRuntime;
-use crate::account::WaitingFor;
 use crate::catalogue::fetch::resolve_runtime_api;
 use crate::logging;
 
@@ -64,52 +62,14 @@ pub async fn creator_status(
 }
 
 #[tauri::command]
-pub async fn creator_unlock_with_code(
-    code: String,
+pub async fn creator_open(
     app: tauri::AppHandle,
     runtime: State<'_, CreatorRuntime>,
 ) -> Answer<UnlockedSession> {
     let server = server(&app)?;
-    let result = session::unlock_with_code(&server, &runtime, &code).await;
-    log(&server, "creator_unlock", &result);
+    let result = session::open(&server, &runtime).await;
+    log(&server, "creator_open", &result);
     result
-}
-
-/// Opens Discord in the browser. The address is checked in Rust and never reaches the interface.
-#[tauri::command]
-pub async fn creator_start_discord_unlock(
-    app: tauri::AppHandle,
-    sign_in: State<'_, SignInRuntime>,
-) -> Answer<()> {
-    let address = session::start_discord_unlock(&server(&app)?, &sign_in).await?;
-    account::open_authorize_url_in_browser(&address).map_err(|message| {
-        sign_in.cancel(WaitingFor::CreatorUnlock);
-        CreatorError::bad_input(message)
-    })
-}
-
-#[tauri::command]
-pub async fn creator_finish_discord_unlock(
-    code: String,
-    app: tauri::AppHandle,
-    runtime: State<'_, CreatorRuntime>,
-    sign_in: State<'_, SignInRuntime>,
-) -> Answer<UnlockedSession> {
-    let server = server(&app)?;
-    let result = session::finish_discord_unlock(&server, &runtime, &sign_in, &code).await;
-    log(&server, "creator_unlock", &result);
-    result
-}
-
-#[tauri::command]
-pub fn creator_cancel_discord_unlock(sign_in: State<'_, SignInRuntime>) {
-    sign_in.cancel(WaitingFor::CreatorUnlock);
-}
-
-#[tauri::command]
-pub async fn creator_lock(app: tauri::AppHandle, runtime: State<'_, CreatorRuntime>) -> Answer<()> {
-    session::lock(&server(&app)?, &runtime).await;
-    Ok(())
 }
 
 #[tauri::command]
