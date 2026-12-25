@@ -41,9 +41,29 @@ const SIGN_IN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const START_FIRST_MESSAGE: &str =
     "Click Sign in with Discord first, then paste the code your browser shows.";
 const TOO_LATE_MESSAGE: &str = "This sign-in took too long. Start it again.";
+const UNLOCK_FIRST_MESSAGE: &str = "Click Sign in with Discord first, then paste the code your browser shows, to unlock creator tools.";
+
+/// What a trip to Discord is for. Its code can finish only the thing it was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitingFor {
+    /// Signing in to Redline.
+    SignIn,
+    /// Unlocking creator tools, for a creator without 2FA.
+    CreatorUnlock,
+}
+
+impl WaitingFor {
+    fn start_first_message(self) -> &'static str {
+        match self {
+            Self::SignIn => START_FIRST_MESSAGE,
+            Self::CreatorUnlock => UNLOCK_FIRST_MESSAGE,
+        }
+    }
+}
 
 /// One started sign-in. It has no `Debug`, so its secret cannot end up in a log by accident.
 struct WaitingSignIn {
+    purpose: WaitingFor,
     secret: String,
     started_at: Instant,
 }
@@ -61,21 +81,24 @@ impl SignInRuntime {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts waiting and returns the new secret. A second start replaces the first.
-    fn begin(&self) -> Result<String, String> {
+    /// Starts waiting and returns the new secret. A second start replaces the first, whatever
+    /// either was for.
+    pub(crate) fn begin(&self, purpose: WaitingFor) -> Result<String, String> {
         let secret = URL_SAFE_NO_PAD.encode(crate::platform::random_bytes::<32>()?);
         *self.lock() = Some(WaitingSignIn {
+            purpose,
             secret: secret.clone(),
             started_at: Instant::now(),
         });
         Ok(secret)
     }
 
-    /// The secret to finish with, or the sentence that says why there is none.
-    fn secret(&self) -> Result<String, String> {
+    /// The secret to finish `purpose` with, or the sentence that says why there is none. One that
+    /// was started for something else is not given out and keeps waiting.
+    pub(crate) fn secret(&self, purpose: WaitingFor) -> Result<String, String> {
         let mut waiting = self.lock();
-        let Some(current) = waiting.as_ref() else {
-            return Err(START_FIRST_MESSAGE.to_string());
+        let Some(current) = waiting.as_ref().filter(|w| w.purpose == purpose) else {
+            return Err(purpose.start_first_message().to_string());
         };
         if current.started_at.elapsed() > SIGN_IN_WINDOW {
             *waiting = None;
@@ -85,27 +108,30 @@ impl SignInRuntime {
     }
 
     /// Stops waiting, unless a newer sign-in has started since.
-    fn end(&self, secret: &str) {
+    pub(crate) fn end(&self, secret: &str) {
         let mut waiting = self.lock();
         if waiting.as_ref().is_some_and(|w| w.secret == secret) {
             *waiting = None;
         }
     }
 
-    /// The player gave up on the sign-in.
-    pub fn cancel(&self) {
-        *self.lock() = None;
+    /// The player gave up on `purpose`. Anything else that waits goes on waiting.
+    pub fn cancel(&self, purpose: WaitingFor) {
+        let mut waiting = self.lock();
+        if waiting.as_ref().is_some_and(|w| w.purpose == purpose) {
+            *waiting = None;
+        }
     }
 
-    /// True from a start until it is finished or cancelled. A sign-in that took too long still
-    /// counts, so its link gets the sentence that says so.
-    pub fn is_waiting(&self) -> bool {
-        self.lock().is_some()
+    /// What is waiting, from a start until it is finished or cancelled. A sign-in that took too
+    /// long still counts, so its link gets the sentence that says so.
+    pub fn waiting_for(&self) -> Option<WaitingFor> {
+        self.lock().as_ref().map(|w| w.purpose)
     }
 }
 
 /// SHA-256 of the secret's text as lower-case hex: all the server is told at the start.
-fn secret_hash(secret: &str) -> String {
+pub(crate) fn secret_hash(secret: &str) -> String {
     Sha256::digest(secret.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -543,7 +569,7 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .map_err(|error| format!("Could not prepare network client: {error}"))
 }
 
-async fn read_capped_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_capped_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     if let Some(len) = response.content_length()
         && len > MAX_JSON_RESPONSE_BYTES as u64
     {
@@ -624,7 +650,7 @@ pub async fn start_discord_login(
     api_base: &str,
     policy: ApiHostPolicy,
 ) -> Result<StartLoginResult, String> {
-    let secret = sign_in.begin()?;
+    let secret = sign_in.begin(WaitingFor::SignIn)?;
     let started = request_login_start(api_base, policy, &secret_hash(&secret)).await;
     if started.is_err() {
         sign_in.end(&secret);
@@ -680,7 +706,7 @@ pub async fn complete_login(
     if trimmed.len() < 8 || trimmed.len() > 200 {
         return Err("Enter a valid sign-in code from your browser.".to_string());
     }
-    let secret = sign_in.secret()?;
+    let secret = sign_in.secret(WaitingFor::SignIn)?;
     let endpoint = build_api_endpoint(api_base, "/auth/launcher/discord/exchange", policy)?;
     let client = build_http_client()?;
     let body = serde_json::to_vec(&ExchangeCodeBody {
@@ -1345,7 +1371,7 @@ mod tests {
             )
             .await;
             assert_eq!(planted, Err("Wrong code.".to_string()));
-            assert!(sign_in.is_waiting());
+            assert!(sign_in.waiting_for().is_some());
             assert!(load_session(dir.path()).is_none());
 
             let acct = complete_login(
@@ -1357,7 +1383,7 @@ mod tests {
             )
             .await
             .expect("exchange");
-            assert!(!sign_in.is_waiting());
+            assert!(sign_in.waiting_for().is_none());
             assert_eq!(acct.display_name, "Commander");
             assert!(acct.roles.creator);
 
@@ -1455,38 +1481,68 @@ mod tests {
     #[test]
     fn a_sign_in_secret_is_new_each_time_and_only_the_newest_counts() {
         let sign_in = SignInRuntime::default();
-        assert!(!sign_in.is_waiting());
-        assert_eq!(sign_in.secret(), Err(START_FIRST_MESSAGE.to_string()));
+        assert!(sign_in.waiting_for().is_none());
+        assert_eq!(
+            sign_in.secret(WaitingFor::SignIn),
+            Err(START_FIRST_MESSAGE.to_string())
+        );
 
-        let first = sign_in.begin().expect("first");
-        let second = sign_in.begin().expect("second");
+        let first = sign_in.begin(WaitingFor::SignIn).expect("first");
+        let second = sign_in.begin(WaitingFor::SignIn).expect("second");
         assert_ne!(first, second);
         assert_eq!(URL_SAFE_NO_PAD.decode(&second).expect("decode").len(), 32);
-        assert_eq!(sign_in.secret().as_ref(), Ok(&second));
+        assert_eq!(sign_in.secret(WaitingFor::SignIn).as_ref(), Ok(&second));
 
         // The first one failing or finishing late does not end the second.
         sign_in.end(&first);
-        assert!(sign_in.is_waiting());
+        assert!(sign_in.waiting_for().is_some());
         sign_in.end(&second);
-        assert!(!sign_in.is_waiting());
+        assert!(sign_in.waiting_for().is_none());
 
-        sign_in.begin().expect("third");
-        sign_in.cancel();
-        assert_eq!(sign_in.secret(), Err(START_FIRST_MESSAGE.to_string()));
+        sign_in.begin(WaitingFor::SignIn).expect("third");
+        sign_in.cancel(WaitingFor::SignIn);
+        assert_eq!(
+            sign_in.secret(WaitingFor::SignIn),
+            Err(START_FIRST_MESSAGE.to_string())
+        );
+    }
+
+    #[test]
+    fn a_sign_in_and_an_unlock_never_finish_or_cancel_each_other() {
+        let sign_in = SignInRuntime::default();
+        let unlock = sign_in.begin(WaitingFor::CreatorUnlock).expect("unlock");
+        assert_eq!(
+            sign_in.secret(WaitingFor::SignIn),
+            Err(START_FIRST_MESSAGE.to_string())
+        );
+        sign_in.cancel(WaitingFor::SignIn);
+        assert_eq!(sign_in.waiting_for(), Some(WaitingFor::CreatorUnlock));
+        assert_eq!(sign_in.secret(WaitingFor::CreatorUnlock), Ok(unlock));
+
+        let login = sign_in.begin(WaitingFor::SignIn).expect("sign-in");
+        assert_eq!(
+            sign_in.secret(WaitingFor::CreatorUnlock),
+            Err(UNLOCK_FIRST_MESSAGE.to_string())
+        );
+        sign_in.cancel(WaitingFor::CreatorUnlock);
+        assert_eq!(sign_in.secret(WaitingFor::SignIn), Ok(login));
     }
 
     #[test]
     fn a_sign_in_that_took_too_long_says_so_once_and_ends() {
         let sign_in = SignInRuntime::default();
-        sign_in.begin().expect("begin");
+        sign_in.begin(WaitingFor::SignIn).expect("begin");
         let Some(long_ago) = Instant::now().checked_sub(SIGN_IN_WINDOW + Duration::from_secs(1))
         else {
             return; // This PC started less than 15 minutes ago.
         };
         sign_in.lock().as_mut().expect("waiting").started_at = long_ago;
-        assert!(sign_in.is_waiting());
-        assert_eq!(sign_in.secret(), Err(TOO_LATE_MESSAGE.to_string()));
-        assert!(!sign_in.is_waiting());
+        assert!(sign_in.waiting_for().is_some());
+        assert_eq!(
+            sign_in.secret(WaitingFor::SignIn),
+            Err(TOO_LATE_MESSAGE.to_string())
+        );
+        assert!(sign_in.waiting_for().is_none());
     }
 
     #[test]
@@ -1507,7 +1563,7 @@ mod tests {
                 start_discord_login(&sign_in, &base_url, ApiHostPolicy::LoopbackOnly).await;
             assert_eq!(started, Err("Not now.".to_string()));
         });
-        assert!(!sign_in.is_waiting());
+        assert!(sign_in.waiting_for().is_none());
     }
 
     #[test]

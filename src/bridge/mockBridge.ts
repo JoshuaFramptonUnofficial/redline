@@ -77,6 +77,7 @@ import type {
   WindowBridge,
   WinePrefixPickResult,
 } from "./types";
+import { type MockCreatorOptions, createMockCreator } from "./mockCreator";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
 // job. It loads the same `{ payload, signature }` file the server publishes
@@ -1030,6 +1031,44 @@ const MOCK_PREVIEW_SEED_REPORTS: BugReport[] = [
   },
 ];
 
+/** Reports about the first mod of the preview catalogue, for the creator tools (?creator). */
+const MOCK_PREVIEW_MOD_REPORTS: BugReport[] = [
+  {
+    id: "mock-mod-1",
+    title: "Legs sink into the ground on slopes",
+    description:
+      "On the hill behind the church the front legs go about a metre into the ground. It looks fine on flat streets.",
+    steps: "1. Start a new game\n2. Walk to the church\n3. Watch the tripod come down the hill",
+    meTooCount: 7,
+    createdAt: "2026-12-18T19:20:00Z",
+  },
+  {
+    id: "mock-mod-2",
+    title: "Horn plays twice after loading a save",
+    description: "After loading a save the horn sound plays two times right after each other.",
+    steps: "1. Save while the horn plays\n2. Load that save",
+    meTooCount: 1,
+    createdAt: "2026-12-21T08:05:00Z",
+  },
+].map((report) => ({
+  ...report,
+  subject: "mod" as const,
+  modId: "legacy05.module3-active-26369083",
+  launcherVersion: null,
+  version: null,
+  gameBuild: 27174492,
+  reporterDiscord: null,
+  status: "open" as const,
+  knownKind: null,
+  fixedInVersion: null,
+  isGameBug: false,
+  notWorkingOnBuild: false,
+  creatorReply: null,
+  creatorReplyAt: null,
+  updatedAt: report.createdAt,
+  attachments: [],
+}));
+
 /** Where a human-check token reached the stand-in (tests only): a new send, or "Verify and send". */
 export type MockTokenSource = "report" | "support" | "queued";
 
@@ -1903,11 +1942,16 @@ export function createMockBridge(
     linuxStatus?: LinuxLayoutStatus;
     /** Answers the Wine prefix picker gives in turn on the Linux stand-in (default: found). */
     winePrefixPicks?: WinePrefixPickResult[];
+    /** Somebody who is signed in from the start. */
+    initialAccount?: PlayerAccount | null;
+    /** Creator tools; without it the stand-in's player is no creator. */
+    creator?: MockCreatorOptions;
   },
 ): Bridge {
   const prefs: MockPrefsState = { theme: "dark", intent: null };
   const settings = createMockSettings(prefs);
   const account = createMockAccount({
+    initialAccount: options?.initialAccount,
     onDismissPrompt: () => {
       void settings.get().then((cur) => settings.set({ ...cur, accountPromptDismissed: true }));
     },
@@ -1918,6 +1962,16 @@ export function createMockBridge(
     seedQueuedSupport: options?.seedQueuedSupport,
     onTurnstileToken: options?.onTurnstileToken,
   });
+
+  const creator = createMockCreator(
+    async () => {
+      const status = await loadCatalogue();
+      if (status.state === "failed") throw new Error(status.reason);
+      return status.catalogue;
+    },
+    options?.creator ?? { displayName: null },
+    options?.seedReports,
+  );
 
   async function loadCatalogue(): Promise<CatalogueStatus> {
     let envelope: unknown;
@@ -1971,7 +2025,14 @@ export function createMockBridge(
       pingLauncherOpen: async () => {},
       pingModView: async () => {},
     },
-    account,
+    account: {
+      ...account,
+      async logout() {
+        await creator.lock();
+        await account.logout();
+      },
+    },
+    creator,
   };
 }
 
@@ -1988,8 +2049,46 @@ const previewParams =
   typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
 const previewStatus = previewParams.get("linux");
 
+/**
+ * ?creator shows creator tools for the maker of the first mod. Its value is a list of states:
+ * discord (no 2FA), trusted, donation, off, terms, conflict, lock (the session ends at the first
+ * save), badfile (a new version fails its checks), waiting (an edit waits already). For example
+ * ?creator=trusted,conflict. The code is 123456.
+ */
+function previewCreator(value: string | null): MockCreatorOptions | undefined {
+  if (value === null) return undefined;
+  const states = new Set(value.split(","));
+  return {
+    displayName: "first",
+    twoFactor: !states.has("discord"),
+    trusted: states.has("trusted"),
+    canSetDonationLink: states.has("donation"),
+    off: states.has("off"),
+    termsMissing: states.has("terms"),
+    conflict: states.has("conflict"),
+    lockOnSave: states.has("lock"),
+    failCheck: states.has("badfile"),
+    waitingEdit: states.has("waiting"),
+  };
+}
+
+const previewCreatorOptions = previewCreator(previewParams.get("creator"));
+
 export const mockBridge: Bridge = createMockBridge(loadFixture, {
-  seedReports: MOCK_PREVIEW_SEED_REPORTS,
+  seedReports: previewCreatorOptions
+    ? [...MOCK_PREVIEW_MOD_REPORTS, ...MOCK_PREVIEW_SEED_REPORTS]
+    : MOCK_PREVIEW_SEED_REPORTS,
+  creator: previewCreatorOptions,
+  initialAccount: previewCreatorOptions
+    ? {
+        id: "mock-player-1",
+        discordId: "100000000000000001",
+        displayName: "RedlinePilot",
+        avatarUrl: null,
+        roles: { creator: true, admin: false },
+        createdAt: "2026-12-01T00:00:00Z",
+      }
+    : null,
   platform: previewParams.get("platform") === "linux" ? "linux" : "windows",
   linuxStatus:
     previewStatus === "neverRun" || previewStatus === "noPrefix" || previewStatus === "noGame"

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Calendar,
   Check,
@@ -16,6 +16,7 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -92,6 +93,19 @@ export interface ModInstalledState {
   pulledUnsafe?: boolean;
 }
 
+/** What stands in place of the page's own parts while its creator edits it. */
+export interface ModPageEditor {
+  header: ReactNode;
+  pictures: ReactNode;
+  about: ReactNode;
+  /** One version's notes; null keeps the page's own. */
+  notes: (version: string) => ReactNode;
+  /** More under one line of the version history. */
+  version: (version: string) => ReactNode;
+  /** Stays at the bottom of the page. */
+  bar: ReactNode;
+}
+
 export interface ModPageProps {
   listing: CatalogueListing;
   allListings: readonly CatalogueListing[];
@@ -152,6 +166,15 @@ export interface ModPageProps {
   loadVideoEmbedId?: () => Promise<string>;
   /** Initial tab to display (defaults to "about"). */
   initialTab?: ModTabId;
+  /** Only for the mod's own creator: opens the page for editing. */
+  onEdit?: () => void;
+  editBusy?: boolean;
+  /** Set while the creator edits the page. */
+  editor?: ModPageEditor | null;
+  /** Something to tell the creator, above the page's parts. */
+  creatorNotice?: ReactNode;
+  /** The creator's way to send a new version, above the version history. */
+  newVersion?: ReactNode;
 }
 
 export type ModTabId =
@@ -314,6 +337,11 @@ export function ModPage({
   videoInApp = false,
   loadVideoEmbedId,
   initialTab = "about",
+  onEdit,
+  editBusy = false,
+  editor = null,
+  creatorNotice,
+  newVersion,
 }: ModPageProps) {
   const [trackedListingId, setTrackedListingId] = useState(listing.id);
   const [activeTab, setActiveTab] = useState<ModTabId>(initialTab);
@@ -477,10 +505,12 @@ export function ModPage({
     [sortedVersions],
   );
 
+  // The editor has the pictures on top of the page already.
+  const editing = editor !== null;
   const tabs = useMemo<TabOption[]>(() => {
     const items: TabOption[] = [{ id: "about", label: "About" }];
 
-    if (!localOnly || galleryPictures.length > 0) {
+    if (!editing && (!localOnly || galleryPictures.length > 0)) {
       items.push({
         id: "pictures",
         label: "Pictures",
@@ -518,6 +548,7 @@ export function ModPage({
 
     return items;
   }, [
+    editing,
     downloadCounts,
     galleryPictures.length,
     hasPatchNotes,
@@ -1027,181 +1058,195 @@ export function ModPage({
               className="mt-0.5 shrink-0"
             />
 
-            <div className="flex min-w-0 flex-1 flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
-                  {listing.title}
-                </h1>
-                <ListingLabelPills labels={listingLabels(listing)} />
-              </div>
+            {editor ? (
+              <>
+                <h1 className="sr-only">Edit {listing.title}</h1>
+                {editor.header}
+              </>
+            ) : (
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h1 className="headline text-[32px] leading-none text-text md:text-page-title">
+                    {listing.title}
+                  </h1>
+                  <ListingLabelPills labels={listingLabels(listing)} />
+                </div>
 
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
-                <span className="text-body text-text">{listing.creator}</span>
-                {listing.coOwners.length > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>with {listing.coOwners.join(", ")}</span>
-                  </>
-                )}
-                {headerVersion && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="numeral">{headerVersion}</span>
-                  </>
-                )}
-                {headerDate.trim().length > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="numeral">
-                      {formatShortDate(headerDate)}
-                    </span>
-                  </>
-                )}
-                {localOnly && displayVersion && displayVersion.sizeBytes > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="numeral">
-                      {formatBytes(displayVersion.sizeBytes)}
-                    </span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{categoryLabel}</span>
-              </div>
-
-              {showStatusRow && (
-                <div className="flex flex-wrap items-center gap-4 text-body text-second">
-                  {installed?.scanned && (
-                    <HoverText text={SCANNED_HOVER}>
-                      <span
-                        className="inline-flex items-center text-green"
-                        aria-label="Scanned"
-                      >
-                        <ShieldCheck className="size-4" aria-hidden="true" />
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
+                  <span className="text-body text-text">{listing.creator}</span>
+                  {listing.coOwners.length > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>with {listing.coOwners.join(", ")}</span>
+                    </>
+                  )}
+                  {headerVersion && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="numeral">{headerVersion}</span>
+                    </>
+                  )}
+                  {headerDate.trim().length > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="numeral">
+                        {formatShortDate(headerDate)}
                       </span>
-                    </HoverText>
+                    </>
                   )}
-
-                  {installed?.marked && (
-                    <HoverText text={MARKED_NOT_WORKING_HOVER}>
-                      <span
-                        className="inline-flex items-center gap-1.5 text-small text-amber"
-                        aria-label="Not working"
-                      >
-                        <TriangleAlert className="size-4" aria-hidden="true" />
-                        <span>Not working</span>
+                  {localOnly && displayVersion && displayVersion.sizeBytes > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="numeral">
+                        {formatBytes(displayVersion.sizeBytes)}
                       </span>
-                    </HoverText>
+                    </>
                   )}
+                  <span aria-hidden="true">·</span>
+                  <span>{categoryLabel}</span>
+                </div>
 
-                  {downloadCounts !== undefined && (
-                    <span className="inline-flex items-center gap-1.5 numeral">
-                      <Download className="size-4" aria-hidden="true" />
-                      <span>{formatCount(downloadCounts.total)}</span>
-                    </span>
-                  )}
-
-                  {reportCount !== undefined &&
-                    (onOpenReports ? (
-                      <HoverText text="View bug reports">
-                        <button
-                          type="button"
-                          onClick={onOpenReports}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-second transition-colors duration-(--time-state) hover:bg-hover hover:text-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text numeral"
+                {showStatusRow && (
+                  <div className="flex flex-wrap items-center gap-4 text-body text-second">
+                    {installed?.scanned && (
+                      <HoverText text={SCANNED_HOVER}>
+                        <span
+                          className="inline-flex items-center text-green"
+                          aria-label="Scanned"
                         >
+                          <ShieldCheck className="size-4" aria-hidden="true" />
+                        </span>
+                      </HoverText>
+                    )}
+
+                    {installed?.marked && (
+                      <HoverText text={MARKED_NOT_WORKING_HOVER}>
+                        <span
+                          className="inline-flex items-center gap-1.5 text-small text-amber"
+                          aria-label="Not working"
+                        >
+                          <TriangleAlert className="size-4" aria-hidden="true" />
+                          <span>Not working</span>
+                        </span>
+                      </HoverText>
+                    )}
+
+                    {downloadCounts !== undefined && (
+                      <span className="inline-flex items-center gap-1.5 numeral">
+                        <Download className="size-4" aria-hidden="true" />
+                        <span>{formatCount(downloadCounts.total)}</span>
+                      </span>
+                    )}
+
+                    {reportCount !== undefined &&
+                      (onOpenReports ? (
+                        <HoverText text="View bug reports">
+                          <button
+                            type="button"
+                            onClick={onOpenReports}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-second transition-colors duration-(--time-state) hover:bg-hover hover:text-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text numeral"
+                          >
+                            <MessageSquare className="size-4" aria-hidden="true" />
+                            <span>{formatCount(reportCount)}</span>
+                          </button>
+                        </HoverText>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 numeral">
                           <MessageSquare className="size-4" aria-hidden="true" />
                           <span>{formatCount(reportCount)}</span>
-                        </button>
-                      </HoverText>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 numeral">
-                        <MessageSquare className="size-4" aria-hidden="true" />
-                        <span>{formatCount(reportCount)}</span>
-                      </span>
-                    ))}
-                </div>
-              )}
-            </div>
+                        </span>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="flex shrink-0 flex-col items-end gap-2">
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {listing.sourceUrl && !localOnly && (
-                <HoverText text={listing.sourceUrl}>
-                  <span>
-                    <Button
-                      variant="plain"
-                      icon={Code2}
-                      onClick={onOpenSourceCode}
-                      disabled={!onOpenSourceCode}
-                    >
-                      Source code
-                    </Button>
-                  </span>
-                </HoverText>
-              )}
-              {onReportBug && !localOnly && (
-                <IconButton
-                  icon={MessageSquarePlus}
-                  label="Report a bug"
-                  onClick={onReportBug}
-                />
-              )}
-              <IconButton
-                icon={Heart}
-                label={favourite ? "Favourited" : "Favourite"}
-                active={favourite}
-                onClick={() => onToggleFavourite(!favourite)}
-                className={favourite ? "[&_svg]:fill-current" : undefined}
-              />
-              {renderPrimaryAction()}
-            </div>
-
-            {showLatestNote && availability.latestVersion && (
-              <div
-                className={cn(
-                  "inline-flex items-center gap-1.5 text-small",
-                  availability.latestNeedsNewerGame
-                    ? "text-second"
-                    : "text-amber",
-                )}
-              >
-                {availability.latestNeedsNewerGame ? (
-                  <>
-                    <Lock className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span className="numeral">
-                      Latest {availability.latestVersion.version} needs game{" "}
-                      {availability.latestVersion.gameBuild}
+          {editor ? null : (
+            <div className="flex shrink-0 flex-col items-end gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {listing.sourceUrl && !localOnly && (
+                  <HoverText text={listing.sourceUrl}>
+                    <span>
+                      <Button
+                        variant="plain"
+                        icon={Code2}
+                        onClick={onOpenSourceCode}
+                        disabled={!onOpenSourceCode}
+                      >
+                        Source code
+                      </Button>
                     </span>
-                  </>
-                ) : (
-                  <>
+                  </HoverText>
+                )}
+                {onEdit && (
+                  <Button variant="plain" icon={Pencil} onClick={onEdit} disabled={editBusy}>
+                    {editBusy ? "Opening…" : "Edit"}
+                  </Button>
+                )}
+                {onReportBug && !localOnly && (
+                  <IconButton
+                    icon={MessageSquarePlus}
+                    label="Report a bug"
+                    onClick={onReportBug}
+                  />
+                )}
+                <IconButton
+                  icon={Heart}
+                  label={favourite ? "Favourited" : "Favourite"}
+                  active={favourite}
+                  onClick={() => onToggleFavourite(!favourite)}
+                  className={favourite ? "[&_svg]:fill-current" : undefined}
+                />
+                {renderPrimaryAction()}
+              </div>
+
+              {showLatestNote && availability.latestVersion && (
+                <div
+                  className={cn(
+                    "inline-flex items-center gap-1.5 text-small",
+                    availability.latestNeedsNewerGame
+                      ? "text-second"
+                      : "text-amber",
+                  )}
+                >
+                  {availability.latestNeedsNewerGame ? (
+                    <>
+                      <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span className="numeral">
+                        Latest {availability.latestVersion.version} needs game{" "}
+                        {availability.latestVersion.gameBuild}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <TriangleAlert
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="numeral">
+                        {availability.latestVersion.version} marked not working
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {installedMarkedLatestVersion && (
+                <HoverText text={MARKED_UPDATE_HOVER}>
+                  <div className="inline-flex items-center gap-1.5 text-small text-amber">
                     <TriangleAlert
                       className="size-3.5 shrink-0"
                       aria-hidden="true"
                     />
                     <span className="numeral">
-                      {availability.latestVersion.version} marked not working
+                      {installedMarkedLatestVersion} marked not working
                     </span>
-                  </>
-                )}
-              </div>
-            )}
-
-            {installedMarkedLatestVersion && (
-              <HoverText text={MARKED_UPDATE_HOVER}>
-                <div className="inline-flex items-center gap-1.5 text-small text-amber">
-                  <TriangleAlert
-                    className="size-3.5 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="numeral">
-                    {installedMarkedLatestVersion} marked not working
-                  </span>
-                </div>
-              </HoverText>
-            )}
-          </div>
+                  </div>
+                </HoverText>
+              )}
+            </div>
+          )}
         </div>
 
         {(installError ||
@@ -1274,15 +1319,19 @@ export function ModPage({
         )}
       </header>
 
-      {showPictureGallery && (
-        <PictureGallery
-          pictures={galleryPictures}
-          video={galleryVideo}
-          selected={selectedPicture}
-          onSelect={setSelectedPicture}
-          className="w-full"
-        />
-      )}
+      {creatorNotice}
+
+      {editor
+        ? editor.pictures
+        : showPictureGallery && (
+            <PictureGallery
+              pictures={galleryPictures}
+              video={galleryVideo}
+              selected={selectedPicture}
+              onSelect={setSelectedPicture}
+              className="w-full"
+            />
+          )}
 
       <section className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6">
         <Tabs
@@ -1295,7 +1344,8 @@ export function ModPage({
         />
 
         <div key={resolvedActiveTab} role="tabpanel" className="motion-panel-in">
-          {resolvedActiveTab === "about" && (
+          {resolvedActiveTab === "about" && editor?.about}
+          {resolvedActiveTab === "about" && !editor && (
             <div className="flex max-w-[720px] flex-col gap-6">
               <div className="flex flex-col gap-2">
                 <p className="whitespace-pre-line text-body leading-[21px] text-text">
@@ -1544,13 +1594,15 @@ export function ModPage({
                       ) : null}
                     </div>
 
-                    <p className="whitespace-pre-line text-body leading-[21px] text-text">
-                      {version.notes.trim().length > 0 ? (
-                        version.notes
-                      ) : (
-                        <span className="text-second">No notes</span>
-                      )}
-                    </p>
+                    {editor?.notes(version.version) ?? (
+                      <p className="whitespace-pre-line text-body leading-[21px] text-text">
+                        {version.notes.trim().length > 0 ? (
+                          version.notes
+                        ) : (
+                          <span className="text-second">No notes</span>
+                        )}
+                      </p>
+                    )}
                   </article>
                 );
               })}
@@ -1613,6 +1665,7 @@ export function ModPage({
           </div>
         )}
 
+        {resolvedActiveTab === "versions" && newVersion}
         {resolvedActiveTab === "versions" &&
           (sortedVersions.length === 0 ? (
             <EmptyState title="No versions" />
@@ -1695,6 +1748,7 @@ export function ModPage({
                         renderVersionInstallButton(version)
                       )}
                     </div>
+                    {editor?.version(version.version)}
                   </div>
                 );
               })}
@@ -1898,6 +1952,8 @@ export function ModPage({
           ))}
         </div>
       </section>
+
+      {editor?.bar}
 
       <Confirm
         title="Remove?"

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowLeft,
   Check,
@@ -97,6 +97,9 @@ export interface AccountSheetProps {
   onRefreshReports: () => Promise<void>;
   onOpenReport: (report: PlayerReportSummary) => void;
   onWithdrawReport: (reportId: string) => Promise<void>;
+
+  /** The "Your mods" tab, for creators only. */
+  yourMods?: ReactNode;
 }
 
 export function AccountSheet({
@@ -135,8 +138,10 @@ export function AccountSheet({
   onRefreshReports,
   onOpenReport,
   onWithdrawReport,
+  yourMods,
 }: AccountSheetProps) {
-  const [activeTab, setActiveTab] = useState<string>("sync");
+  const [chosenTab, setActiveTab] = useState<string>("sync");
+  const activeTab = chosenTab === "mods" && !yourMods ? "sync" : chosenTab;
   const [manualCode, setManualCode] = useState("");
   const [localAuthError, setLocalAuthError] = useState<string | null>(null);
 
@@ -439,6 +444,7 @@ export function AccountSheet({
               }}
               tabs={[
                 { id: "sync", label: "Cloud Sync" },
+                ...(yourMods ? [{ id: "mods", label: "Your mods" }] : []),
                 {
                   id: "support",
                   label: "Support",
@@ -452,7 +458,9 @@ export function AccountSheet({
               ]}
             />
 
-            {activeTab === "sync" ? (
+            {activeTab === "mods" ? (
+              yourMods
+            ) : activeTab === "sync" ? (
               <div className="flex flex-col gap-6">
                 <section className="flex flex-col gap-4 rounded-2xl border border-line bg-raised/40 p-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">

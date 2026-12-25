@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod catalogue;
+pub mod creator;
 pub mod deep_link;
 pub mod game;
 pub mod logging;
@@ -2135,10 +2136,19 @@ fn set_launcher_settings(
 
 /// Returns the signed-in Discord player account, refreshing from `/api/player/me` when online.
 #[tauri::command]
-async fn account_get_session(app: tauri::AppHandle) -> Option<account::PlayerAccount> {
-    let dir = state_dir(&app).ok()?;
+async fn account_get_session(
+    app: tauri::AppHandle,
+    creator: tauri::State<'_, creator::CreatorRuntime>,
+) -> Result<Option<account::PlayerAccount>, String> {
+    let Ok(dir) = state_dir(&app) else {
+        return Ok(None);
+    };
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    account::get_session_with_refresh(&dir, &api_base, policy).await
+    let account = account::get_session_with_refresh(&dir, &api_base, policy).await;
+    if account.is_none() {
+        creator.lock();
+    }
+    Ok(account)
 }
 
 /// Starts Discord sign-in: asks the API for a validated Discord OAuth URL and opens it in the
@@ -2151,7 +2161,7 @@ async fn account_start_discord_login(
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     let started = account::start_discord_login(&sign_in, &api_base, policy).await?;
     account::open_authorize_url_in_browser(&started.authorize_url).inspect_err(|_| {
-        sign_in.cancel();
+        sign_in.cancel(account::WaitingFor::SignIn);
     })?;
     if let Ok(dir) = state_dir(&app) {
         logging::log_event(&dir, "account_login_start", &[("outcome", "ok")]);
@@ -2162,7 +2172,7 @@ async fn account_start_discord_login(
 /// Stops waiting for a started sign-in: a code or link that comes later does nothing.
 #[tauri::command]
 fn account_cancel_login(sign_in: tauri::State<'_, account::SignInRuntime>) {
-    sign_in.cancel();
+    sign_in.cancel(account::WaitingFor::SignIn);
 }
 
 /// Exchanges a one-time sign-in code for a persistent player session stored in `player-session.json`.
@@ -2189,9 +2199,18 @@ async fn account_complete_login(
 
 /// Signs out of the player account (best-effort server revocation + local session delete).
 #[tauri::command]
-async fn account_logout(app: tauri::AppHandle) -> Result<(), String> {
+async fn account_logout(
+    app: tauri::AppHandle,
+    sign_in: tauri::State<'_, account::SignInRuntime>,
+    creator: tauri::State<'_, creator::CreatorRuntime>,
+) -> Result<(), String> {
     let dir = state_dir(&app)?;
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
+    sign_in.cancel(account::WaitingFor::CreatorUnlock);
+    creator::files::forget_here(&creator);
+    if let Ok(server) = creator::commands::server(&app) {
+        creator::session::lock(&server, &creator).await;
+    }
     account::logout(&dir, &api_base, policy).await;
     logging::log_event(&dir, "account_logout", &[("outcome", "ok")]);
     Ok(())
@@ -3239,12 +3258,17 @@ pub fn run() {
         .manage(updater::UpdaterRuntime::default())
         .manage(deep_link::DeepLinkRuntime::default())
         .manage(account::SignInRuntime::default())
+        .manage(creator::CreatorRuntime::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
             }
             #[cfg(desktop)]
             setup_deep_link(app);
+            let handle = app.handle().clone();
+            app.state::<creator::CreatorRuntime>().on_locked(move || {
+                let _ = handle.emit(creator::LOCKED_EVENT, ());
+            });
             window::create(app)?;
             spawn_startup_background_tasks(app.handle().clone());
             Ok(())
@@ -3348,7 +3372,34 @@ pub fn run() {
         account_delete_report,
         account_list_support,
         account_get_support_thread,
-        account_reply_support
+        account_reply_support,
+        creator::commands::creator_status,
+        creator::commands::creator_unlock_with_code,
+        creator::commands::creator_start_discord_unlock,
+        creator::commands::creator_finish_discord_unlock,
+        creator::commands::creator_cancel_discord_unlock,
+        creator::commands::creator_lock,
+        creator::commands::creator_list_mods,
+        creator::commands::creator_open_mod,
+        creator::commands::creator_save_mod,
+        creator::commands::creator_save_version,
+        creator::commands::creator_save_pictures,
+        creator::commands::creator_add_pictures,
+        creator::commands::creator_pick_mod_file,
+        creator::commands::creator_upload_mod_file,
+        creator::commands::creator_control_upload,
+        creator::commands::creator_forget_mod_file,
+        creator::commands::creator_send_version,
+        creator::commands::creator_list_submissions,
+        creator::commands::creator_cancel_submission,
+        creator::commands::creator_list_builds,
+        creator::commands::creator_list_reports,
+        creator::commands::creator_open_report,
+        creator::commands::creator_reply_report,
+        creator::commands::creator_set_report_status,
+        creator::commands::creator_set_report_resolution,
+        creator::commands::creator_set_report_game_bug,
+        creator::commands::creator_open_portal
     ]);
 
     #[cfg(not(dev))]
@@ -3448,7 +3499,34 @@ pub fn run() {
         account_delete_report,
         account_list_support,
         account_get_support_thread,
-        account_reply_support
+        account_reply_support,
+        creator::commands::creator_status,
+        creator::commands::creator_unlock_with_code,
+        creator::commands::creator_start_discord_unlock,
+        creator::commands::creator_finish_discord_unlock,
+        creator::commands::creator_cancel_discord_unlock,
+        creator::commands::creator_lock,
+        creator::commands::creator_list_mods,
+        creator::commands::creator_open_mod,
+        creator::commands::creator_save_mod,
+        creator::commands::creator_save_version,
+        creator::commands::creator_save_pictures,
+        creator::commands::creator_add_pictures,
+        creator::commands::creator_pick_mod_file,
+        creator::commands::creator_upload_mod_file,
+        creator::commands::creator_control_upload,
+        creator::commands::creator_forget_mod_file,
+        creator::commands::creator_send_version,
+        creator::commands::creator_list_submissions,
+        creator::commands::creator_cancel_submission,
+        creator::commands::creator_list_builds,
+        creator::commands::creator_list_reports,
+        creator::commands::creator_open_report,
+        creator::commands::creator_reply_report,
+        creator::commands::creator_set_report_status,
+        creator::commands::creator_set_report_resolution,
+        creator::commands::creator_set_report_game_bug,
+        creator::commands::creator_open_portal
     ]);
 
     builder

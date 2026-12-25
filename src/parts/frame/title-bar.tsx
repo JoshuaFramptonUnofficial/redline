@@ -17,6 +17,8 @@ export interface TitleBarProps {
   offline?: boolean;
   offlineText?: string;
   showWordmark?: boolean;
+  /** What the Close button does; closes the window when not given. */
+  onCloseWindow?: () => void;
   className?: string;
 }
 
@@ -29,6 +31,7 @@ export function TitleBar({
   offline = false,
   offlineText,
   showWordmark = true,
+  onCloseWindow = () => void bridge.window.close(),
   className,
 }: TitleBarProps) {
   const [drawsButtons, setDrawsButtons] = useState(false);
@@ -139,7 +142,7 @@ export function TitleBar({
           <button
             type="button"
             aria-label="Close"
-            onClick={() => void bridge.window.close()}
+            onClick={onCloseWindow}
             className="inline-flex h-(--bar-height) w-[46px] items-center justify-center text-second transition-colors duration-(--time-state) hover:bg-[#C42B1C] hover:text-white focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-text"
           >
             <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">

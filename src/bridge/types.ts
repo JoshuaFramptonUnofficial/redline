@@ -4,6 +4,7 @@
 
 import type { Catalogue, GameBuild } from "@/catalogue/types";
 import type { UiScaleSetting } from "@/lib/ui-scale";
+import type { CreatorBridge } from "./creator";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
@@ -1094,6 +1095,8 @@ export interface Bridge {
   readonly metrics: MetricsBridge;
   /** Optional Discord player account, cloud sync, report editing, and support conversations. */
   readonly account: AccountBridge;
+  /** Creator tools: a creator edits their own mods, after unlocking them. */
+  readonly creator: CreatorBridge;
   /** Persisted favourited listing IDs. */
   readonly favourites: FavouritesBridge;
   /** Installed mods, switching, downloads, removal and Steam game launch. */

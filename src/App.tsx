@@ -36,6 +36,7 @@ import {
   planRequiredDependencies,
 } from "@/catalogue/dependencies";
 import type { InstalledItem } from "@/catalogue/installed-match";
+import type { CreatorReport } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
 import { UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
 import { Confirm, TickBox } from "@/parts/controls";
@@ -53,6 +54,7 @@ import {
   resolveDownloadNumbers,
   resolveListingAvailability,
   resolvePictureUrl,
+  sortVersionsNewestFirst,
   type BrowseViewMode,
 } from "@/screens/browse";
 import {
@@ -61,6 +63,14 @@ import {
   isLinuxLayout,
   showLaunchOptionsNotice,
 } from "@/screens/first-run";
+import {
+  CreatorDialogs,
+  ReportTools,
+  YourMods,
+  creatorPageParts,
+  mergeReport,
+  useCreatorTools,
+} from "@/screens/creator";
 import { HomePage, NewsPage } from "@/screens/home";
 import {
   AccountPromoDialog,
@@ -2833,6 +2843,11 @@ export default function App() {
       });
   }, []);
 
+  const handleSavedMod = useCallback(
+    () => void handleRefreshCatalogue(),
+    [handleRefreshCatalogue],
+  );
+
   const account = useAccount({
     ready: settingsLoaded,
     settings,
@@ -2843,6 +2858,13 @@ export default function App() {
     onChangeUpdatePrefs: persistUpdatePrefs,
   });
   const accountId = account.account?.id ?? null;
+  const creatorTools = useCreatorTools(account.account, handleSavedMod);
+  const leaveGuard = creatorTools.leaving.guard;
+
+  const listedModIds = useMemo(
+    () => new Set((loadedCatalogue?.listings ?? []).map((listing) => listing.id)),
+    [loadedCatalogue],
+  );
 
   // Signing in or out changes which board reports are the player's own.
   useEffect(() => {
@@ -2916,6 +2938,13 @@ export default function App() {
     [account.editReport],
   );
 
+  const handleCreatorReportChanged = useCallback((changed: CreatorReport) => {
+    const merge = (item: BugReport) => mergeReport(item, changed);
+    setOpenReport((prev) => (prev ? merge(prev) : prev));
+    setBoardReports((prev) => prev.map(merge));
+    setMyReportsSnapshot((prev) => ({ ...prev, reports: prev.reports.map(merge) }));
+  }, []);
+
   const handleDeleteReport = useCallback(
     async (reportId: string) => {
       await account.deleteReport(reportId);
@@ -2951,7 +2980,7 @@ export default function App() {
     });
   }, []);
 
-  const handleRestartToUpdate = useCallback(() => {
+  const restartToUpdate = useCallback(() => {
     const version = launcherUpdate?.state === "available" ? launcherUpdate.version : "";
     setSettingsOpen(false);
     setInstallingUpdate({ version, error: null });
@@ -2967,6 +2996,11 @@ export default function App() {
       });
     }, 350);
   }, [launcherUpdate]);
+
+  const handleRestartToUpdate = useCallback(
+    () => leaveGuard(restartToUpdate),
+    [leaveGuard, restartToUpdate],
+  );
 
   const handleSkipLauncherUpdate = useCallback(
     (version: string) => {
@@ -2995,6 +3029,7 @@ export default function App() {
         changingFolder ||
         reportFormDirty ||
         supportFormDirty ||
+        creatorTools.unsaved ||
         defenderPrompt !== null ||
         saveWarningPrompt !== null ||
         sharedPartPrompt !== null ||
@@ -3021,6 +3056,7 @@ export default function App() {
     changingFolder,
     reportFormDirty,
     supportFormDirty,
+    creatorTools.unsaved,
     defenderPrompt,
     saveWarningPrompt,
     sharedPartPrompt,
@@ -3224,6 +3260,10 @@ export default function App() {
       : null);
   const openListingIsLocalOnly = matchedCatalogueListing === null && matchedLocalMod !== null;
 
+  const openReportListing = openReport?.modId
+    ? (loadedCatalogue?.listings.find((listing) => listing.id === openReport.modId) ?? null)
+    : null;
+
   const openNewsPost =
     openNewsId && loadedCatalogue
       ? (loadedCatalogue.news.find((post) => post.id === openNewsId) ?? null)
@@ -3407,6 +3447,17 @@ export default function App() {
         onSaveAttachment={handleSaveReportAttachment}
         onEditReport={accountId ? handleEditReport : undefined}
         onDeleteReport={accountId ? handleDeleteReport : undefined}
+        creatorTools={
+          openReportListing && creatorTools.access.owns(openReportListing) ? (
+            <ReportTools
+              key={openReport.id}
+              reportId={openReport.id}
+              versions={sortVersionsNewestFirst(openReportListing.versions).map((item) => item.version)}
+              access={creatorTools.access}
+              onChanged={handleCreatorReportChanged}
+            />
+          ) : undefined
+        }
       />
     ) : reportFormOpen ? (
       <ReportFormPage
@@ -3448,14 +3499,15 @@ export default function App() {
         onOpenReports={
           openListingIsLocalOnly
             ? undefined
-            : () => {
-                setOpenListingId(null);
-                setOpenNewsId(null);
-                setMyReportsOnly(false);
-                setReportScope("mod");
-                setReportSelectedModId(openListing.id);
-                setActivePage("reports");
-              }
+            : () =>
+                leaveGuard(() => {
+                  setOpenListingId(null);
+                  setOpenNewsId(null);
+                  setMyReportsOnly(false);
+                  setReportScope("mod");
+                  setReportSelectedModId(openListing.id);
+                  setActivePage("reports");
+                })
         }
         onReportBug={
           openListingIsLocalOnly ? undefined : () => handleOpenNewReport(openListing.id)
@@ -3492,12 +3544,14 @@ export default function App() {
           )
         }
         onCancelInstall={() => handleCancelInstall(openListing.id)}
-        onBack={() => setOpenListingId(null)}
+        onBack={() => leaveGuard(() => setOpenListingId(null))}
         onToggleFavourite={(next) => handleToggleFavourite(openListing.id, next)}
-        onOpenListing={(listingId) => {
-          setOpenNewsId(null);
-          setOpenListingId(listingId);
-        }}
+        onOpenListing={(listingId) =>
+          leaveGuard(() => {
+            setOpenNewsId(null);
+            setOpenListingId(listingId);
+          })
+        }
         onInstall={
           openListingIsLocalOnly
             ? undefined
@@ -3571,6 +3625,7 @@ export default function App() {
             ? undefined
             : (mode) => handleChangeModAutoUpdateMode(openListing.id, mode)
         }
+        {...creatorPageParts(creatorTools, openListing, openListingIsLocalOnly)}
       />
     ) : undefined;
 
@@ -3579,7 +3634,8 @@ export default function App() {
       <Frame
         pages={pages}
         active={activePage}
-        onNavigate={handleNavigate}
+        onNavigate={(pageId) => leaveGuard(() => handleNavigate(pageId))}
+        onCloseWindow={() => leaveGuard(() => void bridge.window.close())}
         onSettings={() => {
           setSettingsOpen(true);
           void refreshCache();
@@ -3798,7 +3854,22 @@ export default function App() {
         onStartDiscordLogin={account.startLogin}
         onCancelLogin={account.cancelLogin}
         onCompleteLogin={account.completeLogin}
-        onLogout={account.logout}
+        onLogout={async () => leaveGuard(() => void account.logout())}
+        yourMods={
+          creatorTools.access.status ? (
+            <YourMods
+              access={creatorTools.access}
+              listedIds={listedModIds}
+              onOpenMod={(modId) => {
+                account.closeSheet();
+                leaveGuard(() => {
+                  handleNavigate("browse");
+                  setOpenListingId(modId);
+                });
+              }}
+            />
+          ) : undefined
+        }
         syncData={account.syncData}
         syncing={account.syncing}
         syncMessage={account.syncMessage}
@@ -3839,6 +3910,8 @@ export default function App() {
           }
         }}
       />
+
+      <CreatorDialogs tools={creatorTools} />
 
       <AccountPromoDialog
         open={account.showPrompt}

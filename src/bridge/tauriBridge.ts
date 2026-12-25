@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
+import { tauriCreator } from "./tauriCreator";
 import type {
   AttachmentPreviewResult,
   Bridge,
@@ -179,6 +180,7 @@ export const tauriBridge: Bridge = {
     replySupport: (ticketId: string, body: string) =>
       invoke<SupportReplyResult>("account_reply_support", { ticketId, body }),
   },
+  creator: tauriCreator,
   favourites: {
     list: () => invoke<string[]>("get_favourites"),
     set: (modId, favourite) => invoke<string[]>("set_favourite", { modId, favourite }),

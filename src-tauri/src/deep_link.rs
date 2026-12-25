@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use tauri::{Emitter as _, Manager as _};
 
-use crate::account::SignInRuntime;
+use crate::account::{SignInRuntime, WaitingFor};
 use crate::catalogue::is_valid_mod_id;
 use crate::window::MAIN_WINDOW;
 
@@ -25,6 +25,9 @@ pub const OPEN_MOD_LINK_EVENT: &str = "redline://open-mod-link";
 /// sign-in started in this window is waiting for it. Its payload is the validated one-time
 /// exchange code and nothing else.
 pub const AUTH_CODE_LINK_EVENT: &str = "redline://auth-code-link";
+
+/// The same link, when what waits for it is unlocking creator tools and not a sign-in.
+pub const UNLOCK_CODE_LINK_EVENT: &str = "redline://creator-unlock-code";
 
 /// The only thing a mod link may begin with. Case matters here on purpose: the website writes it
 /// in lower case, and Windows' own handling already lower-cases the scheme and host.
@@ -94,8 +97,8 @@ struct LinkState {
 /// What becomes of an auth callback link.
 #[derive(Debug, PartialEq, Eq)]
 enum AuthLinkOutcome {
-    /// A sign-in is waiting for it: the interface finishes that sign-in with the code.
-    Deliver,
+    /// Something is waiting for it: the interface finishes exactly that with the code.
+    Deliver(WaitingFor),
     /// Redline was started by the link, so the sign-in it belongs to is gone. The code is dropped
     /// and the interface asks the player to start again.
     Missed,
@@ -133,13 +136,13 @@ impl DeepLinkRuntime {
 
     /// A well-formed auth callback link has arrived. A sign-in can only wait once the interface is
     /// up, so a link before that always belongs to a sign-in that is gone.
-    fn auth_link_arrived(&self, sign_in_waiting: bool) -> AuthLinkOutcome {
+    fn auth_link_arrived(&self, waiting: Option<WaitingFor>) -> AuthLinkOutcome {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.auth_ready {
             state.missed_auth_link = true;
             AuthLinkOutcome::Missed
-        } else if sign_in_waiting {
-            AuthLinkOutcome::Deliver
+        } else if let Some(purpose) = waiting {
+            AuthLinkOutcome::Deliver(purpose)
         } else {
             AuthLinkOutcome::Ignore
         }
@@ -151,6 +154,14 @@ impl DeepLinkRuntime {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.auth_ready = true;
         std::mem::take(&mut state.missed_auth_link)
+    }
+}
+
+/// The event that carries a code for `purpose`: an unlock code never reaches the sign-in.
+fn code_event(purpose: WaitingFor) -> &'static str {
+    match purpose {
+        WaitingFor::SignIn => AUTH_CODE_LINK_EVENT,
+        WaitingFor::CreatorUnlock => UNLOCK_CODE_LINK_EVENT,
     }
 }
 
@@ -169,11 +180,11 @@ pub fn handle_urls<'a, R: tauri::Runtime>(
                 let _ = app.emit(OPEN_MOD_LINK_EVENT, id);
             }
         } else if let Some(code) = parse_auth_link(raw) {
-            let waiting = app.state::<SignInRuntime>().is_waiting();
+            let waiting = app.state::<SignInRuntime>().waiting_for();
             match app.state::<DeepLinkRuntime>().auth_link_arrived(waiting) {
-                AuthLinkOutcome::Deliver => {
+                AuthLinkOutcome::Deliver(purpose) => {
                     accepted = true;
-                    let _ = app.emit(AUTH_CODE_LINK_EVENT, code);
+                    let _ = app.emit(code_event(purpose), code);
                 }
                 AuthLinkOutcome::Missed => accepted = true,
                 AuthLinkOutcome::Ignore => {}
@@ -441,18 +452,27 @@ mod tests {
     fn an_auth_link_reaches_only_a_sign_in_that_waits_for_it() {
         let runtime = DeepLinkRuntime::default();
         assert!(!runtime.mark_auth_ready());
-        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
-        assert_eq!(runtime.auth_link_arrived(true), AuthLinkOutcome::Deliver);
-        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
+        assert_eq!(runtime.auth_link_arrived(None), AuthLinkOutcome::Ignore);
+        for purpose in [WaitingFor::SignIn, WaitingFor::CreatorUnlock] {
+            assert_eq!(
+                runtime.auth_link_arrived(Some(purpose)),
+                AuthLinkOutcome::Deliver(purpose)
+            );
+        }
+        assert_ne!(
+            code_event(WaitingFor::SignIn),
+            code_event(WaitingFor::CreatorUnlock)
+        );
+        assert_eq!(runtime.auth_link_arrived(None), AuthLinkOutcome::Ignore);
         assert!(!runtime.mark_auth_ready());
     }
 
     #[test]
     fn an_auth_link_that_started_redline_is_reported_once_without_its_code() {
         let runtime = DeepLinkRuntime::default();
-        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Missed);
+        assert_eq!(runtime.auth_link_arrived(None), AuthLinkOutcome::Missed);
         assert!(runtime.mark_auth_ready());
         assert!(!runtime.mark_auth_ready());
-        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
+        assert_eq!(runtime.auth_link_arrived(None), AuthLinkOutcome::Ignore);
     }
 }

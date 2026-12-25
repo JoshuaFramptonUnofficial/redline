@@ -28,6 +28,8 @@ export interface FrameProps {
   onNavigate(id: string): void;
   onSettings?(): void;
   onAccount?(): void;
+  /** Set to ask something before the window closes. */
+  onCloseWindow?(): void;
   account?: NavStripAccount | null;
   notice?: { level: StatusLevel; message: string } | null;
   /** Every active notice, most severe first. Overrides `notice` and makes the pill open a list. */
@@ -52,6 +54,7 @@ export function Frame({
   onNavigate,
   onSettings,
   onAccount,
+  onCloseWindow,
   account,
   notice,
   notices,
@@ -139,6 +142,7 @@ export function Frame({
         onOpenNotices={notices ? () => setNoticesOpen(true) : undefined}
         offline={offline}
         offlineText={offlineText}
+        onCloseWindow={onCloseWindow}
         className="relative z-20 col-span-2"
       />
 
@@ -178,6 +182,8 @@ export function Frame({
             <div
               className={cn(
                 "motion-push-in absolute inset-0 z-10 overflow-y-auto p-6",
+                // Keeps the focused field out from under a page's bottom bar.
+                "has-[[data-edit-bar]]:scroll-pb-32",
                 showModBackdrop
                   ? "bg-linear-to-b from-window/10 via-window/35 to-window/85"
                   : "bg-card",

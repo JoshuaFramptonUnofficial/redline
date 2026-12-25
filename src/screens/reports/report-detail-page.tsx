@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check,
   ChevronLeft,
@@ -72,6 +72,8 @@ export interface ReportDetailPageProps {
   onSaveAttachment: (attachmentId: string) => Promise<SaveAttachmentResult>;
   onEditReport?: (reportId: string, patch: EditReportInput) => Promise<BugReport>;
   onDeleteReport?: (reportId: string) => Promise<void>;
+  /** What the creator of the mod can do about this report. */
+  creatorTools?: ReactNode;
 }
 
 type PreviewState =
@@ -93,6 +95,7 @@ export function ReportDetailPage({
   onSaveAttachment,
   onEditReport,
   onDeleteReport,
+  creatorTools,
 }: ReportDetailPageProps) {
   const [meTooBusy, setMeTooBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -826,6 +829,8 @@ export function ReportDetailPage({
           </p>
         </section>
       )}
+
+      {creatorTools}
 
       <Confirm
         title="Withdraw this report?"
