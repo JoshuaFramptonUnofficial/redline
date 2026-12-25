@@ -34,6 +34,18 @@ pub fn server(app: &tauri::AppHandle) -> Answer<CreatorServer> {
     })
 }
 
+/// Called once when Redline closes.
+pub fn lock_on_exit(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let runtime = app.state::<CreatorRuntime>();
+    if runtime.unlocked().is_none() {
+        return;
+    }
+    if let Ok(server) = server(app) {
+        tauri::async_runtime::block_on(session::lock_on_exit(&server, &runtime));
+    }
+}
+
 /// Logs that something happened and how it ended: never what was typed or answered.
 fn log<T>(server: &CreatorServer, action: &str, result: &Answer<T>) {
     let outcome = match result {

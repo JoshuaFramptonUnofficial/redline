@@ -285,6 +285,12 @@ pub async fn lock(server: &CreatorServer, runtime: &CreatorRuntime) {
     let _: Result<Done, CreatorError> = server.end_session(&token).await;
 }
 
+/// Redline is closing: tells the server, so the session is not listed as open any more. The token
+/// is gone either way, so a slow or missing answer does not hold up the exit.
+pub async fn lock_on_exit(server: &CreatorServer, runtime: &CreatorRuntime) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), lock(server, runtime)).await;
+}
+
 /// A code from an authenticator app: six digits, however they were typed.
 pub(super) fn check_code(raw: &str) -> Result<String, CreatorError> {
     let digits: String = raw.chars().filter(|c| !c.is_whitespace()).collect();

@@ -108,7 +108,7 @@ export function UnlockStepsView(props: UnlockViewProps) {
 function LocksAgain() {
   return (
     <p className="text-body text-second">
-      They lock again after 30 quiet minutes, or when you close Redline.
+      They stay unlocked until you close Redline.
     </p>
   );
 }

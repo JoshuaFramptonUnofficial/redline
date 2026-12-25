@@ -3530,8 +3530,13 @@ pub fn run() {
     ]);
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                creator::commands::lock_on_exit(app);
+            }
+        });
 }
 
 #[cfg(test)]

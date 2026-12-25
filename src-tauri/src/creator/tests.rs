@@ -225,7 +225,6 @@ fn session_answer(token: &str) -> Value {
     json!({
         "token": token,
         "creator": { "id": "c1", "displayName": "Maker", "trusted": false, "hasTwoFactor": true },
-        "idleMinutes": 30,
         "expiresAt": "2026-12-25T12:00:00Z",
     })
 }
@@ -466,6 +465,14 @@ fn locking_forgets_the_session_first_and_then_tells_the_server() {
     assert_eq!(world.times_locked(), 1);
     run(session::lock(&world.server, &world.runtime));
     assert_eq!((world.routes().len(), world.times_locked()), (1, 1));
+}
+
+#[test]
+fn closing_redline_ends_the_session_on_the_server() {
+    let world = unlocked(|_| (200, json!({ "ok": true })));
+    run(session::lock_on_exit(&world.server, &world.runtime));
+    assert_eq!(world.routes(), ["DELETE session"]);
+    assert!(world.runtime.unlocked().is_none());
 }
 
 #[test]
