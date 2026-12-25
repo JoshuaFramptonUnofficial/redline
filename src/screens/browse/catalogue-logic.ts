@@ -1,3 +1,4 @@
+import { isBrokenOn } from "@/catalogue/broken-builds";
 import { isListingFeatured } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { kindId, kindLabel } from "./kinds";
@@ -161,7 +162,7 @@ export function isVersionDownloadableOnBuild(
   return (
     version.pulled === null &&
     (gameBuild === null ||
-      (version.gameBuild <= gameBuild && !version.notWorkingOn.includes(gameBuild)))
+      (version.gameBuild <= gameBuild && !isBrokenOn(version, gameBuild)))
   );
 }
 
@@ -194,7 +195,7 @@ function resolveListingAvailabilityInternal(
   const latestIsMarked =
     latestVersion !== null &&
     gameBuild !== null &&
-    latestVersion.notWorkingOn.includes(gameBuild);
+    isBrokenOn(latestVersion, gameBuild);
   const latestNeedsNewerGame =
     latestVersion !== null && gameBuild !== null && latestVersion.gameBuild > gameBuild;
 
@@ -215,7 +216,7 @@ function resolveListingAvailabilityInternal(
     ownRecommended === null &&
     gameBuild !== null &&
     nonPulled.some(
-      (version) => version.gameBuild <= gameBuild && version.notWorkingOn.includes(gameBuild),
+      (version) => version.gameBuild <= gameBuild && isBrokenOn(version, gameBuild),
     );
 
   let recommendedVersion = ownRecommended;

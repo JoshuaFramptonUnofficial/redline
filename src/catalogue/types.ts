@@ -52,6 +52,8 @@ export interface CatalogueVersion {
   fallbackUrl: string | null;
   pulled: null | PulledReason;
   notWorkingOn: number[];
+  /** Optional: it does not work on this build and every newer one, known in the list or not. */
+  notWorkingFrom?: number;
   /**
    * Only a tool has it. The catalogue file writes null when its creator named none;
    * across the bridge the key is then absent, so a tool without it has no `startFile`.

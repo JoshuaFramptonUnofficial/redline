@@ -211,6 +211,9 @@ function asVersion(value: unknown, path: string): void {
   asStringOrNull(version.fallbackUrl, `${path}.fallbackUrl`);
   asPulled(version.pulled, `${path}.pulled`);
   asIntegerArray(version.notWorkingOn, `${path}.notWorkingOn`);
+  if (version.notWorkingFrom !== undefined) {
+    asSafeInteger(version.notWorkingFrom, `${path}.notWorkingFrom`);
+  }
   // Optional: only a tool has it, so absence is fine, presence is checked.
   if (version.startFile !== undefined) {
     asStringOrNull(version.startFile, `${path}.startFile`);

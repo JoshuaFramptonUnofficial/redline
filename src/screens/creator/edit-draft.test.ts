@@ -41,7 +41,7 @@ function mod(change: Partial<CreatorMod> = {}): CreatorMod {
         gameBuild: 100,
         date: "2026-12-01",
         notes: "First.",
-        notWorkingOn: [],
+        notWorkingOn: [], notWorkingFrom: null,
         published: true,
         isNewestPublished: true,
       },
@@ -56,7 +56,7 @@ function edit(change: Partial<ModDraft>, from = mod()): ModDraft {
   return { ...draftFrom(from), ...change };
 }
 
-const notes = (text: string) => ({ "1.0.0": { notes: text, notWorkingOn: [], gameBuild: 100 } });
+const notes = (text: string) => ({ "1.0.0": { notes: text, notWorkingOn: [], notWorkingFrom: null, gameBuild: 100 } });
 const names = (draft: ModDraft, trusted = false) =>
   listChanges(mod(), draft, trusted).map((change) => change.name);
 
@@ -68,7 +68,7 @@ describe("counting changes", () => {
 
   it("counts each field and each version once, in the order of the page", () => {
     const draft = edit({
-      versions: { "1.0.0": { notes: "New", notWorkingOn: [101], gameBuild: 100 } },
+      versions: { "1.0.0": { notes: "New", notWorkingOn: [101], notWorkingFrom: null, gameBuild: 100 } },
       testing: true,
       updated: true,
       title: "Strider",
@@ -125,7 +125,7 @@ describe("what is sent", () => {
       license: "",
       videoLink: "",
       testing: true,
-      versions: { "1.0.0": { notes: "First.", notWorkingOn: [101], gameBuild: 100 } },
+      versions: { "1.0.0": { notes: "First.", notWorkingOn: [101], notWorkingFrom: null, gameBuild: 100 } },
     });
     expect(planSave(mod(), draft, false)).toEqual([
       { kind: "version", version: "1.0.0", changes: { notWorkingOn: [101] } },
@@ -199,6 +199,29 @@ describe("a newer copy on the server", () => {
       { kind: "version", version: "1.0.0", changes: { notes: "Mine" } },
       { kind: "mod", review: { title: "My title" } },
     ]);
+  });
+});
+
+describe("not working on", () => {
+  const marked = (from: number | null, on: number[] = []) =>
+    edit({ versions: { "1.0.0": { ...notes("First.")["1.0.0"], notWorkingOn: on, notWorkingFrom: from } } });
+
+  it("saves a build with every newer one, and takes it off again", () => {
+    expect(planSave(mod(), marked(101), false)).toEqual([
+      { kind: "version", version: "1.0.0", changes: { notWorkingFrom: 101 } },
+    ]);
+    const saved = mod({ versions: [{ ...mod().versions[0], notWorkingFrom: 101 }] });
+    expect(planSave(saved, marked(null), false)).toEqual([
+      { kind: "version", version: "1.0.0", changes: { notWorkingFrom: null } },
+    ]);
+  });
+
+  it("keeps the marks together on a newer copy", () => {
+    const theirs = mod({ versions: [{ ...mod().versions[0], notWorkingOn: [102] }] });
+    expect(rebaseDraft(mod(), theirs, marked(101)).versions["1.0.0"]).toMatchObject({
+      notWorkingOn: [],
+      notWorkingFrom: 101,
+    });
   });
 });
 

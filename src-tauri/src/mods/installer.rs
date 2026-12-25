@@ -611,7 +611,7 @@ fn select_version<'a>(
             entry.pulled.is_none()
                 && !is_hash_blocked(&entry.bundle_sha256, never_install_hashes)
                 && entry.game_build <= current_build
-                && !entry.not_working_on.contains(&current_build)
+                && !entry.is_broken_on(current_build)
                 && entry.size_bytes > 0
                 && entry.size_bytes <= MAX_DOWNLOAD_BYTES
         })
@@ -2278,8 +2278,7 @@ fn select_version_for_tool_or_overlay<'a>(
         .enumerate()
         .filter(|(_, entry)| {
             let build_ok = entry.game_build == 0
-                || current_build
-                    .is_none_or(|b| entry.game_build <= b && !entry.not_working_on.contains(&b));
+                || current_build.is_none_or(|b| entry.game_build <= b && !entry.is_broken_on(b));
             entry.pulled.is_none()
                 && !is_hash_blocked(&entry.bundle_sha256, never_install_hashes)
                 && build_ok
@@ -2959,6 +2958,7 @@ mod resume_tests {
                     fallback_url: None,
                     pulled: None,
                     not_working_on: Vec::new(),
+                    not_working_from: None,
                     start_file: None,
                     signature_paths: None,
                 }],

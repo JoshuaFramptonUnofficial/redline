@@ -1,3 +1,4 @@
+import { isBrokenOn } from "@/catalogue/broken-builds";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compass, Cpu, Home, LayoutGrid, MessageSquare } from "lucide-react";
 import { bridge } from "@/bridge";
@@ -3329,10 +3330,8 @@ export default function App() {
       marked:
         entry?.marked ??
         (readyGame.build !== null &&
-          Boolean(
-            openListing.versions
-              .find((v) => v.version === diskMod.version)
-              ?.notWorkingOn.includes(readyGame.build),
+          openListing.versions.some(
+            (v) => v.version === diskMod.version && isBrokenOn(v, readyGame.build!),
           )),
       markedLatestVersion,
     };

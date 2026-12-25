@@ -1,5 +1,6 @@
 // The pure rules of editing a mod: what changed, what goes live at once, what is reviewed first,
 // what is sent, and how typed text survives a newer copy.
+import { brokenBuildsText } from "@/catalogue/broken-builds";
 import type {
   CreatorMod,
   CreatorVersion,
@@ -36,6 +37,7 @@ export interface DraftPicture {
 export interface VersionDraft {
   notes: string;
   notWorkingOn: number[];
+  notWorkingFrom: number | null;
   gameBuild: number;
 }
 
@@ -109,6 +111,7 @@ function versionDraft(version: CreatorVersion): VersionDraft {
   return {
     notes: version.notes,
     notWorkingOn: [...version.notWorkingOn].sort((a, b) => a - b),
+    notWorkingFrom: version.notWorkingFrom,
     gameBuild: version.gameBuild,
   };
 }
@@ -164,6 +167,9 @@ function versionChanges(base: VersionDraft, draft: VersionDraft): Omit<VersionCh
     ...(sameList(base.notWorkingOn, draft.notWorkingOn)
       ? {}
       : { notWorkingOn: draft.notWorkingOn }),
+    ...(base.notWorkingFrom !== draft.notWorkingFrom
+      ? { notWorkingFrom: draft.notWorkingFrom }
+      : {}),
     ...(base.gameBuild !== draft.gameBuild ? { gameBuild: draft.gameBuild } : {}),
   };
 }
@@ -400,9 +406,8 @@ function shown(field: DraftField, draft: ModDraft): string {
 }
 
 function shownVersion(draft: VersionDraft): string {
-  const broken =
-    draft.notWorkingOn.length > 0 ? `, not working on ${draft.notWorkingOn.join(", ")}` : "";
-  return `Build ${draft.gameBuild}${broken}. ${draft.notes.trim() || "No notes"}`;
+  const broken = brokenBuildsText(draft);
+  return `Build ${draft.gameBuild}${broken ? `, not working on ${broken}` : ""}. ${draft.notes.trim() || "No notes"}`;
 }
 
 /** What somebody changed on the server between the opened copy and the newer one. */
@@ -459,7 +464,10 @@ export function rebaseDraft(opened: CreatorMod, newer: CreatorMod, draft: ModDra
     if (!was || !here) continue;
     const changes = versionChanges(was, here);
     if (changes.notes !== undefined) next.versions[version].notes = here.notes;
-    if (changes.notWorkingOn) next.versions[version].notWorkingOn = here.notWorkingOn;
+    if (changes.notWorkingOn || changes.notWorkingFrom !== undefined) {
+      next.versions[version].notWorkingOn = here.notWorkingOn;
+      next.versions[version].notWorkingFrom = here.notWorkingFrom;
+    }
     if (changes.gameBuild !== undefined) next.versions[version].gameBuild = here.gameBuild;
   }
   return next;

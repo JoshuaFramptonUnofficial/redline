@@ -1,3 +1,4 @@
+import { isBrokenOn } from "@/catalogue/broken-builds";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Calendar,
@@ -1538,7 +1539,7 @@ export function ModPage({
             <div className="flex max-w-[720px] flex-col gap-4">
               {sortedVersions.map((version) => {
                 const isMarked =
-                  gameBuild !== null && version.notWorkingOn.includes(gameBuild);
+                  gameBuild !== null && isBrokenOn(version, gameBuild);
                 return (
                   <article
                     key={version.version}
@@ -1675,7 +1676,7 @@ export function ModPage({
                 const isTooNew =
                   gameBuild !== null && version.gameBuild > gameBuild;
                 const isMarked =
-                  gameBuild !== null && version.notWorkingOn.includes(gameBuild);
+                  gameBuild !== null && isBrokenOn(version, gameBuild);
 
                 return (
                   <div

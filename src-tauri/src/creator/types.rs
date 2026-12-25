@@ -91,6 +91,7 @@ pub struct CreatorVersion {
     pub date: String,
     pub notes: String,
     pub not_working_on: Vec<u64>,
+    pub not_working_from: Option<u64>,
     pub published: bool,
     pub is_newest_published: bool,
 }
@@ -244,6 +245,12 @@ pub struct VersionChanges {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_working_on: Option<Vec<u64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sent"
+    )]
+    pub not_working_from: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_build: Option<u64>,
 }

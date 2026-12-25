@@ -673,7 +673,7 @@ fn odd_values_are_refused_before_any_request() {
 #[test]
 fn a_version_edit_and_the_picture_order_go_to_their_own_routes() {
     let world = unlocked(|_| (200, json!({ "mod": a_mod("Walker"), "revision": "r2" })));
-    let edit = json!({ "revision": "r1", "notes": "", "notWorkingOn": [101], "gameBuild": 100 });
+    let edit = json!({ "revision": "r1", "notes": "", "notWorkingOn": [101], "notWorkingFrom": 105, "gameBuild": 100 });
     let parsed = serde_json::from_value(edit.clone()).unwrap();
     run(mods::save_version(
         &world.server,
@@ -688,6 +688,18 @@ fn a_version_edit_and_the_picture_order_go_to_their_own_routes() {
         format!("PATCH mods/{MOD}/versions/1.0.0-beta+2")
     );
     assert_eq!(world.last().json(), edit);
+    // Taking the mark off is sent as null, not left out.
+    let clear = json!({ "revision": "r1", "notWorkingFrom": null });
+    let parsed = serde_json::from_value(clear.clone()).unwrap();
+    run(mods::save_version(
+        &world.server,
+        &world.runtime,
+        MOD,
+        "1.0.0",
+        &parsed,
+    ))
+    .unwrap();
+    assert_eq!(world.last().json(), clear);
 
     let order = ["https://files.wotwmods.download/pics/a/1.webp".to_string()];
     run(mods::save_pictures(

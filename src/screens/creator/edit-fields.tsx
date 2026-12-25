@@ -1,11 +1,19 @@
 // The editors that stand where the mod page shows the same thing.
 import { useState } from "react";
-import { ArrowLeft, ArrowRight, ImageOff, ImagePlus, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, ImageOff, ImagePlus, Trash2, X } from "lucide-react";
 import type { CreatorBuild, CreatorMod } from "@/bridge/creator";
+import {
+  addBrokenBuild,
+  brokenBuildRows,
+  isBrokenOn,
+  removeBrokenBuild,
+  setAndNewer,
+} from "@/catalogue/broken-builds";
 import {
   Chips,
   Field,
   IconButton,
+  Segmented,
   Select,
   TextArea,
   TextField,
@@ -329,9 +337,6 @@ export function EditNotes({
   );
 }
 
-/** How many builds are offered for "Not working on"; the ones that are chosen always show. */
-const BUILDS_SHOWN = 8;
-
 export function buildOptions(builds: readonly CreatorBuild[], current: number): SelectOption[] {
   const options = builds.map(({ build, latest }) => ({
     id: String(build),
@@ -342,13 +347,10 @@ export function buildOptions(builds: readonly CreatorBuild[], current: number): 
     : [...options, { id: String(current), label: String(current) }];
 }
 
-export function brokenBuildOptions(
-  builds: readonly CreatorBuild[],
-  chosen: readonly number[],
-): SelectOption[] {
-  const shown = new Set([...builds.slice(0, BUILDS_SHOWN).map(({ build }) => build), ...chosen]);
-  return [...shown].sort((a, b) => b - a).map((build) => ({ id: String(build), label: String(build) }));
-}
+const SCOPES = [
+  { id: "newer", label: "And newer" },
+  { id: "only", label: "Only this build" },
+];
 
 /** Under one line of the version history: the build it was made for, and where it breaks. */
 export function EditVersionBuilds({
@@ -357,6 +359,11 @@ export function EditVersionBuilds({
   builds,
   onChange,
 }: Omit<EditVersionProps, "disabled"> & { builds: readonly CreatorBuild[] }) {
+  const broken = brokenBuildRows(draft);
+  const free = buildOptions(
+    builds.filter(({ build }) => !isBrokenOn(draft, build)),
+    0,
+  );
   return (
     <div className="grid w-full gap-4 border-t border-line pt-3 md:grid-cols-[14rem_minmax(0,1fr)]">
       <Field label="Made for game build">
@@ -368,12 +375,36 @@ export function EditVersionBuilds({
         />
       </Field>
       <Field label="Not working on">
-        <Chips
-          label={`Builds ${version} does not work on`}
-          options={brokenBuildOptions(builds, draft.notWorkingOn)}
-          value={draft.notWorkingOn.map(String)}
-          onChange={(ids) => onChange({ notWorkingOn: ids.map(Number).sort((a, b) => a - b) })}
-        />
+        <div className="flex flex-col gap-2">
+          {free.length > 0 ? (
+            <Select
+              label={`Add a build ${version} does not work on`}
+              options={free}
+              value={null}
+              onChange={(id) => onChange(addBrokenBuild(draft, Number(id)))}
+              placeholder={broken.length === 0 ? "Works on every build" : "Add another build"}
+            />
+          ) : null}
+          {broken.map(({ build, andNewer }) => (
+            <div
+              key={build}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-line py-1 pr-1 pl-3"
+            >
+              <span className="min-w-0 flex-1 text-text tabular-nums">{build}</span>
+              <Segmented
+                label={`Builds after ${build}`}
+                options={SCOPES}
+                value={andNewer ? "newer" : "only"}
+                onChange={(id) => onChange(setAndNewer(draft, build, id === "newer"))}
+              />
+              <IconButton
+                icon={X}
+                label={`Remove ${build}`}
+                onClick={() => onChange(removeBrokenBuild(draft, build))}
+              />
+            </div>
+          ))}
+        </div>
       </Field>
     </div>
   );

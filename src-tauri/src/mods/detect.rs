@@ -780,6 +780,7 @@ mod tests {
                     fallback_url: None,
                     pulled: spec.pulled,
                     not_working_on: Vec::new(),
+                    not_working_from: None,
                     start_file: None,
                     signature_paths: spec
                         .signature

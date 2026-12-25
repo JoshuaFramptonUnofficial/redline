@@ -292,6 +292,9 @@ pub struct Version {
     pub fallback_url: Option<String>,
     pub pulled: Option<PulledReason>,
     pub not_working_on: Vec<u64>,
+    /// It does not work on this build and every newer one, whether the list knows them or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_working_from: Option<u64>,
     /// Only a tool has this; it is left out entirely for mods and packs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_file: Option<String>,
@@ -300,6 +303,14 @@ pub struct Version {
     /// Absent means "no signature", so an older catalogue still reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_paths: Option<Vec<String>>,
+}
+
+impl Version {
+    /// Whether its creator or an admin marked it as not working on this game build.
+    pub fn is_broken_on(&self, build: u64) -> bool {
+        self.not_working_on.contains(&build)
+            || self.not_working_from.is_some_and(|from| build >= from)
+    }
 }
 
 /// Why a released file was pulled from the list.

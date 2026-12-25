@@ -262,6 +262,9 @@ pub async fn save_version(
         }
         builds.iter().try_for_each(|build| check_build(*build))?;
     }
+    if let Some(Some(build)) = changes.not_working_from {
+        check_build(build)?;
+    }
     if let Some(build) = changes.game_build {
         check_build(build)?;
     }

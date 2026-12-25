@@ -275,6 +275,10 @@ describe("sortVersionsNewestFirst and isVersionDownloadableOnBuild", () => {
     expect(isVersionDownloadableOnBuild(newer, NEXT_BUILD)).toBe(true);
     expect(isVersionDownloadableOnBuild(marked, CURRENT_BUILD)).toBe(false);
     expect(isVersionDownloadableOnBuild(marked, NEXT_BUILD)).toBe(true);
+    const open = makeVersion({ gameBuild: OLD_BUILD, notWorkingFrom: CURRENT_BUILD });
+    expect(isVersionDownloadableOnBuild(open, OLD_BUILD)).toBe(true);
+    expect(isVersionDownloadableOnBuild(open, CURRENT_BUILD)).toBe(false);
+    expect(isVersionDownloadableOnBuild(open, NEXT_BUILD + 1)).toBe(false);
     expect(isVersionDownloadableOnBuild(removed, CURRENT_BUILD)).toBe(false);
     expect(isVersionDownloadableOnBuild(unsafe, null)).toBe(false);
     expect(isVersionDownloadableOnBuild(newer, null)).toBe(true);

@@ -1,3 +1,4 @@
+import { isBrokenOn } from "@/catalogue/broken-builds";
 import type {
   GameFolderDetection,
   InstallProgressEvent,
@@ -215,7 +216,7 @@ export function resolveInstalledVersionMarks(
   }
 
   return {
-    marked: record.notWorkingOn.includes(gameBuild),
+    marked: isBrokenOn(record, gameBuild),
     needsNewerGame: record.gameBuild > gameBuild,
   };
 }

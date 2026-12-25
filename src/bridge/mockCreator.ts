@@ -78,6 +78,7 @@ function toCreatorMod(listing: CatalogueListing): CreatorMod {
       date: version.date,
       notes: version.notes,
       notWorkingOn: [...version.notWorkingOn],
+      notWorkingFrom: version.notWorkingFrom ?? null,
       published: true,
       isNewestPublished: version === newest,
     })),
@@ -329,7 +330,7 @@ export function createMockCreator(
         throw new CreatorError("CODE_NOT_SET_UP", "Two-factor codes are not set up.");
       }
       if (wrongCodes >= MAX_WRONG_CODES) {
-        throw new CreatorError("MFA_LOCKED", "Too many wrong codes. Try again in 15 minutes.");
+        throw new CreatorError("MFA_LOCKED", "Too many wrong codes today. Use the Creator Portal, or try again tomorrow.");
       }
       if (code.replace(/\s/g, "") !== MOCK_CODE) {
         wrongCodes += 1;
@@ -452,6 +453,7 @@ export function createMockCreator(
       if (!target) throw new CreatorError("NOT_FOUND", "That version is not there any more.");
       if (changes.notes !== undefined) target.notes = changes.notes;
       if (changes.notWorkingOn) target.notWorkingOn = [...changes.notWorkingOn];
+      if (changes.notWorkingFrom !== undefined) target.notWorkingFrom = changes.notWorkingFrom;
       if (changes.gameBuild !== undefined) target.gameBuild = changes.gameBuild;
       entry.revision += 1;
       return saved(entry);

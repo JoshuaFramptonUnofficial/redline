@@ -65,6 +65,8 @@ export interface CreatorVersion {
   date: string;
   notes: string;
   notWorkingOn: number[];
+  /** Not on this build and every newer one. */
+  notWorkingFrom: number | null;
   published: boolean;
   isNewestPublished: boolean;
 }
@@ -169,6 +171,7 @@ export interface VersionChanges {
   revision: string;
   notes?: string;
   notWorkingOn?: number[];
+  notWorkingFrom?: number | null;
   gameBuild?: number;
 }
 

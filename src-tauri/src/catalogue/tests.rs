@@ -118,6 +118,8 @@ fn good_signature_accepts_every_field() {
     assert_eq!(module3.versions[0].fallback_url, None);
     assert_eq!(module3.versions[0].pulled, None);
     assert_eq!(module3.versions[0].not_working_on, vec![28593306]);
+    assert!(module3.versions[0].is_broken_on(28593306));
+    assert!(!module3.versions[0].is_broken_on(28593307));
     assert_eq!(module3.versions[0].start_file, None);
     assert_eq!(module3.versions[1].pulled, Some(PulledReason::Removed));
     assert_eq!(
