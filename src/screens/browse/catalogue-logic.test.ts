@@ -113,6 +113,7 @@ describe("kinds", () => {
   it("formats known, tool, and unknown future categories", () => {
     expect(kindLabel("tripod_skin", "mod")).toBe("Tripod skin");
     expect(kindLabel("ui_theme", "mod")).toBe("UI theme");
+    expect(kindLabel("ui-theme", "mod")).toBe("UI theme");
     expect(kindLabel("utilities", "tool")).toBe("Tool");
     expect(kindLabel("script", "overlay")).toBe("Overlay");
     expect(kindLabel("game_mode", "mod")).toBe("Game Mode");
@@ -506,6 +507,14 @@ describe("filterAndSortListings", () => {
       favourites: new Set(),
     });
     expect(matchedTool).toHaveLength(1);
+
+    // The mods list spells categories both ways.
+    const dashed = { ...customTool, id: "a.hud", kind: "mod" as const, category: "ui-theme" };
+    const matchedTheme = filterAndSortListings([dashed], filtersWith({ kinds: ["ui_theme"] }), {
+      gameBuild: CURRENT_BUILD,
+      favourites: new Set(),
+    });
+    expect(matchedTheme).toHaveLength(1);
   });
 
   it("searches across title, creator, co-owners, description, category, and kind label", () => {

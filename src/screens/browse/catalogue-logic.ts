@@ -1,6 +1,6 @@
 import { isListingFeatured } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
-import { kindLabel } from "./kinds";
+import { kindId, kindLabel } from "./kinds";
 
 export const APPROVED_IMAGE_ORIGIN = "https://files.wotwmods.download";
 
@@ -420,7 +420,7 @@ function matchesKind(listing: CatalogueListing, kinds: readonly string[]): boole
   if (kinds.length === 0) return true;
   if (kinds.includes("tool") && listing.kind === "tool") return true;
   if (kinds.includes("overlay") && listing.kind === "overlay") return true;
-  return kinds.includes(listing.category);
+  return kinds.includes(kindId(listing.category));
 }
 
 function matchesSearch(listing: CatalogueListing, query: string): boolean {

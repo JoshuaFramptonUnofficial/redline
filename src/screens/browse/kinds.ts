@@ -27,12 +27,17 @@ const KIND_LABELS = new Map<string, string>(
   MOD_KINDS.map((option) => [option.id, option.label]),
 );
 
+/** The id in MOD_KINDS for a category: some mods are listed as "ui-theme", others as "ui_theme". */
+export function kindId(category: string): string {
+  return category.trim().toLowerCase().replace(/-/g, "_");
+}
+
 /** Human label for a listing's category/kind, with a title-cased fallback for future categories. */
 export function kindLabel(category: string, kind: ListingKind): string {
   if (kind === "tool") return "Tool";
   if (kind === "overlay") return "Overlay";
 
-  const known = KIND_LABELS.get(category);
+  const known = KIND_LABELS.get(kindId(category));
   if (known) return known;
 
   const trimmed = category.trim();
