@@ -11,6 +11,43 @@ use std::path::PathBuf;
 /// Name of Redline's own folder under the config and data base folders.
 pub const APP_DIR_NAME: &str = if cfg!(windows) { "Redline" } else { "redline" };
 
+/// `N` unpredictable bytes from the operating system, for secrets.
+#[cfg(windows)]
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    use windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG;
+    use windows_sys::Win32::Security::Cryptography::BCryptGenRandom;
+
+    let mut bytes = [0u8; N];
+    let len = u32::try_from(N).map_err(|_| "Too many random bytes at once.".to_string())?;
+    // SAFETY: the pointer and length describe `bytes`, and no algorithm handle is needed with
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(bytes)
+    } else {
+        Err("Windows could not make a random number.".to_string())
+    }
+}
+
+/// `N` unpredictable bytes from the operating system, for secrets.
+#[cfg(not(windows))]
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    use std::io::Read as _;
+
+    let mut bytes = [0u8; N];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| "Your system could not make a random number.".to_string())?;
+    Ok(bytes)
+}
+
 /// The player's home folder from `HOME`; only an absolute, non-empty value counts.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn home_dir() -> Option<PathBuf> {

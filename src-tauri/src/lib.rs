@@ -2146,14 +2146,23 @@ async fn account_get_session(app: tauri::AppHandle) -> Option<account::PlayerAcc
 #[tauri::command]
 async fn account_start_discord_login(
     app: tauri::AppHandle,
+    sign_in: tauri::State<'_, account::SignInRuntime>,
 ) -> Result<account::StartLoginResult, String> {
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    let started = account::start_discord_login(&api_base, policy).await?;
-    account::open_authorize_url_in_browser(&started.authorize_url)?;
+    let started = account::start_discord_login(&sign_in, &api_base, policy).await?;
+    account::open_authorize_url_in_browser(&started.authorize_url).inspect_err(|_| {
+        sign_in.cancel();
+    })?;
     if let Ok(dir) = state_dir(&app) {
         logging::log_event(&dir, "account_login_start", &[("outcome", "ok")]);
     }
     Ok(started)
+}
+
+/// Stops waiting for a started sign-in: a code or link that comes later does nothing.
+#[tauri::command]
+fn account_cancel_login(sign_in: tauri::State<'_, account::SignInRuntime>) {
+    sign_in.cancel();
 }
 
 /// Exchanges a one-time sign-in code for a persistent player session stored in `player-session.json`.
@@ -2161,10 +2170,11 @@ async fn account_start_discord_login(
 async fn account_complete_login(
     code: String,
     app: tauri::AppHandle,
+    sign_in: tauri::State<'_, account::SignInRuntime>,
 ) -> Result<account::PlayerAccount, String> {
     let dir = state_dir(&app)?;
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
-    let account = account::complete_login(&dir, &api_base, policy, &code).await?;
+    let account = account::complete_login(&sign_in, &dir, &api_base, policy, &code).await?;
     {
         let _write_guard = state::lock_state_writes();
         let mut saved = state::load_state(&dir);
@@ -3228,6 +3238,7 @@ pub fn run() {
         .manage(reports::ReportsRuntime::default())
         .manage(updater::UpdaterRuntime::default())
         .manage(deep_link::DeepLinkRuntime::default())
+        .manage(account::SignInRuntime::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
@@ -3326,6 +3337,7 @@ pub fn run() {
         deep_link::auth_deep_link_ready,
         account_get_session,
         account_start_discord_login,
+        account_cancel_login,
         account_complete_login,
         account_logout,
         account_dismiss_prompt,
@@ -3425,6 +3437,7 @@ pub fn run() {
         deep_link::auth_deep_link_ready,
         account_get_session,
         account_start_discord_login,
+        account_cancel_login,
         account_complete_login,
         account_logout,
         account_dismiss_prompt,

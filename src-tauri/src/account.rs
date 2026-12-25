@@ -10,10 +10,16 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest as _;
+use sha2::Sha256;
 
 use crate::catalogue::fetch::ApiHostPolicy;
 use crate::catalogue::fetch::build_api_endpoint;
@@ -29,6 +35,82 @@ const SESSION_TEMP_FILE_NAME: &str = "player-session.json.tmp";
 const MAX_SESSION_BYTES: u64 = 64 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long a started sign-in can still be finished: 10 minutes in the browser, then 5 for the code.
+const SIGN_IN_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+const START_FIRST_MESSAGE: &str =
+    "Click Sign in with Discord first, then paste the code your browser shows.";
+const TOO_LATE_MESSAGE: &str = "This sign-in took too long. Start it again.";
+
+/// One started sign-in. It has no `Debug`, so its secret cannot end up in a log by accident.
+struct WaitingSignIn {
+    secret: String,
+    started_at: Instant,
+}
+
+/// The sign-in that is waiting for its code. The server gives a session only to the launcher that
+/// shows the secret made here, so a code from anybody else's sign-in does nothing. The secret
+/// lives in this memory only: closing Redline ends the sign-in. Managed by Tauri.
+#[derive(Default)]
+pub struct SignInRuntime {
+    waiting: Mutex<Option<WaitingSignIn>>,
+}
+
+impl SignInRuntime {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<WaitingSignIn>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts waiting and returns the new secret. A second start replaces the first.
+    fn begin(&self) -> Result<String, String> {
+        let secret = URL_SAFE_NO_PAD.encode(crate::platform::random_bytes::<32>()?);
+        *self.lock() = Some(WaitingSignIn {
+            secret: secret.clone(),
+            started_at: Instant::now(),
+        });
+        Ok(secret)
+    }
+
+    /// The secret to finish with, or the sentence that says why there is none.
+    fn secret(&self) -> Result<String, String> {
+        let mut waiting = self.lock();
+        let Some(current) = waiting.as_ref() else {
+            return Err(START_FIRST_MESSAGE.to_string());
+        };
+        if current.started_at.elapsed() > SIGN_IN_WINDOW {
+            *waiting = None;
+            return Err(TOO_LATE_MESSAGE.to_string());
+        }
+        Ok(current.secret.clone())
+    }
+
+    /// Stops waiting, unless a newer sign-in has started since.
+    fn end(&self, secret: &str) {
+        let mut waiting = self.lock();
+        if waiting.as_ref().is_some_and(|w| w.secret == secret) {
+            *waiting = None;
+        }
+    }
+
+    /// The player gave up on the sign-in.
+    pub fn cancel(&self) {
+        *self.lock() = None;
+    }
+
+    /// True from a start until it is finished or cancelled. A sign-in that took too long still
+    /// counts, so its link gets the sentence that says so.
+    pub fn is_waiting(&self) -> bool {
+        self.lock().is_some()
+    }
+}
+
+/// SHA-256 of the secret's text as lower-case hex: all the server is told at the start.
+fn secret_hash(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// Role flags attached to a signed-in Discord player account (future-ready for creator/admin perks).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,8 +383,15 @@ struct PlayerSupportResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartLoginBody<'a> {
+    secret_hash: &'a str,
+}
+
+#[derive(Serialize)]
 struct ExchangeCodeBody<'a> {
     code: &'a str,
+    secret: &'a str,
 }
 
 #[derive(Serialize)]
@@ -528,15 +617,35 @@ pub async fn get_session_with_refresh(
     Some(session.account)
 }
 
-/// Calls `POST /auth/launcher/discord/start` and validates the returned authorize URL.
+/// Starts a sign-in: makes its secret, tells the server the hash, and returns the checked
+/// authorize URL. Nothing is left waiting when this fails.
 pub async fn start_discord_login(
+    sign_in: &SignInRuntime,
     api_base: &str,
     policy: ApiHostPolicy,
 ) -> Result<StartLoginResult, String> {
+    let secret = sign_in.begin()?;
+    let started = request_login_start(api_base, policy, &secret_hash(&secret)).await;
+    if started.is_err() {
+        sign_in.end(&secret);
+    }
+    started
+}
+
+/// Calls `POST /auth/launcher/discord/start` and validates the returned authorize URL.
+async fn request_login_start(
+    api_base: &str,
+    policy: ApiHostPolicy,
+    secret_hash: &str,
+) -> Result<StartLoginResult, String> {
     let endpoint = build_api_endpoint(api_base, "/auth/launcher/discord/start", policy)?;
     let client = build_http_client()?;
+    let body = serde_json::to_vec(&StartLoginBody { secret_hash })
+        .map_err(|_| "Could not start Discord sign-in right now.".to_string())?;
     let response = client
         .post(endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
         .send()
         .await
         .map_err(|_| "Can't reach the Redline server right now.".to_string())?;
@@ -558,7 +667,10 @@ pub async fn start_discord_login(
 }
 
 /// Exchanges a one-time code via `POST /auth/launcher/discord/exchange` and persists the session.
+/// Needs a sign-in this launcher started. A refused code leaves that sign-in waiting, so the
+/// right code still works after a wrong one.
 pub async fn complete_login(
+    sign_in: &SignInRuntime,
     config_dir: &Path,
     api_base: &str,
     policy: ApiHostPolicy,
@@ -568,10 +680,14 @@ pub async fn complete_login(
     if trimmed.len() < 8 || trimmed.len() > 200 {
         return Err("Enter a valid sign-in code from your browser.".to_string());
     }
+    let secret = sign_in.secret()?;
     let endpoint = build_api_endpoint(api_base, "/auth/launcher/discord/exchange", policy)?;
     let client = build_http_client()?;
-    let body = serde_json::to_vec(&ExchangeCodeBody { code: trimmed })
-        .map_err(|_| "Could not encode sign-in code.".to_string())?;
+    let body = serde_json::to_vec(&ExchangeCodeBody {
+        code: trimmed,
+        secret: &secret,
+    })
+    .map_err(|_| "Could not encode sign-in code.".to_string())?;
     let response = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -587,6 +703,8 @@ pub async fn complete_login(
             "That sign-in code is invalid or expired.",
         ));
     }
+    // The server has used the code up, whatever happens next.
+    sign_in.end(&secret);
     let session: StoredPlayerSession = serde_json::from_slice(&bytes)
         .map_err(|_| "The server returned an unexpected account response.".to_string())?;
     save_session(config_dir, &session)?;
@@ -1127,6 +1245,8 @@ mod tests {
         let dir = TempDir::new("loopback-e2e");
         let saw_auth = Arc::new(Mutex::new(Vec::<String>::new()));
         let saw_auth_clone = Arc::clone(&saw_auth);
+        let started_hash = Mutex::new(None::<String>);
+        let sign_in = SignInRuntime::default();
 
         let (base_url, _server) = spawn_mock_server(move |method, path, auth, body| {
             if let Some(h) = auth {
@@ -1136,12 +1256,27 @@ mod tests {
                     .push(format!("{method} {path} -> {h}"));
             }
             match (method, path) {
-                ("POST", "/auth/launcher/discord/start") => (
-                    200,
-                    r#"{"authorizeUrl":"https://discord.com/oauth2/authorize?client_id=1&state=s","expiresAt":"2026-12-24T12:00:00Z"}"#.to_string(),
-                ),
+                ("POST", "/auth/launcher/discord/start") => {
+                    let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert!(sent.get("secret").is_none());
+                    *started_hash.lock().unwrap() = sent["secretHash"].as_str().map(str::to_string);
+                    (
+                        200,
+                        r#"{"authorizeUrl":"https://discord.com/oauth2/authorize?client_id=1&state=s","expiresAt":"2026-12-24T12:00:00Z"}"#.to_string(),
+                    )
+                }
                 ("POST", "/auth/launcher/discord/exchange") => {
-                    assert!(body.contains("valid_code_1234"));
+                    let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let secret = sent["secret"].as_str().unwrap_or_default();
+                    if sent["code"] != "valid_code_1234"
+                        || Some(secret_hash(secret)) != *started_hash.lock().unwrap()
+                    {
+                        return (
+                            400,
+                            r#"{"error":{"code":"INVALID_EXCHANGE_CODE","message":"Wrong code."}}"#
+                                .to_string(),
+                        );
+                    }
                     (
                         200,
                         r#"{"token":"rlp_live_token_9999999999","expiresAt":"2027-03-24T00:00:00Z","account":{"id":"acct-9","discordId":"987654321","displayName":"Commander","avatarUrl":null,"roles":{"creator":true,"admin":false},"createdAt":"2026-12-24T00:00:00Z"}}"#.to_string(),
@@ -1182,7 +1317,17 @@ mod tests {
         });
 
         rt.block_on(async {
-            let started = start_discord_login(&base_url, ApiHostPolicy::LoopbackOnly)
+            let too_early = complete_login(
+                &sign_in,
+                dir.path(),
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "valid_code_1234",
+            )
+            .await;
+            assert_eq!(too_early, Err(START_FIRST_MESSAGE.to_string()));
+
+            let started = start_discord_login(&sign_in, &base_url, ApiHostPolicy::LoopbackOnly)
                 .await
                 .expect("start");
             assert!(
@@ -1191,7 +1336,20 @@ mod tests {
                     .starts_with("https://discord.com/oauth2/authorize")
             );
 
+            let planted = complete_login(
+                &sign_in,
+                dir.path(),
+                &base_url,
+                ApiHostPolicy::LoopbackOnly,
+                "somebody_elses_code",
+            )
+            .await;
+            assert_eq!(planted, Err("Wrong code.".to_string()));
+            assert!(sign_in.is_waiting());
+            assert!(load_session(dir.path()).is_none());
+
             let acct = complete_login(
+                &sign_in,
                 dir.path(),
                 &base_url,
                 ApiHostPolicy::LoopbackOnly,
@@ -1199,6 +1357,7 @@ mod tests {
             )
             .await
             .expect("exchange");
+            assert!(!sign_in.is_waiting());
             assert_eq!(acct.display_name, "Commander");
             assert!(acct.roles.creator);
 
@@ -1291,6 +1450,72 @@ mod tests {
                 .all(|line| line.ends_with("Bearer rlp_live_token_9999999999"))
         );
         assert!(headers.len() >= 8);
+    }
+
+    #[test]
+    fn a_sign_in_secret_is_new_each_time_and_only_the_newest_counts() {
+        let sign_in = SignInRuntime::default();
+        assert!(!sign_in.is_waiting());
+        assert_eq!(sign_in.secret(), Err(START_FIRST_MESSAGE.to_string()));
+
+        let first = sign_in.begin().expect("first");
+        let second = sign_in.begin().expect("second");
+        assert_ne!(first, second);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&second).expect("decode").len(), 32);
+        assert_eq!(sign_in.secret().as_ref(), Ok(&second));
+
+        // The first one failing or finishing late does not end the second.
+        sign_in.end(&first);
+        assert!(sign_in.is_waiting());
+        sign_in.end(&second);
+        assert!(!sign_in.is_waiting());
+
+        sign_in.begin().expect("third");
+        sign_in.cancel();
+        assert_eq!(sign_in.secret(), Err(START_FIRST_MESSAGE.to_string()));
+    }
+
+    #[test]
+    fn a_sign_in_that_took_too_long_says_so_once_and_ends() {
+        let sign_in = SignInRuntime::default();
+        sign_in.begin().expect("begin");
+        let Some(long_ago) = Instant::now().checked_sub(SIGN_IN_WINDOW + Duration::from_secs(1))
+        else {
+            return; // This PC started less than 15 minutes ago.
+        };
+        sign_in.lock().as_mut().expect("waiting").started_at = long_ago;
+        assert!(sign_in.is_waiting());
+        assert_eq!(sign_in.secret(), Err(TOO_LATE_MESSAGE.to_string()));
+        assert!(!sign_in.is_waiting());
+    }
+
+    #[test]
+    fn a_start_the_server_refuses_leaves_nothing_waiting() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (base_url, _server) = spawn_mock_server(|_, _, _, _| {
+            (
+                503,
+                r#"{"error":{"code":"PLAYER_AUTH_UNAVAILABLE","message":"Not now."}}"#.to_string(),
+            )
+        });
+        let sign_in = SignInRuntime::default();
+        rt.block_on(async {
+            let started =
+                start_discord_login(&sign_in, &base_url, ApiHostPolicy::LoopbackOnly).await;
+            assert_eq!(started, Err("Not now.".to_string()));
+        });
+        assert!(!sign_in.is_waiting());
+    }
+
+    #[test]
+    fn the_secret_hash_is_lower_case_hex_sha256_of_the_text() {
+        assert_eq!(
+            secret_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

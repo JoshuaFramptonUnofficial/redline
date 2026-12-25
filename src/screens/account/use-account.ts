@@ -140,16 +140,17 @@ export function useAccount(options: UseAccountOptions) {
     }
   }, []);
 
-  // The browser hands the sign-in code back through a `wotwmods://auth` link, possibly before
-  // this window was listening.
+  // The browser hands the sign-in code back through a `wotwmods://auth` link. A link that had to
+  // start Redline first comes too late: closing Redline ended the sign-in.
   useEffect(() => {
-    const receive = (code: string) => {
+    const stop = bridge.account.onAuthCode((code) => {
       setSheetOpen(true);
       void completeLogin(code);
-    };
-    const stop = bridge.account.onAuthCode(receive);
-    void bridge.account.readyAuthDeepLink().then((code) => {
-      if (code) receive(code);
+    });
+    void bridge.account.readyAuthDeepLink().then(async (missed) => {
+      if (!missed || (await bridge.account.getSession())) return;
+      setAuthError("Redline was closed during the sign-in. Click Sign in with Discord to try again.");
+      setSheetOpen(true);
     });
     return stop;
   }, [completeLogin]);
@@ -158,6 +159,8 @@ export function useAccount(options: UseAccountOptions) {
     setAuthBusy(true);
     setAuthError(null);
     setAuthSuccessMessage(null);
+    // A new start replaces the one before it, also when it fails.
+    setWaitingForBrowser(false);
     try {
       await bridge.account.startDiscordLogin();
       setWaitingForBrowser(true);
@@ -166,6 +169,12 @@ export function useAccount(options: UseAccountOptions) {
     } finally {
       setAuthBusy(false);
     }
+  }, []);
+
+  const cancelLogin = useCallback(async () => {
+    setWaitingForBrowser(false);
+    setAuthError(null);
+    await bridge.account.cancelLogin().catch(() => {});
   }, []);
 
   const logout = useCallback(async () => {
@@ -414,6 +423,7 @@ export function useAccount(options: UseAccountOptions) {
     authError,
     authSuccessMessage,
     startLogin,
+    cancelLogin,
     completeLogin,
     logout,
     syncData,

@@ -55,6 +55,11 @@ describe("account bridge stand-in", () => {
   it("needs a sign-in and ends the session on sign-out", async () => {
     const account = createMockAccount();
     await expect(account.pullSync()).rejects.toThrow("Sign in with Discord");
+    await expect(account.completeLogin("abcdefgh1234")).rejects.toThrow("Sign in with Discord first");
+    await account.startDiscordLogin();
+    await account.cancelLogin();
+    await expect(account.completeLogin("abcdefgh1234")).rejects.toThrow("Sign in with Discord first");
+    await account.startDiscordLogin();
     await account.completeLogin("abcdefgh1234");
     await expect(account.pullSync()).resolves.toMatchObject({ version: 0 });
     await account.logout();

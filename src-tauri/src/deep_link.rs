@@ -14,14 +14,16 @@ use std::sync::Mutex;
 
 use tauri::{Emitter as _, Manager as _};
 
+use crate::account::SignInRuntime;
 use crate::catalogue::is_valid_mod_id;
 use crate::window::MAIN_WINDOW;
 
 /// The one event the interface hears for mod links. Its payload is the validated id and nothing else.
 pub const OPEN_MOD_LINK_EVENT: &str = "redline://open-mod-link";
 
-/// The event emitted when a Discord sign-in callback (`wotwmods://auth?code=...`) arrives.
-/// Its payload is the validated one-time exchange code and nothing else.
+/// The event emitted when a Discord sign-in callback (`wotwmods://auth?code=...`) arrives while a
+/// sign-in started in this window is waiting for it. Its payload is the validated one-time
+/// exchange code and nothing else.
 pub const AUTH_CODE_LINK_EVENT: &str = "redline://auth-code-link";
 
 /// The only thing a mod link may begin with. Case matters here on purpose: the website writes it
@@ -85,8 +87,20 @@ struct LinkState {
     pending: Option<String>,
     /// True once the interface has said it is listening for auth callback links.
     auth_ready: bool,
-    /// The newest auth exchange code that arrived before that.
-    pending_auth_code: Option<String>,
+    /// True when an auth callback link arrived before that: Redline was closed during the sign-in.
+    missed_auth_link: bool,
+}
+
+/// What becomes of an auth callback link.
+#[derive(Debug, PartialEq, Eq)]
+enum AuthLinkOutcome {
+    /// A sign-in is waiting for it: the interface finishes that sign-in with the code.
+    Deliver,
+    /// Redline was started by the link, so the sign-in it belongs to is gone. The code is dropped
+    /// and the interface asks the player to start again.
+    Missed,
+    /// Nobody here asked for it.
+    Ignore,
 }
 
 /// Holds links that arrive while the interface is still starting, so a cold start by a link
@@ -117,24 +131,26 @@ impl DeepLinkRuntime {
         state.pending.take()
     }
 
-    /// A validated auth exchange code has arrived. Returns it when the interface is listening;
-    /// otherwise keeps it (the newest wins) for [`Self::take_pending_auth_code`].
-    pub fn offer_auth_code(&self, code: String) -> Option<String> {
+    /// A well-formed auth callback link has arrived. A sign-in can only wait once the interface is
+    /// up, so a link before that always belongs to a sign-in that is gone.
+    fn auth_link_arrived(&self, sign_in_waiting: bool) -> AuthLinkOutcome {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.auth_ready {
-            Some(code)
+        if !state.auth_ready {
+            state.missed_auth_link = true;
+            AuthLinkOutcome::Missed
+        } else if sign_in_waiting {
+            AuthLinkOutcome::Deliver
         } else {
-            state.pending_auth_code = Some(code);
-            None
+            AuthLinkOutcome::Ignore
         }
     }
 
-    /// The interface is now listening for auth callback links: from here on codes are emitted at
-    /// once. Returns any code that arrived on cold start, once.
-    pub fn take_pending_auth_code(&self) -> Option<String> {
+    /// The interface is now listening for auth callback links. Returns, once, whether one came
+    /// before that.
+    fn mark_auth_ready(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.auth_ready = true;
-        state.pending_auth_code.take()
+        std::mem::take(&mut state.missed_auth_link)
     }
 }
 
@@ -153,10 +169,14 @@ pub fn handle_urls<'a, R: tauri::Runtime>(
                 let _ = app.emit(OPEN_MOD_LINK_EVENT, id);
             }
         } else if let Some(code) = parse_auth_link(raw) {
-            accepted = true;
-            let runtime = app.state::<DeepLinkRuntime>();
-            if let Some(code) = runtime.offer_auth_code(code) {
-                let _ = app.emit(AUTH_CODE_LINK_EVENT, code);
+            let waiting = app.state::<SignInRuntime>().is_waiting();
+            match app.state::<DeepLinkRuntime>().auth_link_arrived(waiting) {
+                AuthLinkOutcome::Deliver => {
+                    accepted = true;
+                    let _ = app.emit(AUTH_CODE_LINK_EVENT, code);
+                }
+                AuthLinkOutcome::Missed => accepted = true,
+                AuthLinkOutcome::Ignore => {}
             }
         } else {
             #[cfg(debug_assertions)]
@@ -184,11 +204,11 @@ pub fn deep_link_ready(runtime: tauri::State<'_, DeepLinkRuntime>) -> Option<Str
     runtime.mark_ready()
 }
 
-/// The interface says it is listening for auth callback links. Returns any pending cold-start
-/// exchange code once, and enables immediate emission for subsequent callbacks.
+/// The interface says it is listening for auth callback links. Returns true, once, when Redline
+/// was started by such a link: the sign-in it belongs to ended when Redline was closed.
 #[tauri::command]
-pub fn auth_deep_link_ready(runtime: tauri::State<'_, DeepLinkRuntime>) -> Option<String> {
-    runtime.take_pending_auth_code()
+pub fn auth_deep_link_ready(runtime: tauri::State<'_, DeepLinkRuntime>) -> bool {
+    runtime.mark_auth_ready()
 }
 
 #[cfg(test)]
@@ -418,20 +438,21 @@ mod tests {
     }
 
     #[test]
-    fn auth_code_buffers_before_ready_and_emits_immediately_after() {
+    fn an_auth_link_reaches_only_a_sign_in_that_waits_for_it() {
         let runtime = DeepLinkRuntime::default();
-        assert_eq!(runtime.offer_auth_code("code_one_1234".to_string()), None);
-        assert_eq!(runtime.offer_auth_code("code_two_5678".to_string()), None);
-        assert_eq!(
-            runtime.take_pending_auth_code().as_deref(),
-            Some("code_two_5678")
-        );
-        assert_eq!(runtime.take_pending_auth_code(), None);
-        assert_eq!(
-            runtime
-                .offer_auth_code("code_three_9012".to_string())
-                .as_deref(),
-            Some("code_three_9012")
-        );
+        assert!(!runtime.mark_auth_ready());
+        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
+        assert_eq!(runtime.auth_link_arrived(true), AuthLinkOutcome::Deliver);
+        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
+        assert!(!runtime.mark_auth_ready());
+    }
+
+    #[test]
+    fn an_auth_link_that_started_redline_is_reported_once_without_its_code() {
+        let runtime = DeepLinkRuntime::default();
+        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Missed);
+        assert!(runtime.mark_auth_ready());
+        assert!(!runtime.mark_auth_ready());
+        assert_eq!(runtime.auth_link_arrived(false), AuthLinkOutcome::Ignore);
     }
 }

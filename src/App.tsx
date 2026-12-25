@@ -3796,6 +3796,7 @@ export default function App() {
         authError={account.authError}
         authSuccessMessage={account.authSuccessMessage}
         onStartDiscordLogin={account.startLogin}
+        onCancelLogin={account.cancelLogin}
         onCompleteLogin={account.completeLogin}
         onLogout={account.logout}
         syncData={account.syncData}

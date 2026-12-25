@@ -148,6 +148,7 @@ export const tauriBridge: Bridge = {
   account: {
     getSession: () => invoke<PlayerAccount | null>("account_get_session").catch(() => null),
     startDiscordLogin: () => invoke<StartLoginResult>("account_start_discord_login"),
+    cancelLogin: () => invoke<void>("account_cancel_login"),
     completeLogin: (code) => invoke<PlayerAccount>("account_complete_login", { code }),
     logout: () => invoke<void>("account_logout"),
     dismissPrompt: () => invoke<void>("account_dismiss_prompt"),
@@ -164,7 +165,7 @@ export const tauriBridge: Bridge = {
       };
     },
     readyAuthDeepLink: () =>
-      invoke<string | null>("auth_deep_link_ready").catch(() => null),
+      invoke<boolean>("auth_deep_link_ready").catch(() => false),
     pullSync: () => invoke<CloudSyncData>("account_pull_sync"),
     pushSync: (payload: CloudSyncPushPayload) =>
       invoke<CloudSyncData>("account_push_sync", { payload }),

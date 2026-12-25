@@ -1680,6 +1680,7 @@ export function createMockAccount(options?: {
   let playerReports: PlayerReportSummary[] = [];
   const supportThreads = new Map<string, SupportThreadDetail>();
   const authListeners = new Set<(code: string) => void>();
+  let signInWaiting = false;
   let nextMsgSeq = 1;
 
   function requireSignedIn(): PlayerAccount {
@@ -1694,16 +1695,24 @@ export function createMockAccount(options?: {
       return session ? { ...session, roles: { ...session.roles } } : null;
     },
     async startDiscordLogin(): Promise<StartLoginResult> {
+      signInWaiting = true;
       return {
         authorizeUrl: "https://discord.com/oauth2/authorize?client_id=mock&state=mock",
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       };
+    },
+    async cancelLogin(): Promise<void> {
+      signInWaiting = false;
     },
     async completeLogin(code: string): Promise<PlayerAccount> {
       const trimmed = code.trim();
       if (trimmed.length < 8) {
         throw new Error("Enter a valid sign-in code from your browser.");
       }
+      if (!signInWaiting) {
+        throw new Error("Click Sign in with Discord first, then paste the code your browser shows.");
+      }
+      signInWaiting = false;
       session = {
         id: "mock-player-1",
         discordId: "100000000000000001",
@@ -1727,8 +1736,8 @@ export function createMockAccount(options?: {
         authListeners.delete(listener);
       };
     },
-    async readyAuthDeepLink(): Promise<string | null> {
-      return null;
+    async readyAuthDeepLink(): Promise<boolean> {
+      return false;
     },
     async pullSync(): Promise<CloudSyncData> {
       requireSignedIn();

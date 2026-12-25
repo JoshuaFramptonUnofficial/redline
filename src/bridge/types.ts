@@ -1059,11 +1059,19 @@ export interface SupportReplyResult {
 export interface AccountBridge {
   getSession(): Promise<PlayerAccount | null>;
   startDiscordLogin(): Promise<StartLoginResult>;
+  /** Stops waiting for the started sign-in. */
+  cancelLogin(): Promise<void>;
+  /** Finishes the sign-in this window started; without one it is refused. */
   completeLogin(code: string): Promise<PlayerAccount>;
   logout(): Promise<void>;
   dismissPrompt(): Promise<void>;
+  /** Calls `listener` with the code from the browser's link, only while a sign-in is waiting. */
   onAuthCode(listener: (code: string) => void): () => void;
-  readyAuthDeepLink(): Promise<string | null>;
+  /**
+   * Says this window is listening. True, once, when Redline was started by a sign-in link: it was
+   * closed during the sign-in, which has to be started again.
+   */
+  readyAuthDeepLink(): Promise<boolean>;
   pullSync(): Promise<CloudSyncData>;
   pushSync(payload: CloudSyncPushPayload): Promise<CloudSyncData>;
   listReports(): Promise<PlayerReportSummary[]>;

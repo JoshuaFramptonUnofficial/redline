@@ -2,11 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   Check,
-  ChevronDown,
-  ChevronRight,
   CloudDownload,
   CloudUpload,
-  KeyRound,
   LifeBuoy,
   LogIn,
   LogOut,
@@ -67,6 +64,7 @@ export interface AccountSheetProps {
   authError: string | null;
   authSuccessMessage?: string | null;
   onStartDiscordLogin: () => Promise<void>;
+  onCancelLogin: () => Promise<void>;
   onCompleteLogin: (code: string) => Promise<void>;
   onLogout: () => Promise<void>;
 
@@ -110,6 +108,7 @@ export function AccountSheet({
   authError,
   authSuccessMessage = null,
   onStartDiscordLogin,
+  onCancelLogin,
   onCompleteLogin,
   onLogout,
   syncData,
@@ -138,7 +137,6 @@ export function AccountSheet({
   onWithdrawReport,
 }: AccountSheetProps) {
   const [activeTab, setActiveTab] = useState<string>("sync");
-  const [showCodeBox, setShowCodeBox] = useState(false);
   const [manualCode, setManualCode] = useState("");
   const [localAuthError, setLocalAuthError] = useState<string | null>(null);
 
@@ -159,13 +157,6 @@ export function AccountSheet({
   const [withdrawTarget, setWithdrawTarget] = useState<PlayerReportSummary | null>(null);
   const [withdrawing, setWithdrawing] = useState(false);
 
-  // Automatically reveal the manual fallback code box once waiting for Discord in browser.
-  useEffect(() => {
-    if (waitingForBrowser) {
-      setShowCodeBox(true);
-    }
-  }, [waitingForBrowser]);
-
   // Reset transient state when switching accounts or closing.
   useEffect(() => {
     if (!account) {
@@ -175,7 +166,6 @@ export function AccountSheet({
     } else {
       setManualCode("");
       setLocalAuthError(null);
-      setShowCodeBox(false);
     }
   }, [account]);
 
@@ -341,29 +331,16 @@ export function AccountSheet({
               >
                 {authBusy ? "Connecting…" : "Sign in with Discord"}
               </Button>
-              <button
-                type="button"
-                onClick={() => setShowCodeBox((prev) => !prev)}
-                className="inline-flex cursor-pointer items-center gap-2 text-small text-second transition-colors hover:text-text focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
-              >
-                <KeyRound className="size-3.5" aria-hidden="true" />
-                <span>Have a sign-in code?</span>
-                {showCodeBox ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-              </button>
             </div>
 
             {waitingForBrowser ? (
               <p role="status" className="text-small text-second">
-                Waiting for Discord in your browser… if Redline doesn&apos;t pop back
-                automatically, paste the code here.
+                Waiting for Discord in your browser. If Redline doesn&apos;t come back by itself,
+                paste the code from your browser here.
               </p>
             ) : null}
 
-            {showCodeBox ? (
+            {waitingForBrowser ? (
               <form
                 onSubmit={handleCodeSubmit}
                 className="flex flex-col gap-3 border-t border-line pt-4"
@@ -380,7 +357,19 @@ export function AccountSheet({
                     disabled={authBusy}
                   />
                 </Field>
-                <div className="flex justify-end">
+                <div className="flex justify-end gap-3">
+                  <Button
+                    type="button"
+                    variant="plain"
+                    disabled={authBusy}
+                    onClick={() => {
+                      setManualCode("");
+                      setLocalAuthError(null);
+                      void onCancelLogin();
+                    }}
+                  >
+                    Cancel
+                  </Button>
                   <Button
                     type="submit"
                     variant="plain"
