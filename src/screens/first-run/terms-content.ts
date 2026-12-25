@@ -35,7 +35,7 @@ export const TERMS_SECTIONS: readonly TermsSection[] = [
   {
     id: "network",
     heading: "What leaves this PC & privacy",
-    body: "Fetches the signed mods list and downloads files you choose. Bug reports and support messages are sent only when you submit them, using Cloudflare Turnstile to stop spam.",
+    body: "Fetches the signed mods list and downloads files you choose. Sends anonymous counts: that Redline was opened, and which mod pages you view. Bug reports and support messages are sent only when you submit them, using Cloudflare Turnstile to stop spam. Signing in with Discord is optional; if you do, your Discord name and avatar, favourites, loadouts and some settings are saved on our server.",
   },
   {
     id: "younger-players",

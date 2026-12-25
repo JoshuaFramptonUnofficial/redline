@@ -692,12 +692,15 @@ export default function App() {
   // each one, and the list is read again so the mod is recognised.
   useEffect(() => bridge.mods.onModsHashed(() => void refreshMods()), [refreshMods]);
 
-  // Privacy-friendly launcher open ping: fires once per startup when online.
+  // Privacy-friendly launcher open ping: fires once per startup when online,
+  // and only after the current terms have been accepted.
+  const termsAccepted =
+    snapshot !== null && snapshot.termsAcceptedVersion >= snapshot.termsVersion;
   useEffect(() => {
-    if (launcherOpenPingedRef.current || networkOffline) return;
+    if (launcherOpenPingedRef.current || networkOffline || !termsAccepted) return;
     launcherOpenPingedRef.current = true;
     void bridge.metrics.pingLauncherOpen().catch(() => {});
-  }, [networkOffline]);
+  }, [networkOffline, termsAccepted]);
 
   // Subscribe to Rust install progress events.
   useEffect(() => {

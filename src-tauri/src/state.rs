@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 /// The version of the terms text bundled in this launcher.
-pub const CURRENT_TERMS_VERSION: u32 = 2;
+pub const CURRENT_TERMS_VERSION: u32 = 3;
 
 /// Name of the JSON file inside Redline's local config directory.
 pub const STATE_FILE_NAME: &str = "state.json";
