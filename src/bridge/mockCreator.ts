@@ -97,6 +97,7 @@ function toCreatorReport(report: BugReport, modTitle: string): CreatorReport {
     resolution: null,
     resolutionReason: null,
     isGameBug: report.isGameBug,
+    isSuggestion: Boolean(report.isSuggestion),
     meTooCount: report.meTooCount,
     attachmentCount: report.attachments.length,
     hasPrivateLog: false,
@@ -562,7 +563,13 @@ export function createMockCreator(
       })),
     setReportResolution: (reportId, resolution, reason) =>
       changeReport(reportId, () => ({ resolution, resolutionReason: reason?.trim() || null })),
-    setReportGameBug: (reportId, isGameBug) => changeReport(reportId, () => ({ isGameBug })),
+    // A report is a game bug or a suggestion, never both, as on the server.
+    setReportGameBug: (reportId, isGameBug) =>
+      changeReport(reportId, () => (isGameBug ? { isGameBug, isSuggestion: false } : { isGameBug })),
+    setReportSuggestion: (reportId, isSuggestion) =>
+      changeReport(reportId, () =>
+        isSuggestion ? { isSuggestion, isGameBug: false } : { isSuggestion },
+      ),
 
     async openPortal() {},
   };

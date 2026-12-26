@@ -190,6 +190,7 @@ export function playerReportToBugReport(item: PlayerReportSummary): BugReport {
     knownKind: item.knownKind,
     fixedInVersion: item.fixedInVersion,
     isGameBug: false,
+    isSuggestion: Boolean(item.isSuggestion),
     notWorkingOnBuild: false,
     creatorReply: item.creatorReply,
     creatorReplyAt: item.creatorReplyAt,

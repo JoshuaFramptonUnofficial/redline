@@ -36,6 +36,17 @@ export const SUGGESTION_SUBJECT_ID = "__suggestion__";
 /** Display label shown where a mod's name goes on suggestions. */
 export const SUGGESTION_SUBJECT_LABEL = "Suggestion";
 
+/** The picker's name for a suggestion that is about no mod in particular. */
+export const GENERAL_SUGGESTION_LABEL = "General suggestion";
+
+/** True for every suggestion: a general one, or one about a mod. */
+export function isAnySuggestion(report: {
+  subject: ReportSubject;
+  isSuggestion?: boolean;
+}): boolean {
+  return report.subject === "suggestion" || Boolean(report.isSuggestion);
+}
+
 /** Sentinel option value for "No mod (game bug)" in the report form mod picker. */
 export const NO_MOD_GAME_BUG_ID = "__game_bug__";
 
@@ -91,6 +102,8 @@ export interface ReportFormDraft {
   description: string;
   steps: string;
   reporterDiscord: string;
+  /** The player chose Suggestion for the picked mod. */
+  isSuggestion?: boolean;
 }
 
 export interface ReportFormErrors {
@@ -240,7 +253,7 @@ export function resolveDefaultModVersion(
 /**
  * Builds subject-picker options for the report form:
  * 1. "Redline (the launcher)"
- * 2. "Suggestion"
+ * 2. "General suggestion"
  * 3. Installed mods (sorted by display title, marked "(Installed)")
  * 4. Remaining catalogue listings (sorted by title)
  * 5. "No mod (game bug)" at the end
@@ -287,7 +300,7 @@ export function buildModPickerOptions(
     },
     {
       id: SUGGESTION_SUBJECT_ID,
-      label: SUGGESTION_SUBJECT_LABEL,
+      label: GENERAL_SUGGESTION_LABEL,
       kind: "suggestion",
     },
     ...installedOptions,
@@ -323,7 +336,7 @@ export function filterReportsForBoard(
     }
 
     if (options.scope === "suggestion") {
-      return report.subject === "suggestion";
+      return isAnySuggestion(report);
     }
 
     if (options.scope === "installed" && installedSet) {
@@ -408,7 +421,7 @@ export function groupColumnReportsBySubject(
     if (existing) {
       existing.reports.push(report);
       existing.totalMeToo += report.meTooCount;
-      existing.hasNotWorkingOnBuild ||= report.notWorkingOnBuild;
+      existing.hasNotWorkingOnBuild ||= report.notWorkingOnBuild && !report.isSuggestion;
       existing.hasReply ||= hasReply;
     } else {
       groups.set(stackKey, {
@@ -417,7 +430,7 @@ export function groupColumnReportsBySubject(
         title: resolveReportSubjectTitle(report, listings),
         reports: [report],
         totalMeToo: report.meTooCount,
-        hasNotWorkingOnBuild: report.notWorkingOnBuild,
+        hasNotWorkingOnBuild: report.notWorkingOnBuild && !report.isSuggestion,
         hasReply,
       });
     }
@@ -543,7 +556,7 @@ export function validateReportForm(draft: ReportFormDraft): ReportFormErrors {
   const isSuggestion = draft.modId === SUGGESTION_SUBJECT_ID;
 
   if (!draft.modId || draft.modId === NO_MOD_GAME_BUG_ID) {
-    errors.modId = "Choose a mod, Redline or Suggestion.";
+    errors.modId = "Choose a mod, Redline or a general suggestion.";
   }
 
   if (isSuggestion) {
@@ -574,7 +587,7 @@ export function validateReportForm(draft: ReportFormDraft): ReportFormErrors {
   }
 
   const steps = draft.steps.trim();
-  if (!isSuggestion && steps.length > REPORT_STEPS_MAX) {
+  if (!isSuggestion && !draft.isSuggestion && steps.length > REPORT_STEPS_MAX) {
     errors.steps = `Steps must be ${REPORT_STEPS_MAX} characters or fewer.`;
   }
 
@@ -601,15 +614,20 @@ export function buildSubmitBugReportInput(params: {
   attachLog: boolean;
   attachLauncherLog: boolean;
   showAuthorName?: boolean;
+  /** The player chose Suggestion for the picked mod; ignored for anything but a mod. */
+  isSuggestion?: boolean;
 }): SubmitBugReportInput {
   const subject = resolveSubjectFromSelection(params.selectedModId);
   const isLauncher = subject === "launcher";
-  const isSuggestion = subject === "suggestion";
-  const aboutRedline = isLauncher || isSuggestion;
+  const isGeneralSuggestion = subject === "suggestion";
+  const isModSuggestion = subject === "mod" && Boolean(params.isSuggestion);
+  // Neither sort of suggestion carries steps, logs or a not-working mark.
+  const isSuggestion = isGeneralSuggestion || isModSuggestion;
+  const aboutRedline = isLauncher || isGeneralSuggestion;
   const trimmedVersion = params.version.trim();
   const trimmedLauncherVersion = params.launcherVersion.trim();
   const trimmedDiscord = params.reporterDiscord.trim();
-  const parsedBuild = isSuggestion ? null : parseGameBuild(params.gameBuildInput);
+  const parsedBuild = isGeneralSuggestion ? null : parseGameBuild(params.gameBuildInput);
 
   return {
     subject,
@@ -621,10 +639,11 @@ export function buildSubmitBugReportInput(params: {
     description: params.description.trim(),
     steps: isSuggestion ? "" : params.steps.trim(),
     reporterDiscord: trimmedDiscord.length > 0 ? trimmedDiscord : null,
-    notWorkingOnBuild: aboutRedline ? false : params.notWorkingOnBuild,
+    notWorkingOnBuild: aboutRedline || isSuggestion ? false : params.notWorkingOnBuild,
     attachmentIds: params.attachmentIds,
     attachLog: isSuggestion ? false : params.attachLog,
     attachLauncherLog: isSuggestion ? false : params.attachLauncherLog,
+    ...(isModSuggestion ? { isSuggestion: true } : {}),
     ...(params.showAuthorName !== undefined
       ? { showAuthorName: params.showAuthorName }
       : {}),

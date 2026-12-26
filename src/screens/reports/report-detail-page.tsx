@@ -104,6 +104,7 @@ export function ReportDetailPage({
   const [editTitle, setEditTitle] = useState(report.title);
   const [editDescription, setEditDescription] = useState(report.description);
   const [editSteps, setEditSteps] = useState(report.steps);
+  const [editIsSuggestion, setEditIsSuggestion] = useState(Boolean(report.isSuggestion));
   const [editShowAuthorName, setEditShowAuthorName] = useState(
     Boolean(report.authorDisplayName && report.authorDisplayName.trim().length > 0),
   );
@@ -381,11 +382,14 @@ export function ReportDetailPage({
       ? report.authorDisplayName.trim()
       : null;
 
+  const editHasSteps = report.subject !== "suggestion" && !editIsSuggestion;
+
   function handleStartEdit() {
     setEditTitle(report.title);
     setEditDescription(report.description);
     setEditSteps(report.steps);
     setEditShowAuthorName(Boolean(authorDisplayName));
+    setEditIsSuggestion(Boolean(report.isSuggestion));
     setEditError(null);
     setActionNotice(null);
     setEditing(true);
@@ -406,7 +410,7 @@ export function ReportDetailPage({
       );
       return;
     }
-    if (report.subject !== "suggestion" && trimmedSteps.length > REPORT_STEPS_MAX) {
+    if (editHasSteps && trimmedSteps.length > REPORT_STEPS_MAX) {
       setEditError(`Steps must be ${REPORT_STEPS_MAX} characters or fewer.`);
       return;
     }
@@ -416,7 +420,8 @@ export function ReportDetailPage({
       await onEditReport(report.id, {
         title: trimmedTitle,
         description: trimmedDesc,
-        ...(report.subject !== "suggestion" ? { steps: trimmedSteps } : {}),
+        ...(editHasSteps ? { steps: trimmedSteps } : {}),
+        ...(report.subject === "mod" ? { isSuggestion: editIsSuggestion } : {}),
         showAuthorName: editShowAuthorName,
       });
       setEditing(false);
@@ -510,6 +515,11 @@ export function ReportDetailPage({
                 <span className="shrink-0 rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
                   {statusLabel}
                 </span>
+                {report.isSuggestion && (
+                  <span className="shrink-0 rounded-full border border-line bg-raised px-2.5 py-0.5 text-small text-text">
+                    Suggestion
+                  </span>
+                )}
                 {report.editedAt && (
                   <span className="shrink-0 rounded-full border border-line bg-raised/70 px-2.5 py-0.5 text-small text-second">
                     Edited
@@ -554,7 +564,7 @@ export function ReportDetailPage({
                   )}
               </div>
 
-              {report.notWorkingOnBuild && (
+              {report.notWorkingOnBuild && !report.isSuggestion && (
                 <div className="flex items-center gap-1.5 text-small text-second">
                   <TriangleAlert
                     className="size-3.5 shrink-0 text-amber"
@@ -642,7 +652,7 @@ export function ReportDetailPage({
                 disabled={editSaving}
               />
             </Field>
-            {report.subject !== "suggestion" && (
+            {editHasSteps && (
               <Field label="Steps to reproduce" htmlFor="edit-report-steps">
                 <TextArea
                   id="edit-report-steps"
@@ -656,6 +666,14 @@ export function ReportDetailPage({
                   disabled={editSaving}
                 />
               </Field>
+            )}
+            {report.subject === "mod" && (
+              <TickBox
+                checked={editIsSuggestion}
+                onChange={setEditIsSuggestion}
+                label="This is a suggestion, not a bug"
+                disabled={editSaving}
+              />
             )}
             <TickBox
               checked={editShowAuthorName}

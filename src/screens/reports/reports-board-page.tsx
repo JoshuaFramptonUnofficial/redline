@@ -248,6 +248,11 @@ export function ReportsBoardPage({
               <span className="truncate">by {report.authorDisplayName.trim()}</span>
             </>
           )}
+          {report.isSuggestion && (
+            <span className="shrink-0 rounded-full border border-line bg-raised px-1.5 py-0 text-small text-text">
+              Suggestion
+            </span>
+          )}
           {report.editedAt && (
             <span className="shrink-0 rounded-full border border-line bg-raised px-1.5 py-0 text-small text-second">
               Edited
@@ -258,7 +263,7 @@ export function ReportsBoardPage({
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex min-w-0 items-center gap-2 text-small text-second">
             {subLabel && <span className="truncate">{subLabel}</span>}
-            {report.notWorkingOnBuild && (
+            {report.notWorkingOnBuild && !report.isSuggestion && (
               <HoverText text="Reported not working on this game build">
                 <span
                   className="inline-flex shrink-0 items-center text-amber"

@@ -395,6 +395,11 @@ fn every_action_is_refused_without_a_request_while_locked() {
                 .await
                 .unwrap_err(),
         );
+        locked(
+            reports::set_suggestion(server, runtime, "r1", true)
+                .await
+                .unwrap_err(),
+        );
         let added = files::add_pictures(server, runtime, vec![picture], 8).await;
         assert_eq!(added.problem.unwrap().code, api::LOCKED);
     });
@@ -693,6 +698,9 @@ fn each_report_action_sends_its_body_and_reads_the_report_back() {
         reports::set_game_bug(server, runtime, "r1", true)
             .await
             .unwrap();
+        reports::set_suggestion(server, runtime, "r1", true)
+            .await
+            .unwrap();
     });
     let sent: Vec<(String, Value)> = world
         .seen
@@ -728,6 +736,10 @@ fn each_report_action_sends_its_body_and_reads_the_report_back() {
             (
                 "PATCH reports/r1/game-bug".to_string(),
                 json!({ "isGameBug": true })
+            ),
+            (
+                "PATCH reports/r1/suggestion".to_string(),
+                json!({ "isSuggestion": true })
             ),
         ]
     );

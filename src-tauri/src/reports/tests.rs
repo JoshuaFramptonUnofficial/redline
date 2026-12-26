@@ -521,6 +521,7 @@ fn outbox_enqueues_reloads_enforces_cap_cancels_and_flushes() {
             steps: "Step 1".to_string(),
             reporter_discord: None,
             not_working_on_build: false,
+            is_suggestion: false,
             attachment_ids: Vec::new(),
             attach_log: true,
             attach_launcher_log: false,
@@ -707,6 +708,7 @@ fn verify_and_send_sends_one_queued_item_with_a_fresh_token_and_keeps_the_flush_
             steps: "Step 1".to_string(),
             reporter_discord: None,
             not_working_on_build: false,
+            is_suggestion: false,
             attachment_ids: Vec::new(),
             attach_log: false,
             attach_launcher_log: false,
@@ -1202,6 +1204,7 @@ fn api_client_and_outbox_integration_covers_all_endpoints_and_errors() {
             steps: "1. Start game".to_string(),
             reporter_discord: None,
             not_working_on_build: true,
+            is_suggestion: false,
             attachment_ids: vec![draft_img.id.clone()],
             attach_log: true,
             attach_launcher_log: false,
@@ -1408,6 +1411,7 @@ fn redline_report_validation_wire_contract_and_backward_compat_cache_outbox() {
         steps: "1. Open Redline".to_string(),
         reporter_discord: None,
         not_working_on_build: true,
+        is_suggestion: false,
         attachment_ids: Vec::new(),
         attach_log: false,
         attach_launcher_log: true,
@@ -1702,6 +1706,7 @@ fn suggestion_is_validated_scrubbed_sent_queued_and_cached_like_a_launcher_repor
         steps: "1. Open Settings".to_string(),
         reporter_discord: None,
         not_working_on_build: true,
+        is_suggestion: false,
         attachment_ids: Vec::new(),
         attach_log: true,
         attach_launcher_log: true,
@@ -1903,6 +1908,107 @@ fn suggestion_is_validated_scrubbed_sent_queued_and_cached_like_a_launcher_repor
             outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
         assert_eq!(flushed.sent_reports, 1);
         assert!(flushed.remaining_reports.is_empty());
+    });
+}
+
+#[test]
+fn suggestion_about_a_mod_keeps_the_mod_and_its_label_online_and_queued() {
+    let input = SubmitBugReportInput {
+        subject: ReportSubject::Mod,
+        mod_id: Some("legacy05.module3-active-26369083".to_string()),
+        launcher_version: None,
+        version: Some("2.2.2".to_string()),
+        game_build: Some(27_655_002),
+        title: "A slider for the horn volume".to_string(),
+        description: "I would like to turn only the horn down.".to_string(),
+        steps: "1. Open Settings".to_string(),
+        reporter_discord: None,
+        not_working_on_build: true,
+        is_suggestion: true,
+        attachment_ids: Vec::new(),
+        attach_log: true,
+        attach_launcher_log: true,
+        show_author_name: None,
+        turnstile_token: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("redline-mod-suggestion");
+        let runtime = ReportsRuntime::default();
+        let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let offline_mode = Arc::new(Mutex::new(true));
+        let offline_clone = Arc::clone(&offline_mode);
+        let base_url = spawn_mock_server(Arc::new(move |req| {
+            captured_clone.lock().unwrap().push(req.clone());
+            if *offline_clone.lock().unwrap() {
+                return MockResponse::json(
+                    503,
+                    r#"{"error":{"code":"UNAVAILABLE","message":"Down","requestId":"r"}}"#,
+                );
+            }
+            if req.method == "POST" {
+                return MockResponse::json(
+                    201,
+                    r#"{"id":"rep-idea","status":"open","createdAt":"2026-12-26T18:00:00Z"}"#,
+                );
+            }
+            MockResponse::json(200, r#"{"items":[],"total":0,"page":1,"pageSize":50}"#)
+        }));
+
+        // The label survives the wait in the outbox.
+        let queued = submit_bug_report_with_outbox(
+            dir.path(),
+            &base_url,
+            ApiHostPolicy::LoopbackOnly,
+            &runtime,
+            input,
+        )
+        .await
+        .expect("queue");
+        assert!(matches!(queued, SubmitBugReportResult::Queued { .. }));
+        assert!(outbox::snapshot_outbox(dir.path()).reports[0].is_suggestion);
+
+        *offline_mode.lock().unwrap() = false;
+        captured.lock().unwrap().clear();
+        let flushed =
+            outbox::flush_outbox(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly).await;
+        assert_eq!(flushed.sent_reports, 1);
+        {
+            let reqs = captured.lock().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).expect("json body");
+            assert_eq!(body["subject"], "mod");
+            assert_eq!(body["modId"], "legacy05.module3-active-26369083");
+            assert_eq!(body["gameBuild"], 27_655_002);
+            assert_eq!(body["isSuggestion"], true);
+            for key in ["steps", "notWorkingOnBuild", "launcherVersion"] {
+                assert!(body.get(key).is_none(), "{key} must not be sent");
+            }
+        }
+
+        // The Suggestions filter finds it offline and asks the server for both sorts.
+        let filter = ListReportsFilter {
+            suggestions_only: Some(true),
+            ..Default::default()
+        };
+        let cached = super::cache::load_filtered_reports(dir.path(), &filter);
+        assert_eq!(cached.items.len(), 1);
+        assert!(cached.items[0].is_suggestion);
+        super::list_reports_with_cache(dir.path(), &base_url, ApiHostPolicy::LoopbackOnly, &filter)
+            .await;
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .last()
+                .expect("list request")
+                .target
+                .contains("suggestionsOnly=true")
+        );
     });
 }
 

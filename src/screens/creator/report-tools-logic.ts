@@ -87,6 +87,7 @@ export function mergeReport(shown: BugReport, changed: CreatorReport): BugReport
     knownKind: changed.knownKind,
     fixedInVersion: changed.fixedInVersion,
     isGameBug: changed.isGameBug,
+    isSuggestion: changed.isSuggestion,
     creatorReply: changed.creatorReply,
     creatorReplyAt: changed.creatorReply
       ? (shown.creatorReplyAt ?? new Date().toISOString())

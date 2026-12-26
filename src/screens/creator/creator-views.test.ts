@@ -231,6 +231,7 @@ describe("report tools", () => {
         busy: false,
         onSteps: none,
         onGameBug: none,
+        onSuggestion: none,
       }),
     );
     expect(html).toContain("Fixed in version");

@@ -1188,7 +1188,7 @@ export function ModPage({
                 {onReportBug && !localOnly && (
                   <IconButton
                     icon={MessageSquarePlus}
-                    label="Report a bug"
+                    label="Report a bug or suggest something"
                     onClick={onReportBug}
                   />
                 )}

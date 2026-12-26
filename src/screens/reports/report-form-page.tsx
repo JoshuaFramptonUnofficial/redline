@@ -36,10 +36,12 @@ import {
   Button,
   Field,
   IconButton,
+  Segmented,
   Select,
   TextArea,
   TextField,
   TickBox,
+  type SegmentedOption,
   type SelectOption,
 } from "@/parts/controls";
 import {
@@ -104,8 +106,16 @@ export interface ReportFormPageProps {
     id: string;
     subject: ReportSubject;
     modId: string | null;
+    isSuggestion: boolean;
   }) => void;
 }
+
+type ModReportKind = "bug" | "suggestion";
+
+const MOD_REPORT_KINDS: SegmentedOption[] = [
+  { id: "bug", label: "Bug" },
+  { id: "suggestion", label: "Suggestion" },
+];
 
 type SubmitNotice = {
   title: string;
@@ -183,6 +193,7 @@ export function ReportFormPage({
   const [gameBuildInput, setGameBuildInput] = useState<string>(
     gameBuild !== null ? String(gameBuild) : "",
   );
+  const [modReportKind, setModReportKind] = useState<ModReportKind>("bug");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [steps, setSteps] = useState("");
@@ -228,9 +239,12 @@ export function ReportFormPage({
 
   const isGameBug = selectedModId === NO_MOD_GAME_BUG_ID;
   const isLauncher = selectedModId === REDLINE_SUBJECT_ID;
-  const isSuggestion = selectedModId === SUGGESTION_SUBJECT_ID;
+  const isGeneralSuggestion = selectedModId === SUGGESTION_SUBJECT_ID;
   const currentSubject: ReportSubject =
     resolveSubjectFromSelection(selectedModId);
+  const isModSubject = selectedModId !== null && !isGameBug && currentSubject === "mod";
+  const isModSuggestion = isModSubject && modReportKind === "suggestion";
+  const isSuggestion = isGeneralSuggestion || isModSuggestion;
 
   // Keep latest callbacks and subject in refs so parent re-renders never cancel the
   // similar-report debounce timer or re-run log preparation.
@@ -355,7 +369,7 @@ export function ReportFormPage({
 
   useEffect(() => {
     const trimmed = title.trim();
-    if (!selectedModId || isGameBug || isSuggestion || trimmed.length < 2) {
+    if (!selectedModId || isGameBug || isGeneralSuggestion || trimmed.length < 2) {
       setSimilarReports([]);
       setSimilarLoading(false);
       return;
@@ -389,7 +403,7 @@ export function ReportFormPage({
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [selectedModId, isGameBug, isSuggestion, title]);
+  }, [selectedModId, isGameBug, isGeneralSuggestion, title]);
 
   const imageCount = attachments.filter((att) => att.kind === "image").length;
   const clipCount = attachments.filter((att) => att.kind === "clip").length;
@@ -422,6 +436,8 @@ export function ReportFormPage({
         installedMods,
       );
       setVersion(defaultVersion ?? "");
+      // Someone who came to suggest something still wants to after picking the mod.
+      if (prevSubject === "suggestion") setModReportKind("suggestion");
     }
 
     // Switching between Redline and a mod applies D19's default log ticks.
@@ -481,6 +497,7 @@ export function ReportFormPage({
       description,
       steps,
       reporterDiscord,
+      isSuggestion: isModSuggestion,
     });
 
     if (hasReportFormErrors(validationErrors)) {
@@ -516,7 +533,7 @@ export function ReportFormPage({
     const parsedBuild = parseGameBuild(gameBuildInput);
     if (
       !selectedModId ||
-      (!isLauncher && !isSuggestion && parsedBuild === null)
+      (!isLauncher && !isGeneralSuggestion && parsedBuild === null)
     ) {
       setSubmitNotice({
         title: "Check the required fields",
@@ -554,6 +571,7 @@ export function ReportFormPage({
         launcherLogSummary?.available && attachLauncherLog,
       ),
       showAuthorName: signedInAccount ? showAuthorName : undefined,
+      isSuggestion: isModSuggestion,
     });
 
     try {
@@ -566,6 +584,7 @@ export function ReportFormPage({
           id: result.id,
           subject: payload.subject,
           modId: payload.modId,
+          isSuggestion,
         });
         return;
       }
@@ -577,6 +596,7 @@ export function ReportFormPage({
           id: result.queueId,
           subject: payload.subject,
           modId: payload.modId,
+          isSuggestion,
         });
         return;
       }
@@ -779,13 +799,13 @@ export function ReportFormPage({
         noValidate
         className="flex flex-col gap-6 rounded-2xl border border-line bg-card p-6"
       >
-        <Field label="Mod, Redline or suggestion" required error={errors.modId}>
+        <Field label="Mod, Redline or general suggestion" required error={errors.modId}>
           <Select
-            label="Mod, Redline or suggestion"
+            label="Mod, Redline or general suggestion"
             options={modPickerOptions}
             value={selectedModId}
             onChange={handleModChange}
-            placeholder="Choose a mod, Redline or Suggestion"
+            placeholder="Choose a mod, Redline or a general suggestion"
             required
           />
         </Field>
@@ -809,8 +829,23 @@ export function ReportFormPage({
           </div>
         ) : selectedModId ? (
           <>
+              {isModSubject && (
+                <Field label="Is it a bug or a suggestion?">
+                  <div className="flex">
+                    <Segmented
+                      label="Bug or suggestion"
+                      options={MOD_REPORT_KINDS}
+                      value={modReportKind}
+                      onChange={(next) =>
+                        setModReportKind(next === "suggestion" ? "suggestion" : "bug")
+                      }
+                    />
+                  </div>
+                </Field>
+              )}
+
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                {isLauncher ? (
+                {isLauncher || isGeneralSuggestion ? (
                   <Field label="Redline version">
                     <div className="flex h-(--button-height) items-center rounded-lg border border-line bg-raised px-3 text-body text-text">
                       <span className="numeral">{launcherVersion}</span>
@@ -828,7 +863,8 @@ export function ReportFormPage({
                   </Field>
                 )}
 
-                {isSuggestion ? null : gameBuild !== null ? (
+                {isGeneralSuggestion || (isSuggestion && gameBuild !== null) ? null : gameBuild !==
+                  null ? (
                   <Field label="Game build">
                     <div className="flex h-(--button-height) items-center rounded-lg border border-line bg-raised px-3 text-body text-text">
                       <span className="numeral">{gameBuild}</span>
@@ -1177,7 +1213,7 @@ export function ReportFormPage({
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
             <p className="text-small text-second">
-              Choose a mod, Redline or Suggestion above to fill in your report, or
+              Choose a mod, Redline or a general suggestion above to fill in your report, or
               pick No mod (game bug).
             </p>
             <Button type="button" variant="plain" onClick={onBack}>

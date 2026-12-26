@@ -1777,14 +1777,13 @@ export default function App() {
         subject:
           reportScope === "launcher"
             ? "launcher"
-            : reportScope === "suggestion"
-              ? "suggestion"
-              : reportScope === "mod" || reportScope === "installed"
-                ? "mod"
-                : null,
+            : reportScope === "mod" || reportScope === "installed"
+              ? "mod"
+              : null,
         modId: reportScope === "mod" ? reportSelectedModId : null,
         modIds: reportScope === "installed" ? installedModIds : null,
         includeGameBugs: showGameBugs,
+        suggestionsOnly: reportScope === "suggestion",
         sort: "newest",
         page: 1,
         pageSize: 50,
@@ -2019,11 +2018,13 @@ export default function App() {
       outcome,
       subject,
       modId,
+      isSuggestion,
     }: {
       outcome: "submitted" | "queued";
       id: string;
       subject: ReportSubject;
       modId: string | null;
+      isSuggestion: boolean;
     }) => {
       setReportFormOpen(false);
       setOpenListingId(null);
@@ -2033,7 +2034,7 @@ export default function App() {
         setMyReportsOnly(true);
         setReportsFlashNotice({
           text:
-            subject === "suggestion"
+            isSuggestion
               ? "Offline. Suggestion saved to send when Redline reconnects."
               : "Offline. Report saved to send when Redline reconnects.",
           queued: true,
@@ -2061,7 +2062,7 @@ export default function App() {
         }
         setReportsFlashNotice({
           text:
-            subject === "suggestion"
+            isSuggestion
               ? "Thanks, your suggestion was sent"
               : "Report posted to the board.",
           queued: false,
@@ -2927,6 +2928,7 @@ export default function App() {
               description: updated.description,
               steps: updated.steps,
               authorDisplayName: updated.authorDisplayName,
+              isSuggestion: Boolean(updated.isSuggestion),
               editedAt: updated.editedAt,
               updatedAt: updated.updatedAt,
             }

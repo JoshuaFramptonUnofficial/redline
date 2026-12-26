@@ -82,6 +82,8 @@ export const tauriCreator: CreatorBridge = {
     }),
   setReportGameBug: (reportId, isGameBug) =>
     call<CreatorReport>("creator_set_report_game_bug", { reportId, isGameBug }),
+  setReportSuggestion: (reportId, isSuggestion) =>
+    call<CreatorReport>("creator_set_report_suggestion", { reportId, isSuggestion }),
 
   openPortal: () => call<void>("creator_open_portal"),
 };

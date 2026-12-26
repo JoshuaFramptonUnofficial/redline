@@ -364,6 +364,7 @@ pub struct CreatorReport {
     pub resolution: Option<String>,
     pub resolution_reason: Option<String>,
     pub is_game_bug: bool,
+    pub is_suggestion: bool,
     pub me_too_count: u32,
     pub attachment_count: u32,
     pub has_private_log: bool,

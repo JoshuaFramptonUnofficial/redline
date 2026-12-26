@@ -355,6 +355,9 @@ pub struct BugReport {
     pub fixed_in_version: Option<String>,
     #[serde(default)]
     pub is_game_bug: bool,
+    /// An idea for the mod it names, not a bug.
+    #[serde(default)]
+    pub is_suggestion: bool,
     #[serde(default)]
     pub not_working_on_build: bool,
     #[serde(default)]
@@ -415,6 +418,9 @@ pub struct ListReportsFilter {
     pub sort: Option<ReportSort>,
     #[serde(default)]
     pub include_game_bugs: Option<bool>,
+    /// Only suggestions: the general ones and the ones about a mod.
+    #[serde(default)]
+    pub suggestions_only: Option<bool>,
     #[serde(default)]
     pub page: Option<u32>,
     #[serde(default)]
@@ -483,6 +489,9 @@ pub struct SubmitBugReportInput {
     pub reporter_discord: Option<String>,
     #[serde(default)]
     pub not_working_on_build: bool,
+    /// Mod reports only: an idea for the mod.
+    #[serde(default)]
+    pub is_suggestion: bool,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
     #[serde(default)]
@@ -592,6 +601,8 @@ pub struct QueuedBugReport {
     pub steps: String,
     pub reporter_discord: Option<String>,
     pub not_working_on_build: bool,
+    #[serde(default)]
+    pub is_suggestion: bool,
     pub attachment_count: u32,
     pub has_log: bool,
     #[serde(default)]
@@ -773,6 +784,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Normalizes and validates `SubmitBugReportInput` against the D19 wire contract:
 /// - `Mod`: requires valid `mod_id` and positive `game_build`; forbids `launcher_version`.
+///   With `is_suggestion` it drops `steps`, `not_working_on_build` and both log flags.
 /// - `Launcher`: forbids `mod_id`, forces `not_working_on_build = false`, fills
 ///   `launcher_version` from `Cargo.toml` when unset (1..=32 chars), and allows
 ///   optional positive `game_build`.
@@ -813,6 +825,12 @@ pub fn normalize_and_validate_submit_input(
             input.mod_id = Some(mod_id);
             input.launcher_version = None;
             input.game_build = Some(build);
+            if input.is_suggestion {
+                input.steps = String::new();
+                input.not_working_on_build = false;
+                input.attach_log = false;
+                input.attach_launcher_log = false;
+            }
         }
         ReportSubject::Launcher => {
             if trimmed_mod.is_some() {
@@ -832,6 +850,7 @@ pub fn normalize_and_validate_submit_input(
             input.version = None;
             input.launcher_version = Some(launcher_version);
             input.not_working_on_build = false;
+            input.is_suggestion = false;
         }
         ReportSubject::Suggestion => {
             if trimmed_mod.is_some() {
@@ -850,6 +869,7 @@ pub fn normalize_and_validate_submit_input(
             input.launcher_version = Some(launcher_version);
             input.steps = String::new();
             input.not_working_on_build = false;
+            input.is_suggestion = false;
             input.attach_log = false;
             input.attach_launcher_log = false;
         }
@@ -913,6 +933,7 @@ pub async fn submit_bug_report_with_outbox(
                     known_kind: None,
                     fixed_in_version: None,
                     is_game_bug: false,
+                    is_suggestion: input.is_suggestion,
                     not_working_on_build: input.not_working_on_build,
                     creator_reply: None,
                     creator_reply_at: None,

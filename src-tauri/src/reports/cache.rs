@@ -170,6 +170,12 @@ pub fn load_filtered_reports(state_dir: &Path, filter: &ListReportsFilter) -> Pa
             {
                 return false;
             }
+            if filter.suggestions_only == Some(true)
+                && report.subject != super::ReportSubject::Suggestion
+                && !report.is_suggestion
+            {
+                return false;
+            }
             if let Some(mod_id) = single_mod
                 && report.mod_id.as_deref() != Some(mod_id)
             {

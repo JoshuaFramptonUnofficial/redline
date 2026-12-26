@@ -114,6 +114,8 @@ pub struct StoredQueuedReport {
     #[serde(default)]
     pub not_working_on_build: bool,
     #[serde(default)]
+    pub is_suggestion: bool,
+    #[serde(default)]
     pub show_author_name: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<StoredQueuedBlob>,
@@ -147,6 +149,7 @@ impl StoredQueuedReport {
             steps: self.steps.clone(),
             reporter_discord: self.reporter_discord.clone(),
             not_working_on_build: self.not_working_on_build,
+            is_suggestion: self.is_suggestion,
             attachment_count,
             has_log: self.has_log,
             has_launcher_log: self.has_launcher_log,
@@ -365,6 +368,7 @@ pub fn enqueue_bug_report(
         steps: input.steps.clone(),
         reporter_discord: input.reporter_discord.clone(),
         not_working_on_build: input.not_working_on_build,
+        is_suggestion: input.is_suggestion,
         show_author_name: input.show_author_name,
         attachments: stored_blobs,
         has_log,
@@ -545,6 +549,7 @@ async fn deliver_report(
         steps: item.steps.clone(),
         reporter_discord: item.reporter_discord.clone(),
         not_working_on_build: item.not_working_on_build,
+        is_suggestion: item.is_suggestion,
         attachment_ids: Vec::new(),
         attach_log: item.has_log,
         attach_launcher_log: item.has_launcher_log,
@@ -576,6 +581,7 @@ async fn deliver_report(
                     known_kind: None,
                     fixed_in_version: None,
                     is_game_bug: false,
+                    is_suggestion: item.is_suggestion,
                     not_working_on_build: item.not_working_on_build,
                     creator_reply: None,
                     creator_reply_at: None,

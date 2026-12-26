@@ -337,6 +337,19 @@ pub async fn creator_set_report_game_bug(
     result
 }
 
+#[tauri::command]
+pub async fn creator_set_report_suggestion(
+    report_id: String,
+    is_suggestion: bool,
+    app: tauri::AppHandle,
+    runtime: State<'_, CreatorRuntime>,
+) -> Answer<CreatorReport> {
+    let server = server(&app)?;
+    let result = reports::set_suggestion(&server, &runtime, &report_id, is_suggestion).await;
+    log(&server, "creator_set_report_suggestion", &result);
+    result
+}
+
 /// Opens the Creator Portal in the browser. The address is fixed here.
 #[tauri::command]
 pub fn creator_open_portal() -> Answer<()> {

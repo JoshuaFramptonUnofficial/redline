@@ -216,7 +216,7 @@ describe("mod resolution & picker options", () => {
       },
       {
         id: SUGGESTION_SUBJECT_ID,
-        label: "Suggestion",
+        label: "General suggestion",
         kind: "suggestion",
       },
       {
@@ -905,6 +905,9 @@ describe("Suggestion reports: validation, payload, filtering, and rendering", ()
     expect(formMarkup).toContain("Send suggestion");
     expect(formMarkup).not.toContain("Steps to reproduce");
     expect(formMarkup).not.toContain("Not working on this game build");
+    expect(formMarkup).toContain("Redline version");
+    expect(formMarkup).not.toContain("Mod version");
+    expect(formMarkup).not.toContain("Bug or suggestion");
     expect(formMarkup).not.toContain("Game build");
     expect(formMarkup).not.toContain("Attach Redline log");
     expect(formMarkup).not.toContain("Attach game log");
@@ -958,6 +961,62 @@ describe("Suggestion reports: validation, payload, filtering, and rendering", ()
     expect(detailMarkup).toContain("Suggestion");
     expect(detailMarkup).toContain("0.1.0");
     expect(detailMarkup).toContain("Admin reply");
+  });
+});
+
+describe("Suggestions about a mod", () => {
+  const idea = makeReport({ id: "r-idea", subject: "mod", modId: "mod.alpha", isSuggestion: true });
+  const bug = makeReport({ id: "r-bug", subject: "mod", modId: "mod.alpha" });
+  const general = makeReport({ id: "r-general", subject: "suggestion", modId: null });
+  const board = { selectedModId: "mod.alpha", installedModIds: ["mod.alpha"], showGameBugs: false };
+  const fields = {
+    selectedModId: "mod.alpha",
+    version: "1.0.0",
+    launcherVersion: "0.4.0",
+    gameBuildInput: "27174492",
+    title: "A slider for the horn",
+    description: "I would like to turn only the horn down.",
+    steps: "1. Typed before switching to Suggestion",
+    reporterDiscord: "",
+    notWorkingOnBuild: true,
+    attachmentIds: [],
+    attachLog: true,
+    attachLauncherLog: true,
+  };
+
+  it("shows under Suggestions with the general ones, and still under its mod", () => {
+    const shown = (scope: "suggestion" | "mod" | "installed") =>
+      filterReportsForBoard([idea, bug, general], { ...board, scope }).map((r) => r.id);
+    expect(shown("suggestion")).toEqual(["r-idea", "r-general"]);
+    expect(shown("mod")).toEqual(["r-idea", "r-bug"]);
+    expect(shown("installed")).toEqual(["r-idea", "r-bug"]);
+  });
+
+  it("sends the mod and the label, without steps, logs or a not-working mark", () => {
+    expect(buildSubmitBugReportInput({ ...fields, isSuggestion: true })).toMatchObject({
+      subject: "mod",
+      modId: "mod.alpha",
+      version: "1.0.0",
+      gameBuild: 27174492,
+      isSuggestion: true,
+      steps: "",
+      notWorkingOnBuild: false,
+      attachLog: false,
+      attachLauncherLog: false,
+    });
+    const asBug = buildSubmitBugReportInput({ ...fields, isSuggestion: false });
+    expect(asBug.isSuggestion).toBeUndefined();
+    expect(asBug.steps).toBe(fields.steps);
+  });
+
+  it("ignores the label when the report is about Redline", () => {
+    const payload = buildSubmitBugReportInput({
+      ...fields,
+      selectedModId: REDLINE_SUBJECT_ID,
+      isSuggestion: true,
+    });
+    expect(payload.isSuggestion).toBeUndefined();
+    expect(payload.steps).toBe(fields.steps);
   });
 });
 

@@ -245,6 +245,8 @@ pub struct PlayerReportSummary {
     #[serde(default)]
     pub fixed_in_version: Option<String>,
     #[serde(default)]
+    pub is_suggestion: bool,
+    #[serde(default)]
     pub show_author_name: bool,
     #[serde(default)]
     pub author_display_name: Option<String>,
@@ -278,6 +280,8 @@ pub struct EditReportInput {
     pub steps: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_author_name: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_suggestion: Option<bool>,
 }
 
 /// Summary of one support ticket owned by the signed-in player (`GET /api/player/support`).

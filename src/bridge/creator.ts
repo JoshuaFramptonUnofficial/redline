@@ -238,6 +238,7 @@ export interface CreatorReport {
   resolution: CreatorReportResolution | null;
   resolutionReason: string | null;
   isGameBug: boolean;
+  isSuggestion: boolean;
   meTooCount: number;
   attachmentCount: number;
   hasPrivateLog: boolean;
@@ -326,6 +327,7 @@ export interface CreatorBridge {
     reason?: string,
   ): Promise<CreatorReport>;
   setReportGameBug(reportId: string, isGameBug: boolean): Promise<CreatorReport>;
+  setReportSuggestion(reportId: string, isSuggestion: boolean): Promise<CreatorReport>;
 
   /** Opens the Creator Portal in the browser. */
   openPortal(): Promise<void>;

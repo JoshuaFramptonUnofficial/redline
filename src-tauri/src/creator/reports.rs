@@ -165,6 +165,30 @@ pub async fn set_game_bug(
     .await
 }
 
+/// `reports/:id/suggestion`: an idea for the mod, not a bug.
+pub async fn set_suggestion(
+    server: &CreatorServer,
+    runtime: &CreatorRuntime,
+    report_id: &str,
+    is_suggestion: bool,
+) -> Result<CreatorReport, CreatorError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SuggestionBody {
+        is_suggestion: bool,
+    }
+    let id = check_id(report_id)?;
+    act(
+        server,
+        runtime,
+        Method::PATCH,
+        id,
+        "suggestion",
+        &SuggestionBody { is_suggestion },
+    )
+    .await
+}
+
 /// Changes a report, then reads it back: the answers differ per action, the report does not.
 async fn act<B: Serialize>(
     server: &CreatorServer,

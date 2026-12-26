@@ -118,6 +118,9 @@ struct CreateReportJsonBody<'a> {
     /// Left out for suggestions.
     #[serde(skip_serializing_if = "Option::is_none")]
     not_working_on_build: Option<bool>,
+    /// Sent only for a suggestion about a mod.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_suggestion: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     show_author_name: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,9 @@ pub async fn list_reports_with_auth(
                 if include_game_bugs { "true" } else { "false" },
             );
         }
+        if filter.suggestions_only == Some(true) {
+            pairs.append_pair("suggestionsOnly", "true");
+        }
         if let Some(page) = filter.page {
             pairs.append_pair("page", &page.max(1).to_string());
         }
@@ -579,7 +585,7 @@ pub async fn send_bug_report_with_auth(
         Err(reason) => return ApiSubmitReportOutcome::Unreachable(reason),
     };
 
-    let is_suggestion = normalized.subject == ReportSubject::Suggestion;
+    let is_suggestion = normalized.subject == ReportSubject::Suggestion || normalized.is_suggestion;
     let mod_id_opt = normalized.mod_id.as_deref();
     let launcher_version_opt = normalized.launcher_version.as_deref();
     let version_opt = normalized
@@ -610,6 +616,7 @@ pub async fn send_bug_report_with_auth(
             steps: (!is_suggestion).then_some(normalized.steps.as_str()),
             reporter_discord: discord_opt,
             not_working_on_build: (!is_suggestion).then_some(normalized.not_working_on_build),
+            is_suggestion: normalized.is_suggestion.then_some(true),
             show_author_name: normalized.show_author_name,
             turnstile_token: turnstile_opt,
         };
@@ -649,6 +656,12 @@ pub async fn send_bug_report_with_auth(
                 } else {
                     "false".to_string()
                 },
+            });
+        }
+        if normalized.is_suggestion {
+            fields.push(MultipartField {
+                name: "isSuggestion".to_string(),
+                value: "true".to_string(),
             });
         }
         if let Some(mod_id) = mod_id_opt {

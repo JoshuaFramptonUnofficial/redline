@@ -112,6 +112,9 @@ export function ReportTools({ reportId, versions, access, onChanged }: ReportToo
             })
           }
           onGameBug={(next) => void act(() => bridge.creator.setReportGameBug(reportId, next))}
+          onSuggestion={(next) =>
+            void act(() => bridge.creator.setReportSuggestion(reportId, next))
+          }
         />
       ) : null}
       {report ? (
@@ -131,12 +134,14 @@ export function ReportControls({
   busy,
   onSteps,
   onGameBug,
+  onSuggestion,
 }: {
   report: CreatorReport;
   versions: readonly string[];
   busy: boolean;
   onSteps: (steps: ReportStep[]) => void;
   onGameBug: (isGameBug: boolean) => void;
+  onSuggestion: (isSuggestion: boolean) => void;
 }) {
   const [choice, setChoice] = useState<ReportChoice>(() => currentChoice(report));
   const [fixedIn, setFixedIn] = useState(report.fixedInVersion ?? versions[0] ?? NO_VERSION);
@@ -195,6 +200,18 @@ export function ReportControls({
           </Button>
         </div>
       ) : null}
+      <div className="flex items-center justify-between gap-4 border-t border-line pt-4">
+        <div className="flex flex-col gap-0.5">
+          <span className="text-body text-text">Suggestion</span>
+          <span className="text-small text-second">An idea for your mod, not a bug.</span>
+        </div>
+        <Switch
+          checked={report.isSuggestion}
+          onChange={onSuggestion}
+          label="Suggestion"
+          disabled={busy}
+        />
+      </div>
       <div className="flex items-center justify-between gap-4 border-t border-line pt-4">
         <div className="flex flex-col gap-0.5">
           <span className="text-body text-text">Bug in the game</span>

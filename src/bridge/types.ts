@@ -509,6 +509,8 @@ export interface BugReport {
   knownKind: ReportKnownKind | null;
   fixedInVersion: string | null;
   isGameBug: boolean;
+  /** An idea for the mod it names, not a bug. General suggestions have subject "suggestion". */
+  isSuggestion?: boolean;
   notWorkingOnBuild: boolean;
   creatorReply: string | null;
   creatorReplyAt: string | null;
@@ -550,6 +552,8 @@ export interface ListReportsFilter {
   status?: ReportStatus | null;
   sort?: ReportSort;
   includeGameBugs?: boolean;
+  /** Only suggestions: the general ones and the ones about a mod. */
+  suggestionsOnly?: boolean;
   page?: number;
   pageSize?: number;
 }
@@ -602,6 +606,8 @@ export interface SubmitBugReportInput {
   steps: string;
   reporterDiscord: string | null;
   notWorkingOnBuild: boolean;
+  /** Mod reports only: an idea for the mod, sent without steps, logs or a not-working mark. */
+  isSuggestion?: boolean;
   /** Opaque staged draft attachment IDs from `pickAttachments`. */
   attachmentIds: string[];
   /** Include the prepared scrubbed recent game log (private to creator and admin). */
@@ -679,6 +685,7 @@ export interface QueuedBugReport {
   steps: string;
   reporterDiscord: string | null;
   notWorkingOnBuild: boolean;
+  isSuggestion?: boolean;
   attachmentCount: number;
   hasLog: boolean;
   hasLauncherLog: boolean;
@@ -990,6 +997,7 @@ export interface PlayerReportSummary {
   status: ReportStatus;
   knownKind: ReportKnownKind | null;
   fixedInVersion: string | null;
+  isSuggestion?: boolean;
   showAuthorName: boolean;
   authorDisplayName: string | null;
   creatorReply: string | null;
@@ -1008,6 +1016,8 @@ export interface EditReportInput {
   description?: string;
   steps?: string;
   showAuthorName?: boolean;
+  /** Turns a mod report into a suggestion for that mod, or back into a bug. */
+  isSuggestion?: boolean;
 }
 
 export type SupportTicketStatus = "new" | "answered" | "closed";

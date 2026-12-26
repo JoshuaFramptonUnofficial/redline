@@ -1050,6 +1050,15 @@ const MOCK_PREVIEW_MOD_REPORTS: BugReport[] = [
     meTooCount: 1,
     createdAt: "2026-12-21T08:05:00Z",
   },
+  {
+    id: "mock-mod-3",
+    title: "A slider for the horn volume",
+    description: "The horn is great, but at night I would like to turn only the horn down a little.",
+    steps: "",
+    isSuggestion: true,
+    meTooCount: 3,
+    createdAt: "2026-12-22T17:40:00Z",
+  },
 ].map((report) => ({
   ...report,
   subject: "mod" as const,
@@ -1247,6 +1256,9 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
       let items = reportsList.filter((report) => {
         if (!includeGameBugs && report.isGameBug) return false;
         if (filter?.subject && report.subject !== filter.subject) return false;
+        if (filter?.suggestionsOnly && report.subject !== "suggestion" && !report.isSuggestion) {
+          return false;
+        }
         if (filter?.modId && (report.subject !== "mod" || report.modId !== filter.modId)) {
           return false;
         }
@@ -1287,7 +1299,7 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
     async counts(): Promise<ReportCountsRecord> {
       const counts: ReportCountsRecord = {};
       for (const report of reportsList) {
-        if (report.isGameBug) continue;
+        if (report.isGameBug || report.isSuggestion) continue;
         if (report.subject !== "mod" || !report.modId) continue;
         if (report.status === "open" || report.status === "known") {
           counts[report.modId] = (counts[report.modId] ?? 0) + 1;
@@ -1535,6 +1547,7 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
         }
       }
 
+      const isSuggestion = subject === "mod" && Boolean(input.isSuggestion);
       reportsList.unshift({
         id,
         subject,
@@ -1547,13 +1560,15 @@ function createMockReportsAndSupport(options: MockReportsOptions = {}): {
         gameBuild: subject === "suggestion" ? null : input.gameBuild,
         title,
         description,
-        steps: subject === "suggestion" ? "" : input.steps.trim(),
+        steps: subject === "suggestion" || isSuggestion ? "" : input.steps.trim(),
         reporterDiscord: input.reporterDiscord?.trim() || null,
         status: "open",
         knownKind: null,
         fixedInVersion: null,
         isGameBug: false,
-        notWorkingOnBuild: subject === "mod" ? Boolean(input.notWorkingOnBuild) : false,
+        isSuggestion,
+        notWorkingOnBuild:
+          subject === "mod" && !isSuggestion ? Boolean(input.notWorkingOnBuild) : false,
         creatorReply: null,
         creatorReplyAt: null,
         meTooCount: 0,
@@ -1826,6 +1841,7 @@ export function createMockAccount(options?: {
           knownKind: null,
           fixedInVersion: null,
           showAuthorName: Boolean(patch.showAuthorName),
+          isSuggestion: Boolean(patch.isSuggestion),
           authorDisplayName: patch.showAuthorName ? acct.displayName : null,
           creatorReply: null,
           creatorReplyAt: null,
@@ -1851,6 +1867,7 @@ export function createMockAccount(options?: {
         description: patch.description ?? prev.description,
         steps: patch.steps ?? prev.steps,
         showAuthorName: nextShow,
+        isSuggestion: patch.isSuggestion ?? prev.isSuggestion,
         authorDisplayName: nextShow ? acct.displayName : null,
         editedAt: nowIso,
         updatedAt: nowIso,
