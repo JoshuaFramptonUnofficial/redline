@@ -13,7 +13,7 @@ export interface RequiredDependencyPlan {
   toInstall: CatalogueListing[];
   /** Installed but switched off; to be enabled together with the listing. */
   toEnable: CatalogueListing[];
-  /** Required ids the catalogue does not list (hidden or removed): the install must stop. */
+  /** Required ids that are neither listed nor on this PC: the install must stop. */
   missingFromCatalogue: string[];
   /**
    * Required dependencies that are not installed and are installed only through a pack
@@ -48,7 +48,10 @@ export function planRequiredDependencies(
       visited.add(dependency.listingId);
       const target = byId.get(dependency.listingId);
       if (!target) {
-        plan.missingFromCatalogue.push(dependency.listingId);
+        // One that left the list but is on this PC still does its work.
+        if (!lookup(dependency.listingId).installed) {
+          plan.missingFromCatalogue.push(dependency.listingId);
+        }
         continue;
       }
       // Its own requirements come first.
@@ -100,7 +103,10 @@ export function planPackRequiredDependencies(
       }
       const target = byId.get(dependency.listingId);
       if (!target) {
-        plan.missingFromCatalogue.push(dependency.listingId);
+        // One that left the list but is on this PC still does its work.
+        if (!lookup(dependency.listingId).installed) {
+          plan.missingFromCatalogue.push(dependency.listingId);
+        }
         continue;
       }
       visitDependencies(target.id);

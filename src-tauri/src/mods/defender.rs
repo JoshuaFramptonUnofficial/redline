@@ -150,7 +150,35 @@ pub enum DefenderExclusionResult {
     Cancelled,
     Failed {
         reason: String,
+        /// The folder, for the by-hand steps the interface shows. Only ever shown, never taken.
+        folder: String,
     },
+}
+
+/// What the elevated script answers through its exit code: the window is hidden and runs as
+/// another process, so its error text never reaches Redline.
+const EXIT_NO_DEFENDER: u32 = 11;
+const EXIT_DEFENDER_OFF: u32 = 12;
+const EXIT_BLOCKED: u32 = 13;
+const EXIT_NOT_KEPT: u32 = 14;
+
+/// Why Windows did not add the exclusion, in words for the player.
+fn exclusion_failure_reason(exit_code: u32) -> String {
+    match exit_code {
+        EXIT_NO_DEFENDER => "This Windows has no Windows Defender to add it to.".to_string(),
+        EXIT_DEFENDER_OFF => {
+            "Windows Defender is off, usually because another antivirus program runs. Add the \
+             exception in that program."
+                .to_string()
+        }
+        EXIT_BLOCKED => "Windows blocked it. A security setting on this PC doesn't let programs \
+             add exceptions."
+            .to_string(),
+        EXIT_NOT_KEPT => "Windows took it but didn't keep it. A security setting on this PC may \
+             remove exceptions."
+            .to_string(),
+        code => format!("Windows Defender refused it (code {code})."),
+    }
 }
 
 /// Validates `target_dir` and returns the UTF-16LE Base64-encoded PowerShell
@@ -174,7 +202,21 @@ pub fn encode_add_exclusion_command(target_dir: &Path) -> Result<String, String>
     }
 
     let escaped = trimmed.replace('\'', "''");
-    let script = format!("Add-MpPreference -ExclusionPath '{escaped}' -ErrorAction Stop");
+    // It looks afterwards whether Windows kept the exclusion; when it can't look, it was added.
+    let script = format!(
+        "$path = '{escaped}'
+try {{ Add-MpPreference -ExclusionPath $path -ErrorAction Stop }}
+catch {{
+  $id = [string]$_.FullyQualifiedErrorId
+  if ($id -like 'CommandNotFoundException*' -or $id -like 'CouldNotAutoLoadModule*') {{ exit {EXIT_NO_DEFENDER} }}
+  if ($id -match '0x800106ba|0x800106b5|0x80070422|0x800706ba') {{ exit {EXIT_DEFENDER_OFF} }}
+  if ($id -match '0x800704ec|0x80070005|0xc0000022') {{ exit {EXIT_BLOCKED} }}
+  exit 10
+}}
+try {{ $kept = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) }} catch {{ exit 0 }}
+if (@($kept | Where-Object {{ $_ -and $_.TrimEnd('\\') -eq $path.TrimEnd('\\') }}).Count -eq 0) {{ exit {EXIT_NOT_KEPT} }}
+exit 0"
+    );
     let mut utf16le = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
         utf16le.extend_from_slice(&unit.to_le_bytes());
@@ -188,9 +230,13 @@ pub fn encode_add_exclusion_command(target_dir: &Path) -> Result<String, String>
 /// Never silently bypasses Defender: if the player cancels UAC (`ERROR_CANCELLED`),
 /// returns [`DefenderExclusionResult::Cancelled`].
 pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
+    let failed = |reason: String| DefenderExclusionResult::Failed {
+        reason,
+        folder: target_dir.display().to_string(),
+    };
     let encoded = match encode_add_exclusion_command(target_dir) {
         Ok(encoded) => encoded,
-        Err(reason) => return DefenderExclusionResult::Failed { reason },
+        Err(reason) => return failed(reason),
     };
 
     #[cfg(windows)]
@@ -247,16 +293,13 @@ pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
             if err == ERROR_CANCELLED {
                 return DefenderExclusionResult::Cancelled;
             }
-            return DefenderExclusionResult::Failed {
-                reason: format!("Could not request administrator permission (error {err})."),
-            };
+            return failed(format!(
+                "Could not request administrator permission (error {err})."
+            ));
         }
 
         if sei.hProcess.is_null() {
-            return DefenderExclusionResult::Failed {
-                reason: "Windows did not return a process handle for the Defender exclusion."
-                    .to_string(),
-            };
+            return failed("Windows didn't say whether it was added.".to_string());
         }
         let _guard = HandleGuard(sei.hProcess);
 
@@ -269,20 +312,14 @@ pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
         if got_code != 0 && exit_code == 0 {
             DefenderExclusionResult::Added
         } else {
-            DefenderExclusionResult::Failed {
-                reason: format!(
-                    "Windows Defender could not add the exclusion (exit code {exit_code})."
-                ),
-            }
+            failed(exclusion_failure_reason(exit_code))
         }
     }
 
     #[cfg(not(windows))]
     {
         let _ = encoded;
-        DefenderExclusionResult::Failed {
-            reason: "Windows Defender exclusions are only supported on Windows.".to_string(),
-        }
+        failed("Windows Defender exclusions are only supported on Windows.".to_string())
     }
 }
 
@@ -312,8 +349,8 @@ mod tests {
         };
         let encoded = encode_add_exclusion_command(&path).expect("encode valid path");
         let decoded = decode_utf16le_base64(&encoded);
-        assert!(decoded.starts_with("Add-MpPreference -ExclusionPath '"));
-        assert!(decoded.ends_with("' -ErrorAction Stop"));
+        assert!(decoded.starts_with("$path = '"));
+        assert!(decoded.contains("Add-MpPreference -ExclusionPath $path -ErrorAction Stop"));
         assert!(decoded.contains("O''Connor"));
     }
 
@@ -339,10 +376,14 @@ mod tests {
 
         let val = serde_json::to_value(DefenderExclusionResult::Failed {
             reason: "nope".to_string(),
+            folder: "C:\\Games".to_string(),
         })
         .expect("serialize exclusion");
         assert_eq!(val["outcome"], "failed");
         assert_eq!(val["reason"], "nope");
+        assert_eq!(val["folder"], "C:\\Games");
+        assert!(exclusion_failure_reason(EXIT_DEFENDER_OFF).contains("another antivirus"));
+        assert!(exclusion_failure_reason(10).contains("code 10"));
 
         // The interface sends "scan" / "exception"; the older names still parse.
         assert_eq!(

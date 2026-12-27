@@ -50,6 +50,14 @@ pub fn is_overlay_conflict_error(reason: &str) -> bool {
     reason.starts_with(OVERLAY_CONFLICT_PREFIX)
 }
 
+/// The id of the enabled overlay that holds the file, out of a conflict error. The interface
+/// offers to switch that one off.
+pub fn overlay_conflict_id(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix(OVERLAY_CONFLICT_PREFIX)?;
+    let id = rest.strip_prefix('"')?.split('"').next()?;
+    is_valid_mod_id(id).then(|| id.to_string())
+}
+
 /// One file owned by an installed overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -355,7 +363,7 @@ fn read_player_changes(manifest: &OverlayManifest, game_dir: Option<&Path>) -> V
             .original_sha256
             .clone()
             .unwrap_or_else(|| entry.sha256.clone());
-        if original.is_empty() {
+        if original.is_empty() || crate::openrh::is_loader_rewritten(&entry.rel_path) {
             continue;
         }
         let current = game_dir.and_then(|dir| match game_file_state(dir, &entry.rel_path) {
@@ -395,6 +403,9 @@ pub fn overlay_modified_files(
     let manifest = load_overlay_manifest(&overlay_dir)?;
     let mut out = Vec::new();
     for entry in &manifest.files {
+        if crate::openrh::is_loader_rewritten(&entry.rel_path) {
+            continue;
+        }
         let changed = if record.enabled {
             !entry.sha256.is_empty()
                 && match game_file_state(game_dir, &entry.rel_path) {
@@ -414,6 +425,117 @@ pub fn overlay_modified_files(
         }
     }
     Ok(out)
+}
+
+/// What "Check files" found for one installed overlay. Paths are relative to the game folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayFilesCheck {
+    /// How many files the overlay has.
+    pub total: usize,
+    /// Files that are gone, from the game folder while it is on, else from Redline's copy.
+    pub missing: Vec<String>,
+    /// Files the player changed. Never touched by a repair.
+    pub changed: Vec<String>,
+    /// Some missing files are gone from Redline's own copy too: only a new download helps.
+    pub needs_download: bool,
+}
+
+/// `true` when Redline's own copy of the file is there and is the file it should be.
+fn stored_file_is_good(payload_dir: &Path, entry: &OverlayFileEntry) -> bool {
+    match game_file_state(payload_dir, &entry.rel_path) {
+        GameFile::File(path) => {
+            entry.sha256.is_empty()
+                || sha256_file_lower(&path).is_ok_and(|hash| same_hash(&hash, &entry.sha256))
+        }
+        GameFile::Missing | GameFile::Unsafe => false,
+    }
+}
+
+/// Looks for files of an installed overlay that are gone, for example taken away by an
+/// antivirus program. Changes nothing.
+pub fn check_overlay_files(
+    overlays_root: &Path,
+    game_dir: &Path,
+    state_dir: &Path,
+    listing_id: &str,
+) -> Result<OverlayFilesCheck, String> {
+    let overlay_dir = overlay_dir_for(overlays_root, listing_id)?;
+    let saved = state::load_state(state_dir);
+    let Some(record) = saved.installed_overlays.get(listing_id) else {
+        return Err("That overlay is not installed.".to_string());
+    };
+    let manifest = load_overlay_manifest(&overlay_dir)?;
+    let payload_dir = payload_dir_for(&overlay_dir);
+    let mut check = OverlayFilesCheck {
+        total: manifest.files.len(),
+        ..OverlayFilesCheck::default()
+    };
+    for entry in &manifest.files {
+        let missing = if record.enabled {
+            matches!(
+                game_file_state(game_dir, &entry.rel_path),
+                GameFile::Missing
+            )
+        } else {
+            !stored_file_is_good(&payload_dir, entry)
+        };
+        if missing {
+            check.needs_download |= !stored_file_is_good(&payload_dir, entry);
+            check.missing.push(entry.rel_path.clone());
+        }
+    }
+    check.changed = overlay_modified_files(overlays_root, game_dir, state_dir, listing_id)?;
+    Ok(check)
+}
+
+/// Puts missing files of a switched-on overlay back from Redline's own copy, then checks
+/// again. Only files that are gone are written: nothing that is there is replaced. What
+/// Redline's copy does not have either stays in the answer as missing.
+pub fn repair_overlay_files(
+    overlays_root: &Path,
+    game_dir: &Path,
+    state_dir: &Path,
+    listing_id: &str,
+    game_running: bool,
+) -> Result<OverlayFilesCheck, String> {
+    if game_running {
+        return Err("Close the game first.".to_string());
+    }
+    let canonical_game = validate_game_dir(game_dir)?;
+    let before = check_overlay_files(overlays_root, game_dir, state_dir, listing_id)?;
+    let enabled = state::load_state(state_dir)
+        .installed_overlays
+        .get(listing_id)
+        .is_some_and(|record| record.enabled);
+    if before.missing.is_empty() || !enabled {
+        return Ok(before);
+    }
+    let overlay_dir = overlay_dir_for(overlays_root, listing_id)?;
+    let payload_dir = payload_dir_for(&overlay_dir);
+    let manifest = load_overlay_manifest(&overlay_dir)?;
+    for entry in &manifest.files {
+        if !before.missing.contains(&entry.rel_path) || !stored_file_is_good(&payload_dir, entry) {
+            continue;
+        }
+        let rel_path = verify_overlay_rel_path(&entry.rel_path)?;
+        let target = join_rel_path(game_dir, &rel_path);
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("Could not verify target folder for \"{rel_path}\"."))?;
+        // The nearest folder that exists has to be inside the game folder before one is made.
+        let existing = parent
+            .ancestors()
+            .find(|dir| dir.exists())
+            .and_then(|dir| fs::canonicalize(dir).ok());
+        if !existing.is_some_and(|dir| dir.starts_with(&canonical_game)) {
+            return Err(format!(
+                "Refused to write outside the game folder: \"{rel_path}\"."
+            ));
+        }
+        replace_file_safely(&join_rel_path(&payload_dir, &rel_path), &target)?;
+    }
+    check_overlay_files(overlays_root, game_dir, state_dir, listing_id)
 }
 
 /// What an update does with each file the player changed.
@@ -1280,7 +1402,8 @@ pub fn disable_overlay_reporting(
             let mut saved_copy = false;
             if present {
                 let entry = &mut manifest.files[index];
-                if !entry.sha256.is_empty() {
+                if !entry.sha256.is_empty() && !crate::openrh::is_loader_rewritten(&entry.rel_path)
+                {
                     let current = sha256_file_lower(&target_path)?;
                     if !same_hash(&current, &entry.sha256) {
                         replace_file_safely(&target_path, &join_rel_path(&payload_dir, &rel_path))?;
@@ -1751,6 +1874,94 @@ mod tests {
     }
 
     #[test]
+    fn check_and_repair_bring_back_only_missing_files() {
+        let dir = TestDir::new("check-repair");
+        let overlays_root = dir.path().join("Overlays");
+        let state_dir = dir.path().join("State");
+        let game_dir = make_game_dir(dir.path());
+        let zip = dir.path().join("reshade.zip");
+        write_overlay_zip(
+            &zip,
+            &[
+                ("dxgi.dll", b"dxgi"),
+                ("ReShade.ini", b"shipped"),
+                ("shaders/deep/one.fx", b"one"),
+            ],
+        );
+        install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            "crow.reshade",
+            "6.9.0",
+            &"a".repeat(64),
+            50,
+            &zip,
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .expect("install");
+        let check =
+            || check_overlay_files(&overlays_root, &game_dir, &state_dir, "crow.reshade").unwrap();
+        assert_eq!(check().total, 3);
+        assert!(check().missing.is_empty() && check().changed.is_empty());
+
+        // Two files are taken away and the player changed the third.
+        fs::remove_file(game_dir.join("dxgi.dll")).unwrap();
+        fs::remove_dir_all(game_dir.join("shaders")).unwrap();
+        fs::write(game_dir.join("ReShade.ini"), b"mine").unwrap();
+        let found = check();
+        assert_eq!(found.missing, vec!["dxgi.dll", "shaders/deep/one.fx"]);
+        assert_eq!(found.changed, vec!["ReShade.ini"]);
+        assert!(!found.needs_download);
+
+        let running =
+            repair_overlay_files(&overlays_root, &game_dir, &state_dir, "crow.reshade", true);
+        assert_eq!(running.unwrap_err(), "Close the game first.");
+        let after =
+            repair_overlay_files(&overlays_root, &game_dir, &state_dir, "crow.reshade", false)
+                .expect("repair");
+        assert!(after.missing.is_empty());
+        assert_eq!(fs::read(game_dir.join("dxgi.dll")).unwrap(), b"dxgi");
+        assert_eq!(
+            fs::read(game_dir.join("shaders/deep/one.fx")).unwrap(),
+            b"one"
+        );
+        assert_eq!(fs::read(game_dir.join("ReShade.ini")).unwrap(), b"mine");
+
+        // Gone from Redline's copy too: the repair says that a download is needed.
+        fs::remove_file(game_dir.join("dxgi.dll")).unwrap();
+        fs::remove_file(overlays_root.join("crow.reshade/payload/dxgi.dll")).unwrap();
+        let after =
+            repair_overlay_files(&overlays_root, &game_dir, &state_dir, "crow.reshade", false)
+                .expect("repair without a copy");
+        assert_eq!(after.missing, vec!["dxgi.dll"]);
+        assert!(after.needs_download);
+
+        // The same version again brings everything back.
+        install_overlay_from_verified_zip(
+            &overlays_root,
+            Some(&game_dir),
+            &state_dir,
+            "crow.reshade",
+            "6.9.0",
+            &"a".repeat(64),
+            50,
+            &zip,
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .expect("install again");
+        assert!(check().missing.is_empty());
+    }
+
+    #[test]
     fn overlay_backs_up_and_restores_preexisting_file_and_detects_conflicts() {
         let dir = TestDir::new("backup-conflict");
         let overlays_root = dir.path().join("Overlays");
@@ -1817,6 +2028,11 @@ mod tests {
             "conflict message should name conflicting overlay, got: {conflict}"
         );
         assert!(is_overlay_conflict_error(&conflict));
+        assert_eq!(
+            overlay_conflict_id(&conflict).as_deref(),
+            Some("crow.reshade-a")
+        );
+        assert_eq!(overlay_conflict_id("Could not back up \"dxgi.dll\"."), None);
         assert!(!is_overlay_conflict_error(
             "Could not back up \"dxgi.dll\"."
         ));
@@ -2501,6 +2717,26 @@ mod tests {
             .expect("entry");
         assert_eq!(entry.sha256, sha256_hex(b"ini-default"));
         assert_eq!(entry.original_sha256, None);
+    }
+
+    #[test]
+    fn a_file_the_loader_rewrites_is_never_taken_for_the_players() {
+        const CONFIG: &str = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/Config.cfg";
+        let rig = Rig::new("loader-rewrites");
+        let zip = rig.dir.path().join("openrh.zip");
+        write_overlay_zip(&zip, &[("winhttp.dll", b"proxy"), (CONFIG, b"shipped")]);
+        rig.install("openrh", "0.3.0", &zip);
+        rig.write_game(CONFIG, b"rewritten at the first start");
+
+        assert!(rig.modified("openrh").is_empty());
+        assert!(rig.disable("openrh").is_empty());
+        assert!(!rig.has_game(CONFIG));
+        assert_eq!(rig.stored("openrh", CONFIG), b"shipped");
+        rig.enable("openrh");
+        assert_eq!(rig.read_game(CONFIG), b"shipped");
+        rig.write_game(CONFIG, b"rewritten again");
+        assert!(rig.remove("openrh").is_empty());
+        assert!(!rig.has_game(CONFIG));
     }
 
     #[test]

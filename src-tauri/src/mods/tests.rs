@@ -238,6 +238,7 @@ fn test_catalogue(generated_at: &str, mod_id: &str, version: Version) -> Catalog
             donation_link: None,
             source_url: None,
             license: None,
+            needs_redline: None,
             broken_for_builds: Vec::new(),
             video: None,
             versions: vec![version],
@@ -2153,6 +2154,7 @@ fn pack_test_catalogue(
         donation_link: None,
         source_url: None,
         license: None,
+        needs_redline: None,
         broken_for_builds: Vec::new(),
         video: None,
         versions: Vec::new(),
@@ -2193,6 +2195,7 @@ fn mod_listing(mod_id: &str, version: Version) -> Listing {
         donation_link: None,
         source_url: None,
         license: None,
+        needs_redline: None,
         broken_for_builds: Vec::new(),
         video: None,
         versions: vec![version],
@@ -2679,6 +2682,7 @@ fn install_results_for_low_space_defender_cancel_and_conflict_serialize_for_the_
     assert_eq!(cancelled["uacCancelled"], true);
 
     let conflict = serde_json::to_value(InstallModResult::Conflict {
+        conflict_with: Some("crow.reshade".to_string()),
         reason: "clash".to_string(),
         snapshot: empty_snapshot(),
     })
@@ -2687,6 +2691,7 @@ fn install_results_for_low_space_defender_cancel_and_conflict_serialize_for_the_
     assert_eq!(conflict["reason"], "clash");
 
     let toggled = serde_json::to_value(super::OverlayActionResult::Conflict {
+        conflict_with: Some("crow.reshade".to_string()),
         reason: "clash".to_string(),
         snapshot: empty_snapshot(),
     })
@@ -2783,7 +2788,9 @@ fn overlay_actions_report_conflict_game_running_and_unknown_overlay() {
 
     // A second overlay claiming dxgi.dll is refused with a conflict that names the first.
     match toggle("other.b", true, false) {
-        super::OverlayActionResult::Conflict { reason, snapshot } => {
+        super::OverlayActionResult::Conflict {
+            reason, snapshot, ..
+        } => {
             assert!(
                 reason.contains("crow.a"),
                 "reason should name crow.a: {reason}"

@@ -5,6 +5,7 @@
 import type { Catalogue, GameBuild } from "@/catalogue/types";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import type { CreatorBridge } from "./creator";
+import type { OpenRhBridge } from "./openrh";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
@@ -282,6 +283,18 @@ export interface OverlayKeptFile {
   fate: KeptFate;
 }
 
+/** What "Check files" on an overlay's page found. */
+export interface OverlayFilesCheck {
+  /** How many files the overlay has. */
+  total: number;
+  /** Gone, for example taken away by an antivirus program (game-folder paths). */
+  missing: string[];
+  /** Changed by the player; a repair never touches these. */
+  changed: string[];
+  /** Redline's own copy lost some too: only a new download helps. */
+  needsDownload: boolean;
+}
+
 /**
  * Switching an overlay on can also be refused: another enabled overlay owns one of its files.
  * Switching off or removing lists the player's changed files that were saved or kept.
@@ -290,7 +303,13 @@ export type OverlayActionResult =
   | { outcome: "ok"; snapshot: InstalledModsSnapshot; keptFiles?: OverlayKeptFile[] }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot }
-  | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot };
+  /** `conflictWith`: the id of the overlay that is on and holds one of the files. */
+  | {
+      outcome: "conflict";
+      reason: string;
+      conflictWith?: string | null;
+      snapshot: InstalledModsSnapshot;
+    };
 
 export type InstallModResult =
   | {
@@ -318,7 +337,13 @@ export type InstallModResult =
       requiredBytes: number;
       snapshot: InstalledModsSnapshot;
     }
-  | { outcome: "conflict"; reason: string; snapshot: InstalledModsSnapshot }
+  /** `conflictWith`: the id of the overlay that is on and holds one of the files. */
+  | {
+      outcome: "conflict";
+      reason: string;
+      conflictWith?: string | null;
+      snapshot: InstalledModsSnapshot;
+    }
   /**
    * Automatic overlay updates only: a file the player changed would have to be moved aside, so
    * nothing was changed and the update waits for the player's own Update.
@@ -349,7 +374,8 @@ export type DefenderExceptionResult =
   | { outcome: "added" }
   /** The player cancelled Windows's own administrator prompt: no exception was added. */
   | { outcome: "uacCancelled" }
-  | { outcome: "failed"; reason: string };
+  /** `folder` is only shown, in the by-hand steps. */
+  | { outcome: "failed"; reason: string; folder?: string };
 
 export interface DefenderPreference {
   /** True once the player has answered the first-download Defender prompt. */
@@ -443,6 +469,11 @@ export interface ModsBridge {
   removeOverlay(overlayId: string): Promise<OverlayActionResult>;
   /** Files of an installed overlay the player changed (game-folder paths); changes nothing. */
   overlayModifiedFiles(overlayId: string): Promise<string[]>;
+  /**
+   * Looks for files of an installed overlay that are gone. With `repair` the missing ones are put
+   * back from Redline's own copy; what that copy lacks too is still `missing` in the answer.
+   */
+  checkOverlayFiles(overlayId: string, repair: boolean): Promise<OverlayFilesCheck>;
   openOverlayFolder(): Promise<void>;
   /** Opens a listing's allowlisted source code link in the player's browser (takes listing id only, F13). */
   openSourceUrl(listingId: string): Promise<void>;
@@ -849,6 +880,8 @@ export interface LauncherSettings {
    * without it reads as on; an explicit choice is kept.
    */
   videoInApp: boolean;
+  /** Minimise Redline when Play starts the game; absent means off. */
+  minimizeOnPlay?: boolean;
   /**
    * Interface size: `"auto"` (follows the window's size) or a fixed percentage as text, one of
    * 90, 100, 110, 125, 150, 175, 200. A settings file without it reads as auto.
@@ -1111,6 +1144,8 @@ export interface Bridge {
   readonly favourites: FavouritesBridge;
   /** Installed mods, switching, downloads, removal and Steam game launch. */
   readonly mods: ModsBridge;
+  /** The OpenRH page: its switch, its log, its settings. */
+  readonly openrh: OpenRhBridge;
   /** Bug reports board, submission, attachments, log scrubbing and offline queue. */
   readonly reports: ReportsBridge;
   /** Support request form and offline queue. */

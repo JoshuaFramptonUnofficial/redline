@@ -34,3 +34,4 @@ export {
   type InstalledItem,
 } from "./installed-match";
 export { validateCatalogue } from "./validate";
+export { needsNewerRedline } from "./redline-version";

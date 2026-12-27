@@ -95,6 +95,8 @@ export interface CatalogueListing {
    * links, availability and dependency checks still work on it.
    */
   packOnly?: boolean;
+  /** The oldest Redline that can install this ("0.4.0"); absent when any can. */
+  needsRedline?: string;
   /** True when the creator marked this listing as in testing. Omitted when false. */
   testing?: boolean;
   /** Optional listing labels (e.g. "featured", "testing", "updated"). Omitted when empty. */

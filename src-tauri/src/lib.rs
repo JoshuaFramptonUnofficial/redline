@@ -12,6 +12,7 @@ pub mod game;
 pub mod logging;
 pub mod metrics;
 pub mod mods;
+pub mod openrh;
 pub mod platform;
 pub mod reports;
 pub mod state;
@@ -2089,6 +2090,7 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
         skipped_update_version: mods::sanitize_skipped_update_version(
             saved.skipped_update_version.as_deref(),
         ),
+        minimize_on_play: saved.minimize_on_play,
         account_prompt_dismissed: saved.account_prompt_dismissed,
     }
 }
@@ -2127,6 +2129,7 @@ fn set_launcher_settings(
     saved.intent = settings.intent.clone();
     saved.auto_download_launcher_updates = settings.auto_download_launcher_updates;
     saved.skipped_update_version = settings.skipped_update_version.clone();
+    saved.minimize_on_play = settings.minimize_on_play;
     if settings.account_prompt_dismissed {
         saved.account_prompt_dismissed = true;
     }
@@ -2580,7 +2583,11 @@ fn map_extra_install_outcome(
         }
         Outcome::Failed(reason) if mods::overlays::is_overlay_conflict_error(&reason) => {
             logging::log_event(dir, action, &[(kind, id), ("outcome", "conflict")]);
-            mods::InstallModResult::Conflict { reason, snapshot }
+            mods::InstallModResult::Conflict {
+                conflict_with: mods::overlays::overlay_conflict_id(&reason),
+                reason,
+                snapshot,
+            }
         }
         Outcome::Failed(reason) => {
             logging::log_error(dir, action, &[(kind, id)], &reason);
@@ -2751,6 +2758,23 @@ async fn remove_tool(
     Ok(res)
 }
 
+/// OpenRH is switched off by renaming its loader file, which its overlay list does not know.
+/// Before Redline changes that overlay the name is put back. `true` when OpenRH was off.
+fn restore_openrh_name(overlay_id: &str, saved: &state::LauncherState) -> Result<bool, String> {
+    let managed = saved
+        .installed_overlays
+        .get(overlay_id)
+        .is_some_and(|record| record.enabled);
+    match saved.game_folder.as_deref() {
+        Some(folder)
+            if overlay_id == openrh::LISTING_ID && managed && !mods::process::is_game_running() =>
+        {
+            openrh::restore_proxy_name(Path::new(folder))
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Downloads, verifies and stores a game-folder overlay, optionally switching it on
 /// (`enable_after`, used for required dependencies), after the player's explicit
 /// Defender choice (`"scan"` or `"exception"`, F14). A clash with another enabled overlay
@@ -2803,6 +2827,7 @@ async fn install_overlay(
     let excluder = mods_runtime.defender_excluder();
     let emit_app = app.clone();
 
+    let was_switched_off = restore_openrh_name(&overlay_id, &saved)?;
     let mut extras = mods::installer::OverlayInstallExtras::default();
     let outcome = mods::installer::install_overlay_into_dirs(
         &overlays_root,
@@ -2828,6 +2853,11 @@ async fn install_overlay(
         },
     )
     .await;
+
+    if was_switched_off && let Some(folder) = saved.game_folder.as_deref() {
+        // An update keeps OpenRH the way the player had it. The game was closed a moment ago.
+        let _ = openrh::set_enabled(Path::new(folder), false, mods::process::is_game_running());
+    }
 
     let refreshed_state = state::load_state(&dir);
     let snapshot = mods::build_installed_snapshot(
@@ -2886,6 +2916,61 @@ async fn overlay_modified_files(
     .map_err(|error| format!("Could not check the overlay: {error}"))?
 }
 
+/// "Check files" and "Repair" of an installed overlay. Rust knows the folders; the interface
+/// passes only the id and whether to put missing files back.
+#[tauri::command]
+async fn check_overlay_files(
+    overlay_id: String,
+    repair: bool,
+    app: tauri::AppHandle,
+) -> Result<mods::overlays::OverlayFilesCheck, String> {
+    if !catalogue::is_valid_mod_id(&overlay_id) {
+        return Err("Invalid overlay id.".to_string());
+    }
+    let dir = state_dir(&app)?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let saved = state::load_state(&dir);
+    let Some(folder) = saved.game_folder.as_deref().map(PathBuf::from) else {
+        return Err("Set up your game folder first.".to_string());
+    };
+    let worker_dir = dir.clone();
+    let worker_id = overlay_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if repair {
+            let running = mods::process::is_game_running();
+            mods::overlays::repair_overlay_files(
+                &overlays_root,
+                &folder,
+                &worker_dir,
+                &worker_id,
+                running,
+            )
+        } else {
+            mods::overlays::check_overlay_files(&overlays_root, &folder, &worker_dir, &worker_id)
+        }
+    })
+    .await
+    .map_err(|error| format!("Could not check the overlay: {error}"))?;
+    let action = if repair {
+        "repair_overlay"
+    } else {
+        "check_overlay"
+    };
+    match &result {
+        Ok(check) => logging::log_event(
+            &dir,
+            action,
+            &[
+                ("overlay", &overlay_id),
+                ("missing", &check.missing.len().to_string()),
+                ("changed", &check.changed.len().to_string()),
+            ],
+        ),
+        Err(reason) => logging::log_error(&dir, action, &[("overlay", &overlay_id)], reason),
+    }
+    result
+}
+
 /// Switches an installed overlay on (copies its files into `<GameFolder>`, backing up any
 /// file it replaces) or off (removes them and restores the backups). Needs the game closed.
 #[tauri::command]
@@ -2903,6 +2988,9 @@ async fn set_overlay_enabled(
     let game_running = mods::process::is_game_running();
     let worker_dir = dir.clone();
     let worker_id = overlay_id.clone();
+    if !enabled {
+        restore_openrh_name(&overlay_id, &state::load_state(&dir))?;
+    }
     let res = tokio::task::spawn_blocking(move || {
         mods::set_overlay_enabled_in_dirs(
             &data_dir,
@@ -2963,6 +3051,7 @@ async fn remove_overlay(
     let game_running = mods::process::is_game_running();
     let worker_dir = dir.clone();
     let worker_id = overlay_id.clone();
+    restore_openrh_name(&overlay_id, &state::load_state(&dir))?;
     let res = tokio::task::spawn_blocking(move || {
         mods::remove_overlay_in_dirs(
             &data_dir,
@@ -3257,6 +3346,7 @@ pub fn run() {
         .manage(deep_link::DeepLinkRuntime::default())
         .manage(account::SignInRuntime::default())
         .manage(creator::CreatorRuntime::default())
+        .manage(window::PlaceMemory::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
@@ -3267,7 +3357,10 @@ pub fn run() {
             app.state::<creator::CreatorRuntime>().on_locked(move || {
                 let _ = handle.emit(creator::LOCKED_EVENT, ());
             });
-            window::create(app)?;
+            let place_file = state_dir(app.handle())
+                .ok()
+                .map(|dir| dir.join(window::PLACE_FILE));
+            window::create(app, place_file)?;
             spawn_startup_background_tasks(app.handle().clone());
             Ok(())
         });
@@ -3351,10 +3444,20 @@ pub fn run() {
         set_overlay_enabled,
         remove_overlay,
         overlay_modified_files,
+        check_overlay_files,
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
         add_defender_exception,
+        openrh::commands::openrh_status,
+        openrh::commands::openrh_set_enabled,
+        openrh::commands::openrh_read_log,
+        openrh::commands::openrh_settings,
+        openrh::commands::openrh_set_setting,
+        openrh::commands::openrh_reset_settings,
+        openrh::commands::openrh_set_console_window,
+        openrh::commands::openrh_set_patch_enabled,
+        openrh::commands::openrh_open_folder,
         deep_link::deep_link_ready,
         deep_link::auth_deep_link_ready,
         account_get_session,
@@ -3475,10 +3578,20 @@ pub fn run() {
         set_overlay_enabled,
         remove_overlay,
         overlay_modified_files,
+        check_overlay_files,
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
         add_defender_exception,
+        openrh::commands::openrh_status,
+        openrh::commands::openrh_set_enabled,
+        openrh::commands::openrh_read_log,
+        openrh::commands::openrh_settings,
+        openrh::commands::openrh_set_setting,
+        openrh::commands::openrh_reset_settings,
+        openrh::commands::openrh_set_console_window,
+        openrh::commands::openrh_set_patch_enabled,
+        openrh::commands::openrh_open_folder,
         deep_link::deep_link_ready,
         deep_link::auth_deep_link_ready,
         account_get_session,
@@ -3526,6 +3639,7 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                window::save_place(app);
                 creator::commands::lock_on_exit(app);
             }
         });

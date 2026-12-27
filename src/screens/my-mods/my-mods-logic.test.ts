@@ -12,6 +12,7 @@ import {
   buildInstalledModEntries,
   countWaitingUpdates,
   createLocalListingFallback,
+  updateWaitsForPlayer,
   entryTileState,
   filterInstalledMods,
   findAffectedInstalledPacks,
@@ -565,7 +566,38 @@ describe("filterInstalledMods", () => {
   });
 });
 
+describe("updateWaitsForPlayer", () => {
+  const needed = makeListing({ id: "loader", kind: "overlay" });
+  const mod = {
+    ...makeListing({ id: "wants-loader" }),
+    dependencies: [{ listingId: "loader", required: true }],
+  };
+  const lookup = (installed: boolean) => () => ({ installed, enabled: installed });
+
+  it("waits when the update needs something that is not on this PC, or a newer Redline", () => {
+    expect(updateWaitsForPlayer(mod, [mod, needed], lookup(false), "0.3.1")).toBe(true);
+    expect(updateWaitsForPlayer(mod, [mod, needed], lookup(true), "0.3.1")).toBe(false);
+    // The loader left the list but is still installed: nothing new is needed.
+    expect(updateWaitsForPlayer(mod, [mod], lookup(true), "0.3.1")).toBe(false);
+    expect(updateWaitsForPlayer(mod, [mod], lookup(false), "0.3.1")).toBe(true);
+    const newer = { ...needed, needsRedline: "0.4.0" };
+    expect(updateWaitsForPlayer(newer, [newer], lookup(true), "0.3.1")).toBe(true);
+    expect(updateWaitsForPlayer(newer, [newer], lookup(true), "0.4.0")).toBe(false);
+  });
+});
+
 describe("createLocalListingFallback", () => {
+  it("says of an add-on that it left the mods list, not that its file is unknown", () => {
+    const listing = createLocalListingFallback(
+      makeInstalled({ id: "gone.overlay", slot: "overlay", displayName: "Old one", author: "Ann" }),
+    );
+    expect(listing.kind).toBe("overlay");
+    expect(listing.title).toBe("Old one");
+    expect(listing.creator).toBe("Ann");
+    expect(listing.description).toContain("no longer in the mods list");
+    expect(listing.description).toContain("turn it off or remove it");
+  });
+
   it("synthesizes a clean read-only listing from disk metadata", () => {
     const listing = createLocalListingFallback(
       makeInstalled({

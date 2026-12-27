@@ -1,6 +1,6 @@
 import { isBrokenOn } from "@/catalogue/broken-builds";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Cpu, Home, LayoutGrid, MessageSquare } from "lucide-react";
+import { Compass, Home, LayoutGrid, MessageSquare } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
@@ -39,8 +39,10 @@ import {
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CreatorReport } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
-import { UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
+import { ExceptionByHand, UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
 import { Confirm, TickBox } from "@/parts/controls";
+import { needsNewerRedline } from "@/catalogue/redline-version";
+import { OpenRhIcon } from "@/parts/icons";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import { useUiScale } from "@/lib/use-ui-scale";
@@ -86,10 +88,14 @@ import {
   buildPackInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
+  describeClash,
   describeKeptFiles,
   keptFilesOf,
   linkedItemsById,
+  loadRememberedNames,
   mergeInstalledItems,
+  saveRememberedNames,
+  updateRememberedNames,
   planHasWork,
   presenceFrom,
   type InstallChain,
@@ -115,6 +121,7 @@ import {
   parseLocalOpenId,
   pickOverlayAutoUpdates,
   resolveAutoUpdate,
+  updateWaitsForPlayer,
   resolveInstalledUpdate,
   resolvePackInstalledState,
   resolveShownPacks,
@@ -131,6 +138,7 @@ import {
   type ReportScope,
 } from "@/screens/reports";
 import { isPackagedUpdateReason, PACKAGED_UPDATE_TEXT, SettingsSheet } from "@/screens/settings";
+import { OpenRhPage } from "@/screens/openrh";
 import { SupportFormPage } from "@/screens/support";
 
 const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
@@ -149,6 +157,7 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   theme: "dark",
   autoDownloadLauncherUpdates: true,
   skippedUpdateVersion: null,
+  minimizeOnPlay: false,
 };
 
 const EMPTY_MY_REPORTS: MyReportsSnapshot = {
@@ -196,6 +205,12 @@ interface ListPromptState {
   onProceed: () => void;
 }
 
+/** Why these can't be installed by this Redline (the catalogue's `needsRedline`). */
+function newerRedlineReason(listings: readonly CatalogueListing[]): string {
+  const names = listings.map((item) => item.title).join(", ");
+  return `${names} ${listings.length === 1 ? "needs" : "need"} a newer Redline. Update Redline first.`;
+}
+
 /** What the folder step needs on Linux; Windows answers `unsupported` and the step stays as it was. */
 const LINUX_FIRST_RUN = {
   detect: (apply: boolean) => bridge.linux.detectLayout(apply),
@@ -208,6 +223,8 @@ const LINUX_WHERE_THINGS_ARE = () => bridge.linux.whereThingsAre();
 interface ExtrasPromptState {
   chain: InstallChain;
   error: string | null;
+  /** The folder to leave out by hand, once Windows did not add the exception. */
+  folder?: string;
   busy: boolean;
 }
 
@@ -421,6 +438,11 @@ export default function App() {
     listings: CatalogueListing[];
     catalogueLoading: boolean;
   }>({ items: [], listings: [], catalogueLoading: true });
+
+  // Asks to switch off the overlay that is in the way (see `offerClash`, further down).
+  const offerClashRef = useRef<(id: string, otherId: string, retry: () => void) => void>(() => {});
+  // What tools and overlays were called while they were listed: one that leaves the list keeps it.
+  const [extraNames, setExtraNames] = useState(loadRememberedNames);
 
   const refreshMods = useCallback(async () => {
     try {
@@ -674,6 +696,35 @@ export default function App() {
     };
   }, [activePage]);
 
+  // The server could not be reached: after the PC wakes up that is often only the network coming
+  // back. Look again soon, twice, before the minute's own refresh, and as soon as it is back.
+  const serverUnreachable =
+    catalogueStatus?.state === "verified" && Boolean(catalogueStatus.offline);
+  const quickTriesRef = useRef(0);
+  useEffect(() => {
+    if (!serverUnreachable) {
+      quickTriesRef.current = 0;
+      return;
+    }
+    const lookAgain = () =>
+      void bridge.refreshCatalogue().then((next) => {
+        if (next.state === "verified") setCatalogueStatus(next);
+      });
+    window.addEventListener("online", lookAgain);
+    const delay: number | undefined = [5_000, 15_000][quickTriesRef.current];
+    const timer =
+      delay === undefined
+        ? undefined
+        : window.setTimeout(() => {
+            quickTriesRef.current += 1;
+            lookAgain();
+          }, delay);
+    return () => {
+      window.removeEventListener("online", lookAgain);
+      window.clearTimeout(timer);
+    };
+  }, [serverUnreachable, catalogueStatus]);
+
   // Track browser/OS online status for offline notices and queued downloads (F8).
   useEffect(() => {
     function handleOnline() {
@@ -915,6 +966,15 @@ export default function App() {
     [refreshCache, refreshPausedDownloads],
   );
 
+  /** The name of a mod or add-on for the player, never the bare id when there is a name. */
+  const titleOf = useCallback((id: string): string => {
+    const { items, listings } = displacementRef.current;
+    return (
+      listings.find((entry) => entry.id === id)?.title ??
+      (items.find((entry) => entry.id === id)?.displayName.trim() || id)
+    );
+  }, []);
+
   // The background update of an overlay: the same install as the Update button, but it never asks
   // (Rust scans, or trusts the exception the overlay was installed with) and it gives way to a file
   // the player changed: the answer is `waitingForPlayer` and the page keeps its Update button.
@@ -941,7 +1001,11 @@ export default function App() {
           );
           void refreshCache();
         } else if (result.outcome === "failed" || result.outcome === "conflict") {
-          setInstallErrors((prev) => ({ ...prev, [overlayId]: result.reason }));
+          const reason =
+            result.outcome === "conflict" && result.conflictWith
+              ? `Not updated. ${describeClash(titleOf(overlayId), titleOf(result.conflictWith))}`
+              : result.reason;
+          setInstallErrors((prev) => ({ ...prev, [overlayId]: reason }));
         }
         // Waiting for the player, the game running, a stopped download or low disk space: nothing
         // is shown and nothing is asked. The update stays on offer.
@@ -951,7 +1015,7 @@ export default function App() {
         setInstallingMap((prev) => withoutKey(prev, overlayId));
       }
     },
-    [refreshCache],
+    [refreshCache, titleOf],
   );
 
   // Installs a chain in order: required dependencies, then the listing, then whatever must be
@@ -1046,6 +1110,23 @@ export default function App() {
             });
             return;
           }
+          if (result.outcome === "conflict" && result.conflictWith) {
+            // A fresh install is on this PC by now, only off; an update changed nothing yet.
+            const isHereButOff = result.snapshot.overlays?.some(
+              (overlay) => overlay.id === step.listingId && !overlay.enabled,
+            );
+            const rest: InstallChain = isHereButOff
+              ? {
+                  ...chain,
+                  steps: remaining.slice(1),
+                  enableIds: [{ id: step.listingId, kind: "overlay" }, ...chain.enableIds],
+                }
+              : { ...chain, steps: [...remaining] };
+            offerClashRef.current(step.listingId, result.conflictWith, () =>
+              void runChain(rest, choice, modScan, ignoreLowSpace),
+            );
+            return;
+          }
           if (result.outcome !== "installed") {
             const reason = result.reason;
             setInstallErrors((prev) => ({
@@ -1085,6 +1166,13 @@ export default function App() {
               choice,
               modScan,
             });
+            return;
+          }
+          if (enabled.outcome === "conflict" && enabled.conflictWith) {
+            const rest = { ...chain, steps: [], enableIds: [...pending] };
+            offerClashRef.current(target.id, enabled.conflictWith, () =>
+              void runChain(rest, choice, modScan, ignoreLowSpace),
+            );
             return;
           }
           if (enabled.outcome === "conflict" || enabled.outcome === "error") {
@@ -1283,9 +1371,17 @@ export default function App() {
   // and by nothing else. While the first catalogue is still loading nothing is called unknown.
   const catalogueLoading = catalogueStatus === null;
   const installedItems = useMemo(
-    () => mergeInstalledItems(modsSnapshot, allListings, { catalogueLoading }),
-    [modsSnapshot, allListings, catalogueLoading],
+    () => mergeInstalledItems(modsSnapshot, allListings, { catalogueLoading, names: extraNames }),
+    [modsSnapshot, allListings, catalogueLoading, extraNames],
   );
+
+  useEffect(() => {
+    if (!modsSnapshot || allListings.length === 0) return;
+    const next = updateRememberedNames(extraNames, modsSnapshot, allListings);
+    if (next === extraNames) return;
+    setExtraNames(next);
+    saveRememberedNames(next);
+  }, [modsSnapshot, allListings, extraNames]);
 
   // Only items recognised as a listing, by that listing's id: an unknown mod is never in it,
   // even when its file wears a listing's id.
@@ -1637,6 +1733,8 @@ export default function App() {
         (pack) => shownPacks.has(pack.id) && pack.parts.some((part) => part.modId === partId),
       );
     const viaPack = new Map<string, string[]>();
+    const waits = (listing: CatalogueListing) =>
+      updateWaitsForPlayer(listing, allListings, presenceFrom(installedById), launcherVersion);
 
     for (const item of installedItems) {
       if (item.listingId === null || installingMap[item.id]) continue;
@@ -1662,7 +1760,7 @@ export default function App() {
       if (!updateStatus.updateWaiting || !updateStatus.recommendedVersion) continue;
 
       const attemptKey = `${item.listingId}@${updateStatus.recommendedVersion}`;
-      if (autoUpdatedAttemptedRef.current.has(attemptKey)) continue;
+      if (autoUpdatedAttemptedRef.current.has(attemptKey) || waits(listing)) continue;
 
       if (listing.packOnly) {
         // Through the pack that shows it. A pack with a required part missing is left for the
@@ -1707,6 +1805,7 @@ export default function App() {
       launching: launchPolling,
       installing: installingMap,
       attempted: autoUpdatedAttemptedRef.current,
+      waits,
     })) {
       autoUpdatedAttemptedRef.current.add(pick.attemptKey);
       void executeAutoOverlayUpdate(pick.listingId, pick.version);
@@ -1725,6 +1824,7 @@ export default function App() {
     installingMap,
     defenderPref.enabled,
     launchPolling,
+    launcherVersion,
     executeInstall,
     executeInstallPack,
     executeAutoOverlayUpdate,
@@ -2131,13 +2231,7 @@ export default function App() {
       },
       { id: "browse", name: "Browse", icon: Compass },
       { id: "reports", name: "Reports", icon: MessageSquare },
-      {
-        id: "openrh",
-        name: "OpenRH",
-        icon: Cpu,
-        disabled: true,
-        tooltip: "OpenRH — Coming soon",
-      },
+      { id: "openrh", name: "OpenRH", icon: OpenRhIcon },
     ];
     return base;
   }, [waitingUpdateCount]);
@@ -2204,14 +2298,27 @@ export default function App() {
   );
 
   // Mods switch through the profile, overlays through their manifest; both answer the same way.
+  // With `askOnClash` an overlay in the way is asked about; without it the refusal names it.
   const setEnabledById = useCallback(
-    async (id: string, enabled: boolean) => {
+    async (id: string, enabled: boolean, askOnClash = false) => {
       const before = displacementRef.current.items;
       const isOverlay = extraKindsRef.current.get(id) === "overlay";
-      const result = isOverlay
+      let result = isOverlay
         ? await bridge.mods.setOverlayEnabled(id, enabled)
         : await bridge.mods.setEnabled(id, enabled);
       setModsSnapshot(result.snapshot);
+      if (result.outcome === "conflict" && result.conflictWith) {
+        const otherId = result.conflictWith;
+        if (askOnClash) {
+          offerClashRef.current(id, otherId, () => void setEnabledById(id, true).catch(() => {}));
+          return result;
+        }
+        const other = titleOf(otherId);
+        result = {
+          ...result,
+          reason: `${describeClash(titleOf(id), other)} Turn off ${other} first.`,
+        };
+      }
       if (result.outcome === "conflict" || result.outcome === "error") {
         const reason = result.reason;
         setSwitchErrors((prev) => ({ ...prev, [id]: reason }));
@@ -2231,8 +2338,48 @@ export default function App() {
       }
       return result;
     },
-    [switchOffDisplacedParts],
+    [switchOffDisplacedParts, titleOf],
   );
+
+  // Two overlays need the same file: name both and offer to switch the other one off, with
+  // whatever needs it, before trying again. Cancel leaves everything as it is.
+  const offerClash = useCallback(
+    (id: string, otherId: string, retry: () => void) => {
+      const { items, listings } = displacementRef.current;
+      const other = titleOf(otherId);
+      const clash = describeClash(titleOf(id), other);
+      const dependents = findDependentsOf(
+        otherId,
+        listings,
+        presenceFrom(linkedItemsById(items)),
+        { onlyEnabled: true },
+      );
+      setListPrompt({
+        title: `Turn off ${other}?`,
+        intro:
+          dependents.length > 0
+            ? `${clash} These need ${other} and will be turned off too:`
+            : `${clash} Turn off ${other} to use ${titleOf(id)}.`,
+        items: dependents.map((item) => item.title),
+        confirmLabel: dependents.length > 0 ? "Turn off all" : "Turn off",
+        onProceed: () => {
+          void (async () => {
+            for (const target of [...dependents.map((item) => item.id).reverse(), otherId]) {
+              const result = await setEnabledById(target, false);
+              if (result.outcome === "ok") continue;
+              const reason =
+                result.outcome === "gameRunning" ? "Close the game first." : result.reason;
+              setSwitchErrors((prev) => ({ ...prev, [id]: reason }));
+              return;
+            }
+            retry();
+          })().catch(() => void refreshMods());
+        },
+      });
+    },
+    [refreshMods, setEnabledById, titleOf],
+  );
+  offerClashRef.current = offerClash;
 
   const handleToggleMod = useCallback(
     (id: string, enabled: boolean) => {
@@ -2255,6 +2402,11 @@ export default function App() {
       // Switching on something that needs other listings: install or switch those on first.
       if (listing && enabled) {
         const plan = planRequiredDependencies(id, allListings, lookup);
+        const tooNew = plan.toInstall.filter((item) => needsNewerRedline(item, launcherVersion));
+        if (tooNew.length > 0) {
+          setSwitchErrors((prev) => ({ ...prev, [id]: newerRedlineReason(tooNew) }));
+          return;
+        }
         if (planHasWork(plan)) {
           setListPrompt({
             title: "Turn on what this needs?",
@@ -2312,7 +2464,7 @@ export default function App() {
         }
       }
 
-      void setEnabledById(id, enabled).catch(() => {
+      void setEnabledById(id, enabled, true).catch(() => {
         void refreshMods();
       });
     },
@@ -2322,6 +2474,7 @@ export default function App() {
       installedItems,
       installedPacks,
       handleSetPackEnabled,
+      launcherVersion,
       refreshMods,
       setEnabledById,
       startChain,
@@ -2340,8 +2493,17 @@ export default function App() {
         }));
         return;
       }
+      if (listing && needsNewerRedline(listing, launcherVersion)) {
+        setInstallErrors((prev) => ({ ...prev, [modId]: newerRedlineReason([listing]) }));
+        return;
+      }
       if (listing && listing.kind !== "pack") {
         const plan = planRequiredDependencies(modId, allListings, presenceFrom(installedById));
+        const tooNew = plan.toInstall.filter((item) => needsNewerRedline(item, launcherVersion));
+        if (tooNew.length > 0) {
+          setInstallErrors((prev) => ({ ...prev, [modId]: newerRedlineReason(tooNew) }));
+          return;
+        }
         if (plan.missingFromCatalogue.length > 0) {
           setInstallErrors((prev) => ({
             ...prev,
@@ -2381,7 +2543,7 @@ export default function App() {
       }
       queueOrStartTarget({ kind: "mod", modId, version }, isAlreadyInstalled);
     },
-    [allListings, installedById, queueOrStartTarget],
+    [allListings, installedById, launcherVersion, queueOrStartTarget],
   );
 
   const handleRequestInstallPack = useCallback(
@@ -2395,6 +2557,15 @@ export default function App() {
           allListings,
           presenceFrom(installedById),
         );
+        const tooNew = [
+          pack,
+          ...allListings.filter((item) => partIds.includes(item.id)),
+          ...plan.toInstall,
+        ].filter((item) => needsNewerRedline(item, launcherVersion));
+        if (tooNew.length > 0) {
+          setInstallErrors((prev) => ({ ...prev, [packId]: newerRedlineReason(tooNew) }));
+          return;
+        }
         if (plan.missingFromCatalogue.length > 0) {
           setInstallErrors((prev) => ({
             ...prev,
@@ -2428,7 +2599,7 @@ export default function App() {
       }
       queueOrStartTarget({ kind: "pack", packId, partIds }, hasAnyInstalled);
     },
-    [allListings, installedById, queueOrStartTarget],
+    [allListings, installedById, launcherVersion, queueOrStartTarget],
   );
 
   const handleUpdateModOrPack = useCallback(
@@ -2645,7 +2816,8 @@ export default function App() {
         setExtrasPrompt({
           chain,
           busy: false,
-          error: `The exception could not be added. ${result.reason}`,
+          error: `The exception was not added. ${result.reason}`,
+          folder: result.folder,
         });
         return;
       }
@@ -2963,6 +3135,75 @@ export default function App() {
   const handleDismissNotice = useCallback((id: string) => {
     setDismissedNoticeIds((prev) => new Set(prev).add(id));
   }, []);
+
+  // "Check files" on an overlay's page: says that all is there, or offers to bring back what an
+  // antivirus program took. Files the player changed are left alone.
+  const handleCheckFiles = useCallback(
+    async (listing: CatalogueListing) => {
+      const { id, title } = listing;
+      const say = (text: string) => setDefenderNotices((prev) => ({ ...prev, [id]: text }));
+      const files = (count: number) => (count === 1 ? "1 file" : `${count} files`);
+      const downloadAgain = (count: number) => {
+        const installed = displacementRef.current.items.find((item) => item.id === id);
+        const current = displacementRef.current.listings.find((item) => item.id === id);
+        if (!installed || !current) {
+          say(`${files(count)} can't be brought back: ${title} is no longer in the mods list.`);
+          return;
+        }
+        const same = current.versions.find(
+          (entry) => entry.version === installed.version && entry.pulled === null,
+        );
+        setListPrompt({
+          title: `Download ${title} again?`,
+          intro: `Redline's own copy lost ${files(count)} too. An antivirus program may have taken them.`,
+          items: [],
+          confirmLabel: "Download again",
+          onProceed: () => handleRequestInstall(id, same?.version ?? null),
+        });
+      };
+      try {
+        const check = await bridge.mods.checkOverlayFiles(id, false);
+        if (check.missing.length === 0) {
+          const changed = check.changed.length;
+          say(
+            `Nothing is missing: all ${files(check.total)} are there.${
+              changed > 0 ? ` You changed ${files(changed)}.` : ""
+            }`,
+          );
+          return;
+        }
+        const isOff = displacementRef.current.items.some((item) => item.id === id && !item.enabled);
+        if (isOff) {
+          downloadAgain(check.missing.length);
+          return;
+        }
+        const shown = check.missing.slice(0, 6);
+        const more = check.missing.length - shown.length;
+        setListPrompt({
+          title: `Repair ${title}?`,
+          intro: `${check.missing.length} of ${check.total} files ${
+            check.missing.length === 1 ? "is" : "are"
+          } gone. An antivirus program may have taken ${
+            check.missing.length === 1 ? "it" : "them"
+          }:`,
+          items: more > 0 ? [...shown, `and ${more} more`] : shown,
+          confirmLabel: "Repair",
+          onProceed: () => {
+            void bridge.mods
+              .checkOverlayFiles(id, true)
+              .then((after) => {
+                if (after.missing.length > 0) downloadAgain(after.missing.length);
+                else say(`Repaired: ${files(check.missing.length)} put back.`);
+              })
+              .catch((reason) => say(typeof reason === "string" ? reason : "The repair failed."));
+          },
+        });
+      } catch (reason) {
+        say(typeof reason === "string" ? reason : "The files could not be checked.");
+      }
+    },
+    [handleRequestInstall],
+  );
 
   const handleOpenFolder = useCallback((id: string) => {
     const kind = extraKindsRef.current.get(id);
@@ -3393,6 +3634,7 @@ export default function App() {
     void bridge.mods
       .launchGame()
       .then(() => {
+        if (settingsRef.current.minimizeOnPlay) void bridge.window.minimize();
         setLaunchPolling(true);
         window.setTimeout(() => setLaunchPolling(false), POST_LAUNCH_POLL_MS);
         window.setTimeout(() => void refreshMods(), 2000);
@@ -3519,7 +3761,11 @@ export default function App() {
             : undefined
         }
         localOnly={openListingIsLocalOnly}
-        localAuthor={openListingIsLocalOnly && matchedLocalMod ? matchedLocalMod.author : ""}
+        localAuthor={
+          openListingIsLocalOnly && matchedLocalMod && openListing.kind === "mod"
+            ? matchedLocalMod.author
+            : ""
+        }
         descriptionFromModFile={
           openListingIsLocalOnly &&
           matchedLocalMod !== null &&
@@ -3604,6 +3850,13 @@ export default function App() {
         onRemove={() => handleRequestRemove(openListing, openListingIsLocalOnly)}
         onOpenFolder={() => handleOpenFolder(openListing.id)}
         windowsOnly={isLinux}
+        neededRedline={
+          needsNewerRedline(openListing, launcherVersion) ? openListing.needsRedline : undefined
+        }
+        onUpdateRedline={() => setSettingsOpen(true)}
+        onCheckFiles={
+          openListing.kind === "overlay" ? () => void handleCheckFiles(openListing) : undefined
+        }
         onOpenTool={
           openListing.kind === "tool"
             ? () => void bridge.mods.openTool(openListing.id).catch(() => {})
@@ -3767,6 +4020,12 @@ export default function App() {
             flushingOutbox={flushingOutbox}
             flashNotice={reportsFlashNotice}
             onDismissFlashNotice={() => setReportsFlashNotice(null)}
+          />
+        ) : activePage === "openrh" ? (
+          <OpenRhPage
+            bridge={bridge.openrh}
+            gameRunning={Boolean(modsSnapshot?.gameRunning)}
+            onGameStarted={() => void refreshMods()}
           />
         ) : (
           <BrowsePage
@@ -3938,7 +4197,7 @@ export default function App() {
         }}
         onCancel={() => setListPrompt(null)}
         extra={
-          listPrompt ? (
+          listPrompt && listPrompt.items.length > 0 ? (
             <ul className="flex flex-col gap-1 rounded-lg border border-line bg-raised p-3 text-body text-text">
               {listPrompt.items.map((item) => (
                 <li key={item}>{item}</li>
@@ -3992,6 +4251,7 @@ export default function App() {
                 {extrasPrompt.error}
               </p>
             ) : null}
+            {extrasPrompt?.folder ? <ExceptionByHand folder={extrasPrompt.folder} /> : null}
           </>
         }
       >

@@ -7,11 +7,13 @@ import {
   CloudOff,
   Code2,
   Download,
+  FileCheck,
   Folder,
   HardDrive,
   Heart,
   ImageOff,
   Layers,
+  Link,
   Lock,
   MessageSquare,
   MessageSquarePlus,
@@ -31,6 +33,7 @@ import type {
 } from "@/bridge/types";
 import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
   EmptyState,
@@ -61,6 +64,7 @@ import {
   resolvePictureUrls,
   sortVersionsNewestFirst,
 } from "@/screens/browse";
+import { modPageLink } from "./mod-link";
 import { resolveInstalledVersionMarks } from "@/screens/my-mods/my-mods-logic";
 import {
   areAllOptionalPartsSelected,
@@ -138,6 +142,11 @@ export interface ModPageProps {
   onOpenTool?: () => void;
   /** Linux: Tools run only on Windows, so a Tool shows "Windows only" in place of Install and Open. */
   windowsOnly?: boolean;
+  /** Set when this Redline is too old to install the listing: the version it needs. */
+  neededRedline?: string;
+  onUpdateRedline?: () => void;
+  /** An installed overlay: looks for files that are gone and offers to bring them back. */
+  onCheckFiles?: () => void;
   installing?: InstallProgressEvent | null;
   pausedDownload?: PausedDownloadInfo | null;
   installError?: string | null;
@@ -318,6 +327,9 @@ export function ModPage({
   onOpenFolder,
   onOpenTool,
   windowsOnly = false,
+  neededRedline,
+  onUpdateRedline,
+  onCheckFiles,
   installing = null,
   pausedDownload = null,
   installError = null,
@@ -352,6 +364,12 @@ export function ModPage({
   );
   const [failedPictures, setFailedPictures] = useState<Record<string, true>>({});
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
+  useEffect(() => {
+    if (!linkCopied) return;
+    const timer = window.setTimeout(() => setLinkCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [linkCopied]);
 
   if (trackedListingId !== listing.id) {
     setTrackedListingId(listing.id);
@@ -748,12 +766,14 @@ export function ModPage({
       );
     }
 
+    if (onCheckFiles) items.push({ id: "check-files", label: "Check files", icon: FileCheck });
     items.push({ id: "remove", label: "Remove", danger: true });
     return items;
   }
 
   function handleMoreSelect(id: string) {
     if (id === "open-folder") onOpenFolder?.();
+    if (id === "check-files") onCheckFiles?.();
     if (id === "auto-update-global") onChangeAutoUpdateMode?.("global");
     if (id === "auto-update-always") onChangeAutoUpdateMode?.("always");
     if (id === "auto-update-never") onChangeAutoUpdateMode?.("never");
@@ -763,6 +783,18 @@ export function ModPage({
   const canInstallPrimary = Boolean(
     listing.kind === "pack" ? (onInstallPack ?? onInstall) : onInstall,
   );
+
+  function renderNeedsRedline() {
+    return (
+      <HoverText text={`This needs Redline ${neededRedline} or newer.`}>
+        <span>
+          <Button variant="plain" icon={RefreshCw} onClick={onUpdateRedline}>
+            Update Redline
+          </Button>
+        </span>
+      </HoverText>
+    );
+  }
 
   function renderPrimaryAction() {
     if (windowsOnly && listing.kind === "tool") {
@@ -807,7 +839,10 @@ export function ModPage({
             : queuedReason
               ? renderQueuedPill()
               : installed.updateWaiting &&
-                !listing.packOnly && (
+                !listing.packOnly &&
+                (neededRedline ? (
+                  renderNeedsRedline()
+                ) : (
                   <Button
                     variant="primary"
                     icon={RefreshCw}
@@ -816,7 +851,7 @@ export function ModPage({
                   >
                     Update
                   </Button>
-                )}
+                ))}
 
           {listing.kind === "pack" ? (
             <>
@@ -893,6 +928,8 @@ export function ModPage({
         </HoverText>
       );
     }
+
+    if (neededRedline) return renderNeedsRedline();
 
     if (gameBuild === null) {
       return (
@@ -971,7 +1008,7 @@ export function ModPage({
     }
 
     // An older version of a pack-only mod comes back only through its pack.
-    if (listing.packOnly) return null;
+    if (listing.packOnly || neededRedline) return null;
 
     if (installing) {
       return (
@@ -1045,6 +1082,7 @@ export function ModPage({
             : null))
       : null;
 
+  const pageLink = localOnly ? null : modPageLink(listing);
   const showPictureGallery = !localOnly || galleryPictures.length > 0 || Boolean(galleryVideo);
 
   return (
@@ -1184,6 +1222,13 @@ export function ModPage({
                   <Button variant="plain" icon={Pencil} onClick={onEdit} disabled={editBusy}>
                     {editBusy ? "Opening…" : "Edit"}
                   </Button>
+                )}
+                {pageLink && (
+                  <IconButton
+                    icon={linkCopied ? Check : Link}
+                    label={linkCopied ? "Copied" : "Copy link"}
+                    onClick={() => void copyTextToClipboard(pageLink).then(setLinkCopied)}
+                  />
                 )}
                 {onReportBug && !localOnly && (
                   <IconButton

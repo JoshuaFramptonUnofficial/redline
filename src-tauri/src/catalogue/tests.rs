@@ -599,7 +599,7 @@ fn a_catalogue_without_signature_paths_still_validates() {
 }
 
 #[test]
-fn signature_paths_over_the_limits_are_malformed() {
+fn a_listing_with_signature_paths_over_the_limits_is_left_out() {
     let signing = SigningKey::from_bytes(&[1u8; 32]);
     let trusted = trusted_key_for(&signing);
     let too_many: Vec<String> = (0..65).map(|n| format!("\"f{n}.dll\"")).collect();
@@ -619,10 +619,10 @@ fn signature_paths_over_the_limits_are_malformed() {
     for signature_json in cases {
         let payload_text = overlay_payload_with_signature(&signature_json);
         let envelope = signed_envelope(&signing, &payload_text, "dev");
-        let error = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap_err();
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
         assert!(
-            matches!(error, CatalogueError::Malformed(_)),
-            "{signature_json:.60} should be malformed, got {error:?}"
+            catalogue.listings.len() < listing_count(&payload_text),
+            "{signature_json:.60} should leave its listing out"
         );
     }
 
@@ -683,7 +683,7 @@ fn a_catalogue_without_a_video_still_validates() {
 }
 
 #[test]
-fn a_video_with_a_bad_id_or_thumbnail_host_is_malformed() {
+fn a_listing_with_a_bad_video_id_or_thumbnail_host_is_left_out() {
     let signing = SigningKey::from_bytes(&[1u8; 32]);
     let trusted = trusted_key_for(&signing);
     let cases = [
@@ -699,10 +699,10 @@ fn a_video_with_a_bad_id_or_thumbnail_host_is_malformed() {
     for video_json in cases {
         let payload_text = payload_with_video(&video_json);
         let envelope = signed_envelope(&signing, &payload_text, "dev");
-        let error = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap_err();
+        let catalogue = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
         assert!(
-            matches!(error, CatalogueError::Malformed(_)),
-            "{video_json:.90} should be malformed, got {error:?}"
+            catalogue.listings.len() < listing_count(&payload_text),
+            "{video_json:.90} should leave its listing out"
         );
     }
 }
@@ -822,12 +822,12 @@ fn listing_labels_default_to_empty_and_reject_blank_entries() {
         ]
     );
 
-    // Empty/whitespace labels are rejected.
+    // A listing with an empty label is left out; the rest of the list stays.
     with_labels["listings"][0]["labels"] = serde_json::json!(["featured", "   "]);
     let bad_text = serde_json::to_string(&with_labels).unwrap();
     let bad_envelope = signed_envelope(&signing, &bad_text, "dev");
-    let bad_result = parse_and_verify(bad_envelope.as_bytes(), &trusted, None);
-    assert!(matches!(bad_result, Err(CatalogueError::Malformed(_))));
+    let rest = parse_and_verify(bad_envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(rest.listings.len(), base.listings.len() - 1);
 }
 
 #[test]
@@ -877,10 +877,64 @@ fn listing_source_url_accepts_allowlisted_https_hosts_and_rejects_others() {
         payload["listings"][0]["sourceUrl"] = serde_json::json!(invalid);
         let text = serde_json::to_string(&payload).unwrap();
         let envelope = signed_envelope(&signing, &text, "dev");
-        let result = parse_and_verify(envelope.as_bytes(), &trusted, None);
-        assert!(
-            matches!(result, Err(CatalogueError::Malformed(_))),
-            "{invalid} should fail catalogue validation, got {result:?}"
-        );
+        let rest = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+        assert_eq!(rest.listings.len(), base.listings.len() - 1, "{invalid}");
+    }
+}
+
+/// How many listings the payload has before Redline leaves any out.
+fn listing_count(payload: &str) -> usize {
+    let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+    value["listings"].as_array().unwrap().len()
+}
+
+#[test]
+fn entries_from_a_newer_server_are_skipped_and_the_rest_stays() {
+    let signing = SigningKey::from_bytes(&[12u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let base: serde_json::Value = serde_json::from_str(&full_payload_text()).unwrap();
+    let count = base["listings"].as_array().unwrap().len();
+
+    // A kind of mod this version has never heard of.
+    let mut payload = base.clone();
+    let mut unknown = payload["listings"][0].clone();
+    unknown["id"] = serde_json::json!("someone.new-thing");
+    unknown["kind"] = serde_json::json!("hologram");
+    payload["listings"].as_array_mut().unwrap().push(unknown);
+    let envelope = signed_envelope(&signing, &payload.to_string(), "dev");
+    let parsed = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(parsed.listings.len(), count);
+
+    // An unknown pull reason still means that the version is never offered.
+    let mut payload = base;
+    payload["listings"][0]["versions"][0]["pulled"] = serde_json::json!("recalled");
+    let envelope = signed_envelope(&signing, &payload.to_string(), "dev");
+    let parsed = parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap();
+    assert_eq!(parsed.listings.len(), count);
+    assert!(parsed.listings[0].versions[0].pulled.is_some());
+}
+
+#[test]
+fn a_listing_can_ask_for_a_newer_redline() {
+    let signing = SigningKey::from_bytes(&[13u8; 32]);
+    let trusted = trusted_key_for(&signing);
+    let base: serde_json::Value = serde_json::from_str(&full_payload_text()).unwrap();
+    let with = |needed: &str| {
+        let mut payload = base.clone();
+        payload["listings"][0]["needsRedline"] = serde_json::json!(needed);
+        let envelope = signed_envelope(&signing, &payload.to_string(), "dev");
+        parse_and_verify(envelope.as_bytes(), &trusted, None).unwrap()
+    };
+
+    let listing = with("0.4.0").listings.remove(0);
+    assert!(listing.needs_newer_redline("0.3.1"));
+    assert!(listing.needs_newer_redline("0.3.99"));
+    assert!(!listing.needs_newer_redline("0.4.0"));
+    assert!(!listing.needs_newer_redline("0.10.0"));
+    assert!(!listing.needs_newer_redline("1.0.0"));
+
+    let count = base["listings"].as_array().unwrap().len();
+    for bad in ["", "0.4", "v0.4.0", "0.4.0-beta", "soon"] {
+        assert_eq!(with(bad).listings.len(), count - 1, "{bad}");
     }
 }

@@ -15,7 +15,9 @@ use base64::engine::GeneralPurposeConfig;
 use ed25519_dalek::Signature;
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::fs;
 use std::io::Read as _;
@@ -153,16 +155,56 @@ pub struct Catalogue {
     pub schema_version: u32,
     pub generated_at: String,
     pub number: u64,
+    #[serde(deserialize_with = "readable_entries")]
     pub status: Vec<StatusMessage>,
+    #[serde(deserialize_with = "readable_entries")]
     pub news: Vec<NewsPost>,
+    #[serde(deserialize_with = "readable_entries")]
     pub builds: Vec<GameBuild>,
+    #[serde(deserialize_with = "readable_entries")]
     pub listings: Vec<Listing>,
+}
+
+/// Reads a list entry by entry and leaves out what this version cannot read, such as a kind of
+/// listing that came later. One new entry must not take the whole mods list away.
+fn readable_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+/// A level this version does not know is shown as a plain message.
+fn level_or_info<'de, D: Deserializer<'de>>(deserializer: D) -> Result<StatusLevel, D::Error> {
+    let level = String::deserialize(deserializer)?;
+    Ok(match level.as_str() {
+        "warning" => StatusLevel::Warning,
+        "critical" => StatusLevel::Critical,
+        _ => StatusLevel::Info,
+    })
+}
+
+/// A reason this version does not know still means pulled: the version is never offered.
+fn pulled_or_removed<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PulledReason>, D::Error> {
+    let reason = Option::<String>::deserialize(deserializer)?;
+    Ok(reason.map(|reason| match reason.as_str() {
+        "unsafe" => PulledReason::Unsafe,
+        _ => PulledReason::Removed,
+    }))
 }
 
 /// One message the server wants to show, with how urgent it is.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusMessage {
+    #[serde(deserialize_with = "level_or_info")]
     pub level: StatusLevel,
     pub message: String,
     pub until: Option<String>,
@@ -233,6 +275,10 @@ pub struct Listing {
     pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
+    /// The oldest Redline that can install it, such as "0.4.0". Absent means any. A launcher
+    /// that is older shows the listing and asks for an update instead of installing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_redline: Option<String>,
     pub broken_for_builds: Vec<u64>,
     pub versions: Vec<Version>,
     /// Optional YouTube video (the server checked it). Absent means no video, so an older
@@ -290,6 +336,7 @@ pub struct Version {
     pub size_bytes: u64,
     pub file_url: String,
     pub fallback_url: Option<String>,
+    #[serde(deserialize_with = "pulled_or_removed")]
     pub pulled: Option<PulledReason>,
     pub not_working_on: Vec<u64>,
     /// It does not work on this build and every newer one, whether the list knows them or not.
@@ -383,7 +430,7 @@ fn verify_payload_signature_and_parse(
         return Err(CatalogueError::BadSignature);
     }
 
-    let catalogue: Catalogue = serde_json::from_str(payload_str)
+    let mut catalogue: Catalogue = serde_json::from_str(payload_str)
         .map_err(|error| CatalogueError::Malformed(error.to_string()))?;
 
     if catalogue.schema_version != 1 {
@@ -406,10 +453,10 @@ fn verify_payload_signature_and_parse(
         });
     }
 
-    validate_signature_paths(&catalogue)?;
-    validate_videos(&catalogue)?;
-    validate_labels(&catalogue)?;
-    validate_source_urls(&catalogue)?;
+    // A listing that breaks a rule is left out; the rest of the list stays usable.
+    catalogue
+        .listings
+        .retain(|listing| validate_listing(listing).is_ok());
 
     Ok(catalogue)
 }
@@ -450,28 +497,79 @@ pub fn is_valid_video_thumbnail(url: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\'))
 }
 
-/// Refuses a catalogue whose videos break the id or thumbnail rules, naming the listing.
-fn validate_videos(catalogue: &Catalogue) -> Result<(), CatalogueError> {
-    for listing in &catalogue.listings {
-        let Some(video) = listing.video.as_ref() else {
-            continue;
-        };
-        if !is_valid_youtube_id(&video.youtube_id) {
-            return Err(CatalogueError::Malformed(format!(
-                "{}: video.youtubeId is not 11 characters of letters, digits, - and _",
-                listing.id
-            )));
-        }
-        if let Some(thumbnail) = video.thumbnail.as_deref()
-            && !is_valid_video_thumbnail(thumbnail)
-        {
-            return Err(CatalogueError::Malformed(format!(
-                "{}: video.thumbnail is not a picture on the Redline files host",
-                listing.id
-            )));
-        }
+/// Every rule a listing has to keep, on top of its shape. The error names the listing.
+fn validate_listing(listing: &Listing) -> Result<(), CatalogueError> {
+    validate_signature_paths(listing)?;
+    validate_video(listing)?;
+    validate_labels(listing)?;
+    validate_source_url(listing)?;
+    validate_needs_redline(listing)
+}
+
+/// Refuses a listing whose video breaks the id or thumbnail rules.
+fn validate_video(listing: &Listing) -> Result<(), CatalogueError> {
+    let Some(video) = listing.video.as_ref() else {
+        return Ok(());
+    };
+    if !is_valid_youtube_id(&video.youtube_id) {
+        return Err(CatalogueError::Malformed(format!(
+            "{}: video.youtubeId is not 11 characters of letters, digits, - and _",
+            listing.id
+        )));
+    }
+    if let Some(thumbnail) = video.thumbnail.as_deref()
+        && !is_valid_video_thumbnail(thumbnail)
+    {
+        return Err(CatalogueError::Malformed(format!(
+            "{}: video.thumbnail is not a picture on the Redline files host",
+            listing.id
+        )));
     }
     Ok(())
+}
+
+/// Refuses a `needsRedline` that is not a plain version: a requirement that cannot be read
+/// must not be taken for "none".
+fn validate_needs_redline(listing: &Listing) -> Result<(), CatalogueError> {
+    match listing.needs_redline.as_deref() {
+        Some(version) if parse_redline_version(version).is_none() => {
+            Err(CatalogueError::Malformed(format!(
+                "{}: needsRedline is not a version like 0.4.0",
+                listing.id
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `"0.4.0"` as numbers that compare; nothing else reads.
+fn parse_redline_version(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let mut next = || -> Option<u32> {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let numbers = [next()?, next()?, next()?];
+    parts.next().is_none().then_some(numbers)
+}
+
+impl Listing {
+    /// Whether this Redline (`current`, such as "0.3.1") is too old to install the listing.
+    pub fn needs_newer_redline(&self, current: &str) -> bool {
+        let Some(needed) = self.needs_redline.as_deref() else {
+            return false;
+        };
+        match (
+            parse_redline_version(needed),
+            parse_redline_version(current),
+        ) {
+            (Some(needed), Some(current)) => needed > current,
+            _ => true,
+        }
+    }
 }
 
 /// `true` when `raw` is a valid `https://` URL on an allowlisted source-hosting domain
@@ -509,54 +607,45 @@ pub fn is_valid_source_url(raw: &str) -> bool {
     path.len() > 1 && !path.contains("..")
 }
 
-/// Refuses a catalogue whose listing `sourceUrl` fails the HTTPS/allowlist check, naming the listing.
-fn validate_source_urls(catalogue: &Catalogue) -> Result<(), CatalogueError> {
-    for listing in &catalogue.listings {
-        let Some(url) = listing.source_url.as_deref() else {
+/// Refuses a listing whose source link is not on an allowlisted host.
+fn validate_source_url(listing: &Listing) -> Result<(), CatalogueError> {
+    match listing.source_url.as_deref() {
+        Some(url) if !is_valid_source_url(url) => Err(CatalogueError::Malformed(format!(
+            "{}: sourceUrl must be an https:// URL on github.com, gitlab.com, or codeberg.org",
+            listing.id
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a listing whose labels contain an empty or whitespace-only entry.
+fn validate_labels(listing: &Listing) -> Result<(), CatalogueError> {
+    if listing.labels.iter().any(|label| label.trim().is_empty()) {
+        return Err(CatalogueError::Malformed(format!(
+            "{}: labels contains an empty string",
+            listing.id
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a listing whose overlay signatures break the limits, naming the first one.
+fn validate_signature_paths(listing: &Listing) -> Result<(), CatalogueError> {
+    for version in &listing.versions {
+        let Some(paths) = version.signature_paths.as_ref() else {
             continue;
         };
-        if !is_valid_source_url(url) {
+        if paths.len() > MAX_SIGNATURE_PATHS {
             return Err(CatalogueError::Malformed(format!(
-                "{}: sourceUrl must be an https:// URL on github.com, gitlab.com, or codeberg.org",
-                listing.id
+                "{}@{}: signaturePaths has more than {MAX_SIGNATURE_PATHS} entries",
+                listing.id, version.version
             )));
         }
-    }
-    Ok(())
-}
-
-/// Refuses a catalogue whose listing labels contain an empty or whitespace-only entry.
-fn validate_labels(catalogue: &Catalogue) -> Result<(), CatalogueError> {
-    for listing in &catalogue.listings {
-        if listing.labels.iter().any(|label| label.trim().is_empty()) {
+        if let Some(bad) = paths.iter().find(|path| !is_valid_signature_path(path)) {
             return Err(CatalogueError::Malformed(format!(
-                "{}: labels contains an empty string",
-                listing.id
+                "{}@{}: signaturePaths holds a path that is not a lower-case relative path: {bad:?}",
+                listing.id, version.version
             )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuses a catalogue whose overlay signatures break the limits, naming the first one.
-fn validate_signature_paths(catalogue: &Catalogue) -> Result<(), CatalogueError> {
-    for listing in &catalogue.listings {
-        for version in &listing.versions {
-            let Some(paths) = version.signature_paths.as_ref() else {
-                continue;
-            };
-            if paths.len() > MAX_SIGNATURE_PATHS {
-                return Err(CatalogueError::Malformed(format!(
-                    "{}@{}: signaturePaths has more than {MAX_SIGNATURE_PATHS} entries",
-                    listing.id, version.version
-                )));
-            }
-            if let Some(bad) = paths.iter().find(|path| !is_valid_signature_path(path)) {
-                return Err(CatalogueError::Malformed(format!(
-                    "{}@{}: signaturePaths holds a path that is not a lower-case relative path: {bad:?}",
-                    listing.id, version.version
-                )));
-            }
         }
     }
     Ok(())

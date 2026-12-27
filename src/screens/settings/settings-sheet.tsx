@@ -228,6 +228,17 @@ export function SettingsSheet({
               label="Play videos in Redline"
             />
           </Row>
+          <Row
+            divided
+            title="Minimise when you play"
+            detail="Redline goes to the taskbar when it starts the game."
+          >
+            <Switch
+              checked={settings.minimizeOnPlay ?? false}
+              onChange={(minimizeOnPlay) => onChangeSettings({ ...settings, minimizeOnPlay })}
+              label="Minimise when you play"
+            />
+          </Row>
           <Row divided title="Language" detail="English. More languages later." />
         </Group>
 

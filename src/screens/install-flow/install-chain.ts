@@ -7,6 +7,7 @@ import {
   type InstalledLookup,
 } from "@/catalogue/installed-match";
 import type { CatalogueListing } from "@/catalogue/types";
+import type { RememberedNames } from "./remembered-names";
 
 /** What a step installs: a `.wotwmod` mod, a multi-part pack, a standalone tool, or an overlay. */
 export type ChainKind = "mod" | "pack" | "tool" | "overlay";
@@ -125,6 +126,11 @@ export function planHasWork(plan: RequiredDependencyPlan): boolean {
   return plan.toInstall.length > 0 || plan.toEnable.length > 0;
 }
 
+/** Two overlays that need the same file: `title` is wanted, `otherTitle` is on. */
+export function describeClash(title: string, otherTitle: string): string {
+  return `${title} and ${otherTitle} can't both be on.`;
+}
+
 /** Tools and overlays can use injection and trip antivirus, so any of them asks first, every time. */
 export function chainNeedsDefenderHeadsUp(chain: InstallChain): boolean {
   return chain.steps.some((step) => step.kind === "tool" || step.kind === "overlay");
@@ -160,7 +166,7 @@ export function chainExtraItems(
 export function mergeInstalledItems(
   snapshot: InstalledModsSnapshot | null,
   listings: readonly CatalogueListing[],
-  options: { catalogueLoading?: boolean } = {},
+  options: { catalogueLoading?: boolean; names?: RememberedNames } = {},
 ): InstalledItem[] {
   if (!snapshot) return [];
   const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
@@ -174,7 +180,7 @@ export function mergeInstalledItems(
       : item;
   });
   for (const tool of snapshot.tools ?? []) {
-    const listing = byId.get(tool.id);
+    const listing = byId.get(tool.id) ?? options.names?.[tool.id];
     merged.push({
       id: tool.id,
       displayName: listing?.title ?? tool.id,
@@ -191,7 +197,7 @@ export function mergeInstalledItems(
     });
   }
   for (const overlay of snapshot.overlays ?? []) {
-    const listing = byId.get(overlay.id);
+    const listing = byId.get(overlay.id) ?? options.names?.[overlay.id];
     merged.push({
       id: overlay.id,
       displayName: listing?.title ?? overlay.id,

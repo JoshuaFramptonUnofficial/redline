@@ -526,7 +526,7 @@ fn replace_case_insensitive_literal(input: &str, needle: &str, replacement: &str
 
 /// Replaces Windows (`C:\Users\<name>`, `C:/Users/<name>`, `C:\\Users\\<name>`)
 /// and POSIX (`/Users/<name>`, `/home/<name>`) profile prefixes with `%USERPROFILE%`.
-fn replace_profile_paths(input: &str) -> String {
+pub(crate) fn replace_profile_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;

@@ -78,6 +78,9 @@ pub const GITHUB_ASSET_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
+/// The listing says that it needs a newer Redline than this one.
+pub const NEEDS_NEWER_REDLINE_MESSAGE: &str = "This needs a newer Redline. Update Redline first.";
+
 pub const RECORD_MISMATCH_MESSAGE: &str =
     "This download didn't match its record. It hasn't been installed.";
 pub const LISTING_MISMATCH_MESSAGE: &str =
@@ -1459,6 +1462,9 @@ where
             "Only single mod packages can be installed here.".to_string(),
         );
     }
+    if listing.needs_newer_redline(env!("CARGO_PKG_VERSION")) {
+        return InstallPipelineOutcome::Failed(NEEDS_NEWER_REDLINE_MESSAGE.to_string());
+    }
     if listing.pack_only && !via_pack {
         return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
     }
@@ -2356,6 +2362,9 @@ where
             "Only standalone tools can be installed here.".to_string(),
         );
     }
+    if listing.needs_newer_redline(env!("CARGO_PKG_VERSION")) {
+        return InstallPipelineOutcome::Failed(NEEDS_NEWER_REDLINE_MESSAGE.to_string());
+    }
     if listing.pack_only {
         return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
     }
@@ -2412,11 +2421,13 @@ where
     let excluded_defender = match defender_action {
         DefenderAction::AddException => {
             let target_dir = tools_root.join(tool_id);
+            let shown_folder = target_dir.display().to_string();
             let excluder = Arc::clone(&defender_excluder);
             let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
                 Ok(outcome) => outcome,
                 Err(_) => DefenderExclusionResult::Failed {
                     reason: "Could not start the Windows Defender exclusion step.".to_string(),
+                    folder: shown_folder,
                 },
             };
             match res {
@@ -2427,7 +2438,7 @@ where
                         uac_cancelled: true,
                     };
                 }
-                DefenderExclusionResult::Failed { reason } => {
+                DefenderExclusionResult::Failed { reason, .. } => {
                     return InstallPipelineOutcome::DefenderCancelled {
                         reason,
                         uac_cancelled: false,
@@ -2613,6 +2624,9 @@ where
             "Only game-folder overlays can be installed here.".to_string(),
         );
     }
+    if listing.needs_newer_redline(env!("CARGO_PKG_VERSION")) {
+        return InstallPipelineOutcome::Failed(NEEDS_NEWER_REDLINE_MESSAGE.to_string());
+    }
     if listing.pack_only {
         return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
     }
@@ -2700,11 +2714,13 @@ where
         match defender_action {
             DefenderAction::AddException => {
                 let target_dir = game_folder.to_path_buf();
+                let shown_folder = target_dir.display().to_string();
                 let excluder = Arc::clone(&defender_excluder);
                 let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
                     Ok(outcome) => outcome,
                     Err(_) => DefenderExclusionResult::Failed {
                         reason: "Could not start the Windows Defender exclusion step.".to_string(),
+                        folder: shown_folder,
                     },
                 };
                 match res {
@@ -2715,7 +2731,7 @@ where
                             uac_cancelled: true,
                         };
                     }
-                    DefenderExclusionResult::Failed { reason } => {
+                    DefenderExclusionResult::Failed { reason, .. } => {
                         return InstallPipelineOutcome::DefenderCancelled {
                             reason,
                             uac_cancelled: false,
@@ -2945,6 +2961,7 @@ mod resume_tests {
                 donation_link: None,
                 source_url: None,
                 license: None,
+                needs_redline: None,
                 broken_for_builds: Vec::new(),
                 video: None,
                 versions: vec![Version {

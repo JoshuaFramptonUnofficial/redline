@@ -119,6 +119,12 @@ function asListing(value: unknown, path: string): void {
     asPart(item, `${path}.parts[${index}]`),
   );
   // Optional: absence means "not pack-only", so an older catalogue still loads.
+  if (
+    listing.needsRedline !== undefined &&
+    !(typeof listing.needsRedline === "string" && /^\d+\.\d+\.\d+$/.test(listing.needsRedline))
+  ) {
+    fail(`${path}.needsRedline`, "a version like 0.4.0");
+  }
   if (listing.packOnly !== undefined && typeof listing.packOnly !== "boolean") {
     fail(`${path}.packOnly`, "a boolean");
   }

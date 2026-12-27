@@ -204,6 +204,9 @@ pub struct LauncherState {
     /// Launcher version the player chose to skip updating to, if any.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// Minimise Redline when Play starts the game.
+    #[serde(default)]
+    pub minimize_on_play: bool,
     /// UTC date (`YYYY-MM-DD`) that `metrics_daily_token` was generated for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_token_day: Option<String>,
@@ -252,6 +255,7 @@ impl Default for LauncherState {
             wine_data_dir: None,
             auto_download_launcher_updates: true,
             skipped_update_version: None,
+            minimize_on_play: false,
             metrics_token_day: None,
             metrics_daily_token: None,
             account_prompt_dismissed: false,
@@ -505,6 +509,7 @@ mod tests {
             wine_data_dir: Some("/home/a/pfx/drive_c/users/steamuser".to_string()),
             auto_download_launcher_updates: false,
             skipped_update_version: Some("0.3.0".to_string()),
+            minimize_on_play: true,
             metrics_token_day: Some("2026-12-24".to_string()),
             metrics_daily_token: Some("0123456789abcdef0123456789abcdef".to_string()),
             account_prompt_dismissed: true,

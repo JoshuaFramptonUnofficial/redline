@@ -5,7 +5,14 @@
 //! catalogue entry might some day load a page from elsewhere, and whatever is on that
 //! page would run inside the app. Here every navigation is checked first.
 
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tauri::{
+    Manager as _, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 /// The name the capability file gives the main window.
 pub const MAIN_WINDOW: &str = "main";
@@ -19,9 +26,108 @@ pub const MAIN_WINDOW: &str = "main";
 /// interface asks the window which is true, so nothing else changes with it.
 const WINDOWS_BAR: bool = false;
 
-/// Builds the window: 1280 by 800, centred, locked to its own pages, and
-/// stripped of browser accelerator shortcuts so Redline feels native.
-pub fn create(app: &tauri::App) -> tauri::Result<()> {
+/// Where the window's last size and place are kept, beside `state.json`. A file of its own, so
+/// that writing it while Redline closes can never undo something saved in the state.
+pub const PLACE_FILE: &str = "window.json";
+
+/// The size and place of the window in real pixels, as it was when it was not maximised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Place {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// One screen: left, top, width, height.
+type Screen = (i32, i32, u32, u32);
+
+/// The window's place while Redline runs; written to its file once, when Redline closes.
+#[derive(Default)]
+pub struct PlaceMemory(Mutex<(Option<PathBuf>, Option<Place>)>);
+
+/// The place to open at: the kept one when enough of the title bar is on a screen that is there
+/// now, no larger than that screen. `None` opens Redline in the middle, at its own size.
+fn usable_place(place: Place, screens: &[Screen]) -> Option<Place> {
+    const BAR: i64 = 40;
+    const GRIP: i64 = 200;
+    screens.iter().find_map(|&(left, top, width, height)| {
+        let (left, top) = (i64::from(left), i64::from(top));
+        let (right, bottom) = (left + i64::from(width), top + i64::from(height));
+        let (x, y) = (i64::from(place.x), i64::from(place.y));
+        let seen = (x + i64::from(place.width)).min(right) - x.max(left);
+        // Windows lets a window hang a few pixels over the top edge.
+        let bar_is_there = y >= top - 16 && y + BAR <= bottom;
+        (seen >= GRIP && bar_is_there).then(|| Place {
+            width: place.width.min(width),
+            height: place.height.min(height),
+            ..place
+        })
+    })
+}
+
+fn read_place(file: &PathBuf) -> Option<Place> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// Puts the window where it was last time.
+fn restore_place(window: &WebviewWindow, place: Place) -> tauri::Result<()> {
+    window.set_position(PhysicalPosition::new(place.x, place.y))?;
+    window.set_size(PhysicalSize::new(place.width, place.height))?;
+    if place.maximized {
+        window.maximize()?;
+    }
+    Ok(())
+}
+
+/// Remembers where the window is now. Maximised keeps the size it goes back to; minimised says
+/// nothing about where the player wants it.
+fn note_place(window: &WebviewWindow) {
+    if window.is_minimized().unwrap_or(true) {
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let memory = window.state::<PlaceMemory>();
+    let Ok(mut memory) = memory.0.lock() else {
+        return;
+    };
+    match memory.1.as_mut() {
+        Some(place) if maximized => place.maximized = true,
+        _ if size.width > 0 && size.height > 0 => {
+            memory.1 = Some(Place {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+                maximized,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Writes the window's last place. Nothing is said when that fails: it opens in the middle then.
+pub fn save_place(app: &tauri::AppHandle) {
+    let memory = app.state::<PlaceMemory>();
+    let Ok(memory) = memory.0.lock() else {
+        return;
+    };
+    if let (Some(file), Some(place)) = (&memory.0, &memory.1)
+        && let Ok(json) = serde_json::to_vec(place)
+    {
+        let _ = std::fs::write(file, json);
+    }
+}
+
+/// Builds the window: where it was last time, else 1280 by 800 and centred. Locked to its own
+/// pages, and stripped of browser accelerator shortcuts so Redline feels native.
+pub fn create(app: &tauri::App, place_file: Option<PathBuf>) -> tauri::Result<()> {
     let dev_origin = dev_origin(app);
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Redline")
@@ -31,6 +137,8 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
         .resizable(true)
         .decorations(WINDOWS_BAR)
         .browser_accelerator_keys(false)
+        // Shown once it is in its place, so it is never seen jumping there.
+        .visible(false)
         .on_navigation(move |url| is_own_page(url, dev_origin.as_deref()));
     #[cfg(not(dev))]
     let builder = builder.devtools(false);
@@ -39,8 +147,36 @@ pub fn create(app: &tauri::App) -> tauri::Result<()> {
     } else {
         builder
     };
-    builder.build()?;
-    Ok(())
+    let window = builder.build()?;
+
+    let screens: Vec<Screen> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|screen| {
+            let (at, size) = (screen.position(), screen.size());
+            (at.x, at.y, size.width, size.height)
+        })
+        .collect();
+    let place = place_file
+        .as_ref()
+        .and_then(read_place)
+        .and_then(|place| usable_place(place, &screens));
+    if let Ok(mut memory) = app.state::<PlaceMemory>().0.lock() {
+        *memory = (place_file, place);
+    }
+    if let Some(place) = place {
+        // A window that can't be moved (some Linux desktops) simply opens where it is.
+        let _ = restore_place(&window, place);
+    }
+    let watched = window.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            note_place(&watched);
+        }
+    });
+    window.show()?;
+    window.set_focus()
 }
 
 /// The smallest and largest zoom the interface may ask for.
@@ -104,6 +240,38 @@ mod tests {
         assert_eq!(clamp_ui_scale(9.0), 2.5);
         assert_eq!(clamp_ui_scale(f64::NAN), 1.0);
         assert_eq!(clamp_ui_scale(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn a_window_opens_where_it_was_only_when_its_bar_is_on_a_screen() {
+        let screens = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        let place = |x, y, width, height| Place {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        };
+        let same = |kept| assert_eq!(usable_place(kept, &screens), Some(kept));
+        same(place(100, 80, 1280, 800));
+        same(place(2100, 80, 1600, 1000));
+        same(place(-300, -8, 1280, 800));
+
+        // The second screen is gone, or only a sliver of the window is left on one.
+        assert_eq!(
+            usable_place(place(2100, 80, 1280, 800), &screens[..1]),
+            None
+        );
+        assert_eq!(usable_place(place(-1200, 80, 1280, 800), &screens), None);
+        assert_eq!(usable_place(place(100, 1060, 1280, 800), &screens), None);
+        assert_eq!(usable_place(place(100, -500, 1280, 800), &screens), None);
+        assert_eq!(usable_place(place(100, 80, 1280, 800), &[]), None);
+
+        // Never larger than the screen it opens on.
+        assert_eq!(
+            usable_place(place(0, 0, 4000, 3000), &screens),
+            Some(place(0, 0, 1920, 1080))
+        );
     }
 
     const DEV: Option<&str> = Some("http://localhost:1420");

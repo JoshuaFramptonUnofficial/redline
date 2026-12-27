@@ -113,6 +113,7 @@ mod tests {
                 donation_link: None,
                 source_url: None,
                 license: None,
+                needs_redline: None,
                 broken_for_builds: Vec::new(),
                 video,
                 versions: Vec::new(),

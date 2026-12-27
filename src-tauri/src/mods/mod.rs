@@ -419,6 +419,8 @@ pub enum InstallModResult {
     /// The overlay is installed but stays off.
     Conflict {
         reason: String,
+        /// The id of the other overlay, to offer switching it off.
+        conflict_with: Option<String>,
         snapshot: InstalledModsSnapshot,
     },
     /// Overlays only, background updates: a file the player changed would have to be moved
@@ -448,6 +450,9 @@ pub enum OverlayActionResult {
     },
     Conflict {
         reason: String,
+        /// The id of the other overlay, to offer switching it off.
+        #[serde(rename = "conflictWith")]
+        conflict_with: Option<String>,
         snapshot: InstalledModsSnapshot,
     },
     Error {
@@ -486,6 +491,9 @@ pub struct LauncherSettings {
     /// Launcher version the player chose to skip, if any.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// Minimise Redline when Play starts the game. Absent means off.
+    #[serde(default)]
+    pub minimize_on_play: bool,
     /// True once the player has dismissed the one-time Discord sign-in welcome prompt.
     #[serde(default)]
     pub account_prompt_dismissed: bool,
@@ -1191,7 +1199,11 @@ pub fn set_overlay_enabled_in_dirs(
             Ok(OverlayActionResult::GameRunning { snapshot })
         }
         Err(reason) if overlays::is_overlay_conflict_error(&reason) => {
-            Ok(OverlayActionResult::Conflict { reason, snapshot })
+            Ok(OverlayActionResult::Conflict {
+                conflict_with: overlays::overlay_conflict_id(&reason),
+                reason,
+                snapshot,
+            })
         }
         Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
     }
@@ -1243,7 +1255,11 @@ pub fn adopt_detected_overlay_in_dirs(
             Ok(OverlayActionResult::GameRunning { snapshot })
         }
         Err(reason) if overlays::is_overlay_conflict_error(&reason) => {
-            Ok(OverlayActionResult::Conflict { reason, snapshot })
+            Ok(OverlayActionResult::Conflict {
+                conflict_with: overlays::overlay_conflict_id(&reason),
+                reason,
+                snapshot,
+            })
         }
         Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
     }
@@ -1384,6 +1400,22 @@ pub fn resolve_current_game_build(saved: &LauncherState) -> Option<u64> {
         game::GameSource::Steam => inspected.build,
         game::GameSource::Manual => saved.manual_build,
     }
+}
+
+/// Opens a folder that Rust itself worked out in Windows Explorer (the file manager on Linux).
+pub(crate) fn open_folder(folder: &Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err("That folder is not there.".to_string());
+    }
+    ensure_not_reparse_point(folder)?;
+    #[cfg(windows)]
+    let opened = std::process::Command::new("explorer.exe")
+        .arg(folder)
+        .spawn()
+        .map(|_| ());
+    #[cfg(not(windows))]
+    let opened = crate::platform::xdg_open(folder.as_os_str());
+    opened.map_err(|error| format!("Could not open the folder: {error}"))
 }
 
 /// Opens the validated saved `<GameFolder>` in Windows Explorer. Takes no raw path (F13).

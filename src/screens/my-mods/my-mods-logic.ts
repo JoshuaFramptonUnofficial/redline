@@ -6,6 +6,11 @@ import type {
   OtherGameFolderItem,
   UpdatePreferences,
 } from "@/bridge/types";
+import {
+  planRequiredDependencies,
+  type InstalledLookup as DependencyLookup,
+} from "@/catalogue/dependencies";
+import { needsNewerRedline } from "@/catalogue/redline-version";
 import { isUnknownMod, type InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing, CatalogueVersion, ListingKind } from "@/catalogue/types";
 import type { TileState } from "@/parts/tile";
@@ -816,7 +821,7 @@ export function buildInstalledModEntries({
       availability?.recommendedVersion?.version ||
       availability?.latestVersion?.version ||
       "";
-    const kind: ListingKind = listing?.kind ?? "mod";
+    const kind: ListingKind = listing?.kind ?? unlistedKind(item);
 
     const updateStatus = resolveInstalledUpdate(
       item,
@@ -838,7 +843,7 @@ export function buildInstalledModEntries({
       title: listing?.title ?? (item.displayName.trim() || item.id),
       creator:
         listing?.creator ??
-        (item.author.trim() || (catalogueUnavailable ? "" : UNKNOWN_MOD_CREATOR)),
+        (item.author.trim() || (catalogueUnavailable ? "" : unlistedCreator(kind))),
       picture: listing ? resolvePictureUrl(listing.screenshots[0]) : "",
       version,
       kind,
@@ -895,6 +900,25 @@ export function hasAutoUpdateMenu(kind: ListingKind): boolean {
   return kind === "mod" || kind === "pack" || kind === "overlay";
 }
 
+/**
+ * An update that Redline must not start by itself: it would need something that is not on this PC
+ * yet, or a newer Redline. It stays on offer and the Update button asks.
+ */
+export function updateWaitsForPlayer(
+  listing: CatalogueListing,
+  listings: readonly CatalogueListing[],
+  lookup: DependencyLookup,
+  redlineVersion: string | null,
+): boolean {
+  if (needsNewerRedline(listing, redlineVersion)) return true;
+  const plan = planRequiredDependencies(listing.id, listings, lookup);
+  return (
+    plan.toInstall.length > 0 ||
+    plan.missingFromCatalogue.length > 0 ||
+    plan.onlyInPacks.length > 0
+  );
+}
+
 /** An overlay update the background loop may start. */
 export interface OverlayAutoUpdatePick {
   listingId: string;
@@ -922,6 +946,8 @@ export function pickOverlayAutoUpdates(input: {
   launching: boolean;
   installing: Readonly<Record<string, unknown>>;
   attempted: ReadonlySet<string>;
+  /** True for an update that has to wait for the player (`updateWaitsForPlayer`). */
+  waits?: (listing: CatalogueListing) => boolean;
 }): OverlayAutoUpdatePick[] {
   const { items, listings, prefs, gameBuild, gameRunning, launching, installing, attempted } =
     input;
@@ -941,7 +967,7 @@ export function pickOverlayAutoUpdates(input: {
 
     const target = listing.versions.find((entry) => entry.version === status.recommendedVersion);
     const attemptKey = `${listing.id}@${status.recommendedVersion}#${target?.bundleSha256 ?? ""}`;
-    if (attempted.has(attemptKey)) continue;
+    if (attempted.has(attemptKey) || input.waits?.(listing)) continue;
     picks.push({ listingId: listing.id, version: status.recommendedVersion, attemptKey });
   }
   return picks;
@@ -976,6 +1002,16 @@ export function usesModFileDescription(mod: InstalledModInfo): boolean {
  * My Mods still opens a full Mod Page (Rule 6, F5). It carries only what the file says about
  * itself, never anything from the catalogue, whatever id the file wears.
  */
+/** What stands in the creator's place when nobody knows who made it. */
+function unlistedCreator(kind: ListingKind): string {
+  return kind === "mod" ? UNKNOWN_MOD_CREATOR : "No longer in the mods list";
+}
+
+/** The kind of an installed thing that has no listing: Redline's own record says it. */
+function unlistedKind(item: Pick<InstalledModInfo, "slot">): ListingKind {
+  return item.slot === "overlay" || item.slot === "tool" ? item.slot : "mod";
+}
+
 export function createLocalListingFallback(
   mod: InstalledModInfo,
   options: { catalogueUnavailable?: boolean } = {},
@@ -986,10 +1022,11 @@ export function createLocalListingFallback(
   const offlineFallback = Boolean(options.catalogueUnavailable) && hasLocalManifest;
   const title = displayName || mod.id.trim() || UNKNOWN_MOD_CREATOR;
   const version = mod.version.trim();
+  const kind = unlistedKind(mod);
 
   return {
     id: mod.id,
-    kind: "mod",
+    kind,
     category: mod.slot.trim() || "mod",
     title,
     // Until its hash is known nothing wrong is said about the file: no "unknown" yet.
@@ -997,15 +1034,19 @@ export function createLocalListingFallback(
     // than calling it "Unknown mod".
     creator: mod.hashPending
       ? author || "Checking the file"
-      : offlineFallback
+      : offlineFallback || (kind !== "mod" && author)
         ? author
-        : UNKNOWN_MOD_CREATOR,
+        : unlistedCreator(kind),
     description:
       modFileDescription(mod) ||
       (mod.hashPending
         ? "Redline is still checking this file."
         : offlineFallback
           ? "The mods list isn't available offline. Showing details from the mod file."
+          : kind !== "mod"
+            ? `This is no longer in the mods list. What you have keeps working, and you can ${
+                kind === "overlay" ? "turn it off or remove it" : "remove it"
+              } at any time.`
           : "Redline doesn't know this file: it matches no mod in the mods list."),
     coOwners: [],
     screenshots: [],

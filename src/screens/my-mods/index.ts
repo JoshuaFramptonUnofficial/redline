@@ -16,6 +16,7 @@ export {
   localOpenId,
   parseLocalOpenId,
   pickOverlayAutoUpdates,
+  updateWaitsForPlayer,
   resolveAutoUpdate,
   resolveInstalledUpdate,
   resolveInstalledVersionMarks,

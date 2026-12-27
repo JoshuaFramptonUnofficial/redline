@@ -41,6 +41,7 @@ import type {
   ModsBridge,
   MyReportsSnapshot,
   OverlayActionResult,
+  OverlayFilesCheck,
   PagedBugReports,
   PausedDownloadInfo,
   PickAttachmentsResult,
@@ -77,6 +78,7 @@ import type {
   WindowBridge,
   WinePrefixPickResult,
 } from "./types";
+import { createMockOpenRh, type MockOpenRhOptions } from "./mockOpenrh";
 import { type MockCreatorOptions, createMockCreator } from "./mockCreator";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
@@ -130,10 +132,41 @@ function createMockFavourites(): FavouritesBridge {
   };
 }
 
-function createMockMods(load: () => Promise<unknown>): ModsBridge {
+/** Add-on troubles the stand-in can have (tests and `?addons=`). */
+export interface MockAddonOptions {
+  /** Two add-ons that are not in the mods list are installed; `example.first` is on. */
+  unlisted?: boolean;
+  /** Only one overlay can be on at a time. */
+  clash?: boolean;
+  /** Installed overlays lost two of their files. */
+  missing?: boolean;
+  /** Windows does not add a Defender exception. */
+  exceptionFails?: boolean;
+}
+
+function createMockMods(
+  load: () => Promise<unknown>,
+  addons: MockAddonOptions = {},
+): ModsBridge {
   const installed = new Map<string, InstalledModInfo>();
   const tools = new Map<string, InstalledToolInfo>();
-  const overlays = new Map<string, InstalledOverlayInfo>();
+  const overlays = new Map<string, InstalledOverlayInfo>(
+    (addons.unlisted ? ["example.first", "example.second"] : []).map((id, index) => [
+      id,
+      {
+        id,
+        version: "1.0.0",
+        sha256: "0".repeat(64),
+        sizeBytes: 4_200_000,
+        enabled: index === 0,
+        scanned: true,
+        excludedDefender: false,
+        installedAt: "2026-12-01T00:00:00Z",
+        fileCount: 12,
+      },
+    ]),
+  );
+  let missingOverlayFiles = addons.missing ? ["dxgi.dll", "ReShade/Shaders/Clarity.fx"] : [];
   // Packs installed through the mock (see `installedPacks` on the snapshot).
   let installedPacks: string[] = [];
   const paused = new Map<string, PausedDownloadInfo>();
@@ -571,6 +604,15 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
       if (!existing) {
         return { outcome: "error", reason: "That overlay is not installed.", snapshot: snapshot() };
       }
+      const other = [...overlays.values()].find((entry) => entry.enabled && entry.id !== overlayId);
+      if (enabled && addons.clash && other) {
+        return {
+          outcome: "conflict",
+          reason: `Overlay conflict: "${other.id}" already manages "dxgi.dll".`,
+          conflictWith: other.id,
+          snapshot: snapshot(),
+        };
+      }
       overlays.set(overlayId, { ...existing, enabled });
       return { outcome: "ok", snapshot: snapshot() };
     },
@@ -585,6 +627,12 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     async overlayModifiedFiles(overlayId: string): Promise<string[]> {
       if (!overlays.has(overlayId)) throw "That overlay is not installed.";
       return [];
+    },
+
+    async checkOverlayFiles(overlayId: string, repair: boolean): Promise<OverlayFilesCheck> {
+      if (!overlays.has(overlayId)) throw "That overlay is not installed.";
+      if (repair) missingOverlayFiles = [];
+      return { total: 12, missing: missingOverlayFiles, changed: [], needsDownload: false };
     },
 
     async openOverlayFolder(): Promise<void> {},
@@ -629,6 +677,14 @@ function createMockMods(load: () => Promise<unknown>): ModsBridge {
     },
 
     async addDefenderException() {
+      if (addons.exceptionFails) {
+        return {
+          outcome: "failed" as const,
+          reason:
+            "Windows Defender is off, usually because another antivirus program runs. Add the exception in that program.",
+          folder: "C:\\Games\\The War of the Worlds Red Horizon",
+        };
+      }
       return { outcome: "added" as const };
     },
 
@@ -813,6 +869,7 @@ function createMockSettings(prefs: MockPrefsState): SettingsBridge {
         intent: nextIntent,
         autoDownloadLauncherUpdates: nextAutoDownload,
         skippedUpdateVersion: nextSkippedVersion,
+        minimizeOnPlay: next.minimizeOnPlay ?? current.minimizeOnPlay ?? false,
       };
       return { ...current };
     },
@@ -1943,6 +2000,8 @@ export function createMockBridge(
   options?: {
     /** Plays the `wotwmods://` link (tests only); without it no link ever arrives. */
     deepLink?: MockDeepLinkHub;
+    openrh?: MockOpenRhOptions;
+    addons?: MockAddonOptions;
     seedReports?: readonly BugReport[];
     /** Items already waiting in the offline queue (tests only). */
     seedQueuedReports?: readonly QueuedBugReport[];
@@ -2020,6 +2079,7 @@ export function createMockBridge(
   return {
     kind: "mock",
     setup: createMockSetup(load, prefs),
+    openrh: createMockOpenRh(options?.openrh),
     linux: createMockLinux(
       options?.platform ?? "windows",
       options?.linuxStatus ?? "found",
@@ -2030,7 +2090,7 @@ export function createMockBridge(
     cache: createMockCache(),
     updater: mockUpdater,
     favourites: createMockFavourites(),
-    mods: createMockMods(load),
+    mods: createMockMods(load, options?.addons),
     reports,
     support,
     window: createTabWindow(options?.onUiScale),
@@ -2072,6 +2132,16 @@ const previewStatus = previewParams.get("linux");
  * save), badfile (a new version fails its checks), waiting (an edit waits already). For example
  * ?creator=trusted,conflict. The code for a new version is 123456.
  */
+/**
+ * ?openrh=on, off, conflict, twoLoaders, unchecked, running or fresh shows the page with OpenRH in
+ * the game folder. Without it OpenRH is not there and the page only tells what is coming.
+ */
+const OPENRH_STATES = [
+  "on", "off", "missing", "conflict", "twoLoaders", "unchecked", "running", "fresh",
+] as const;
+const previewOpenRh =
+  OPENRH_STATES.find((state) => state === previewParams.get("openrh")) ?? "missing";
+
 function previewCreator(value: string | null): MockCreatorOptions | undefined {
   if (value === null) return undefined;
   const states = new Set(value.split(","));
@@ -2105,6 +2175,10 @@ export const mockBridge: Bridge = createMockBridge(loadFixture, {
         createdAt: "2026-12-01T00:00:00Z",
       }
     : null,
+  openrh: { state: previewOpenRh },
+  addons: Object.fromEntries(
+    (previewParams.get("addons") ?? "").split(",").map((name) => [name, true]),
+  ),
   platform: previewParams.get("platform") === "linux" ? "linux" : "windows",
   linuxStatus:
     previewStatus === "neverRun" || previewStatus === "noPrefix" || previewStatus === "noGame"

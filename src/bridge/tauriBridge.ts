@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
 import { tauriCreator } from "./tauriCreator";
+import { tauriOpenRh } from "./tauriOpenrh";
 import type {
   AttachmentPreviewResult,
   Bridge,
@@ -33,6 +34,7 @@ import type {
   ModActionResult,
   MyReportsSnapshot,
   OverlayActionResult,
+  OverlayFilesCheck,
   PagedBugReports,
   PausedDownloadInfo,
   PickAttachmentsResult,
@@ -245,6 +247,8 @@ export const tauriBridge: Bridge = {
     removeOverlay: (overlayId) => invoke<OverlayActionResult>("remove_overlay", { overlayId }),
     overlayModifiedFiles: (overlayId) =>
       invoke<string[]>("overlay_modified_files", { overlayId }),
+    checkOverlayFiles: (overlayId, repair) =>
+      invoke<OverlayFilesCheck>("check_overlay_files", { overlayId, repair }),
     openOverlayFolder: () => invoke<void>("open_overlay_folder"),
     openSourceUrl: (listingId) => invoke<void>("open_listing_source_url", { listingId }),
     // Nothing found, or no way to look, is the same quiet answer: the section just stays hidden.
@@ -423,6 +427,7 @@ export const tauriBridge: Bridge = {
       };
     },
   },
+  openrh: tauriOpenRh,
   window: {
     // A window with a bar of its own has the system's buttons; one without has none.
     drawsButtons: async () => !(await own().isDecorated()),

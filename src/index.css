@@ -55,6 +55,8 @@
   /* 3.2 Type. Headline is built into Windows; Reading and Number are bundled. */
   --headline: Bahnschrift, "Barlow Condensed", "Arial Narrow", sans-serif;
   --reading: "Inter Variable", Inter, "Segoe UI", sans-serif;
+  /* The terminal and code only. */
+  --code: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
 
   /* 3.3 Shape. Lines are 1px; the only thick line is the red one. */
   --radius: 8px;
@@ -159,6 +161,7 @@
 @theme inline {
   --font-sans: var(--reading);
   --font-heading: var(--headline);
+  --font-mono: var(--code);
 
   --color-white: #ffffff;
   --color-black: #000000;
