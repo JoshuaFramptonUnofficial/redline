@@ -157,7 +157,7 @@ pub async fn openrh_set_console_window(
         app,
         "openrh_console_window",
         shown.to_string(),
-        move |folder, running| super::set_console_window(folder, shown, running),
+        move |folder, _| super::set_console_window(folder, shown),
     )
     .await
 }

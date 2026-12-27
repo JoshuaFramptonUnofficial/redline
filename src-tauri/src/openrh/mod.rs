@@ -520,11 +520,9 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
     read_cfg(path).ok_or_else(|| "Could not read the settings file.".to_string())
 }
 
-/// Whether the loader opens its own black window beside the game.
-pub fn set_console_window(game_dir: &Path, shown: bool, game_running: bool) -> Result<(), String> {
-    if game_running {
-        return Err(RUNNING.to_string());
-    }
+/// Whether the loader opens its own black window beside the game. Also allowed while the game
+/// runs: the loader and OpenRH touch this file only while the game starts, and keep this value.
+pub fn set_console_window(game_dir: &Path, shown: bool) -> Result<(), String> {
     let path = loader_cfg(game_dir);
     let text = read_or_empty(&path)?;
     let next = cfg::upsert(&text, "console", "hide_console", &CfgValue::Bool(!shown))?;
@@ -844,13 +842,13 @@ pub(crate) mod tests {
     #[test]
     fn the_console_window_and_patches_work_before_the_first_start() {
         let dir = TempDir::new("first-start");
-        set_console_window(dir.path(), false, false).unwrap();
+        set_console_window(dir.path(), false).unwrap();
         assert_eq!(
             text(&dir, "UserData/Loader.cfg"),
             "[console]\nhide_console = true\n"
         );
         assert!(!status(dir.path(), None, None, false).console_window);
-        set_console_window(dir.path(), true, false).unwrap();
+        set_console_window(dir.path(), true).unwrap();
         assert!(status(dir.path(), None, None, false).console_window);
 
         set_patch_enabled(dir.path(), "a.b.One", false, false).unwrap();

@@ -256,7 +256,11 @@ export function createMockOpenRh(options: MockOpenRhOptions = {}): OpenRhBridge 
       if (answer.error === null) settings = settings.filter((candidate) => candidate.id !== file);
       return answer;
     },
-    setConsoleWindow: async (consoleWindow) => change({ consoleWindow }),
+    // Works during play too, like the real one.
+    async setConsoleWindow(consoleWindow) {
+      status = { ...status, consoleWindow };
+      return { error: null, status };
+    },
     setPatchEnabled: async (patchId, enabled) =>
       change({
         disabledPatches: enabled

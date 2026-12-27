@@ -57,6 +57,8 @@ export function OpenRhPage({
 }: OpenRhPageProps) {
   const [status, setStatus] = useState<OpenRhStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** What a change made during play will do, because nothing visible happens yet. */
+  const [later, setLater] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>(lastTab);
 
   const refresh = useCallback(async () => {
@@ -70,6 +72,7 @@ export function OpenRhPage({
 
   useEffect(() => {
     setError(null);
+    setLater(null);
     void refresh();
   }, [refresh, gameRunning]);
 
@@ -104,6 +107,12 @@ export function OpenRhPage({
     >
       {error}
     </NoticeBar>
+  ) : later ? (
+    <NoticeBar
+      trailing={<IconButton icon={X} label="Close" onClick={() => setLater(null)} />}
+    >
+      {later}
+    </NoticeBar>
   ) : null;
 
   if (!status) {
@@ -121,7 +130,17 @@ export function OpenRhPage({
   const canSwitch = (on || status.switch === "off") && !status.gameRunning;
   const unchecked = isUncheckedBuild(status);
   const lastRun = status.lastRun ? formatRunDate(status.lastRun.startedAtUtc) : null;
-  const setConsoleWindow = (shown: boolean) => void apply(bridge.setConsoleWindow(shown));
+  // The loader reads this only when the game starts, so it can be changed during play. Redline
+  // never closes the open window: Windows would end the game with it.
+  const setConsoleWindow = (shown: boolean) =>
+    void apply(bridge.setConsoleWindow(shown)).then((saved) => {
+      if (!saved || !status.gameRunning) return;
+      setLater(
+        shown
+          ? "The black window opens again from the next start of the game."
+          : "The black window stays hidden from the next start. You can minimise it now, but closing it closes the game.",
+      );
+    });
 
   const warning =
     status.switch === "conflict" ? (

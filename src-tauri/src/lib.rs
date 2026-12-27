@@ -2964,6 +2964,7 @@ async fn check_overlay_files(
                 ("overlay", &overlay_id),
                 ("missing", &check.missing.len().to_string()),
                 ("changed", &check.changed.len().to_string()),
+                ("needs_download", &check.needs_download.to_string()),
             ],
         ),
         Err(reason) => logging::log_error(&dir, action, &[("overlay", &overlay_id)], reason),

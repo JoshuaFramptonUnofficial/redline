@@ -197,7 +197,6 @@ export function TerminalTab({ bridge, status, onConsoleWindow, onNewRun }: Termi
         <IconButton
           icon={AppWindow}
           active={status.consoleWindow}
-          disabled={status.gameRunning}
           label={
             status.consoleWindow
               ? "The separate black window opens too. Click to hide it."

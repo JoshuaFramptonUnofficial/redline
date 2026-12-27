@@ -1,6 +1,6 @@
 import { isBrokenOn } from "@/catalogue/broken-builds";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Home, LayoutGrid, MessageSquare } from "lucide-react";
+import { Compass, Home, LayoutGrid, MessageSquare, SquareTerminal } from "lucide-react";
 import { bridge } from "@/bridge";
 import type {
   BugReport,
@@ -42,7 +42,6 @@ import type { CatalogueListing } from "@/catalogue/types";
 import { ExceptionByHand, UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
 import { Confirm, TickBox } from "@/parts/controls";
 import { needsNewerRedline } from "@/catalogue/redline-version";
-import { OpenRhIcon } from "@/parts/icons";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import { useUiScale } from "@/lib/use-ui-scale";
@@ -2231,7 +2230,7 @@ export default function App() {
       },
       { id: "browse", name: "Browse", icon: Compass },
       { id: "reports", name: "Reports", icon: MessageSquare },
-      { id: "openrh", name: "OpenRH", icon: OpenRhIcon },
+      { id: "openrh", name: "OpenRH", icon: SquareTerminal },
     ];
     return base;
   }, [waitingUpdateCount]);
@@ -3147,7 +3146,9 @@ export default function App() {
         const installed = displacementRef.current.items.find((item) => item.id === id);
         const current = displacementRef.current.listings.find((item) => item.id === id);
         if (!installed || !current) {
-          say(`${files(count)} can't be brought back: ${title} is no longer in the mods list.`);
+          say(
+            `${title} is no longer in the mods list, so ${files(count)} can't be downloaded again. You can still remove it.`,
+          );
           return;
         }
         const same = current.versions.find(

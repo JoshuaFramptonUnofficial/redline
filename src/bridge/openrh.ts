@@ -109,6 +109,7 @@ export interface OpenRhBridge {
   ): Promise<OpenRhChange>;
   /** A mod's settings go back to normal; the loader writes its file again when the game closes. */
   resetSettings(file: string): Promise<OpenRhChange>;
+  /** Also during play: the loader reads it only when the game starts. */
   setConsoleWindow(shown: boolean): Promise<OpenRhChange>;
   setPatchEnabled(patchId: string, enabled: boolean): Promise<OpenRhChange>;
   openFolder(folder: OpenRhFolder): Promise<void>;

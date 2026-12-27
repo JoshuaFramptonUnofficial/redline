@@ -22,7 +22,7 @@ import {
 } from "./openrh-logic";
 
 const WINDOW_NAME = "Separate terminal window";
-const WINDOW_HELP = "The loader's black window, beside the game.";
+const WINDOW_HELP = "The loader's black window, beside the game. Counts from the next start.";
 
 /** `core`, `loader` and the overlay are one entry in the list: to a player they are OpenRH. */
 const OWN_FILES = ["core", "openrh.overlay", "loader"];
@@ -149,7 +149,7 @@ export function SettingsTab({ bridge, status, onConsoleWindow, onSet, onReset }:
       <div className="flex min-w-0 max-w-[720px] flex-1 flex-col gap-3">
         {status.gameRunning ? (
           <p className="text-small text-second">
-            Close the game to change these, or use OpenRH&apos;s overlay in the game.
+            Close the game to change {showsWindow ? "the rest" : "these"}, or use OpenRH&apos;s overlay in the game.
           </p>
         ) : null}
         {resetName ? (
@@ -166,7 +166,6 @@ export function SettingsTab({ bridge, status, onConsoleWindow, onSet, onReset }:
             <SettingRow name={WINDOW_NAME} help={WINDOW_HELP}>
               <Switch
                 checked={status.consoleWindow}
-                disabled={status.gameRunning}
                 onChange={onConsoleWindow}
                 label={WINDOW_NAME}
               />
