@@ -163,6 +163,7 @@ const EXIT_BLOCKED: u32 = 13;
 const EXIT_NOT_KEPT: u32 = 14;
 
 /// Why Windows did not add the exclusion, in words for the player.
+#[cfg(any(windows, test))]
 fn exclusion_failure_reason(exit_code: u32) -> String {
     match exit_code {
         EXIT_NO_DEFENDER => "This Windows has no Windows Defender to add it to.".to_string(),
