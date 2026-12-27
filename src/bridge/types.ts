@@ -291,7 +291,10 @@ export interface OverlayFilesCheck {
   missing: string[];
   /** Changed by the player; a repair never touches these. */
   changed: string[];
-  /** Redline's own copy lost some too: only a new download helps. */
+  /**
+   * Redline's own copy lost some too: only a new download helps. With nothing in `missing`, that
+   * copy is gone as a whole.
+   */
   needsDownload: boolean;
 }
 

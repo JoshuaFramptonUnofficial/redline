@@ -206,6 +206,19 @@ pub fn load_overlay_manifest(overlay_dir: &Path) -> Result<OverlayManifest, Stri
     Ok(manifest)
 }
 
+/// Said when an overlay should be switched but Redline's own folder of it is gone.
+const LOST_FOLDER_MESSAGE: &str = "Redline's own copy of this is gone, maybe taken by an antivirus \
+     program. \"Check files\" can download it again.";
+
+/// `true` when Redline's list of an overlay's files is gone. Nobody can say then which files in
+/// the game folder are its own: only installing it again, or forgetting it, helps.
+fn is_lost(overlay_dir: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(manifest_path_for(overlay_dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Saves `manifest.json` atomically into `overlay_dir`.
 pub fn save_overlay_manifest(overlay_dir: &Path, manifest: &OverlayManifest) -> Result<(), String> {
     ensure_not_reparse_point(overlay_dir)?;
@@ -438,6 +451,7 @@ pub struct OverlayFilesCheck {
     /// Files the player changed. Never touched by a repair.
     pub changed: Vec<String>,
     /// Some missing files are gone from Redline's own copy too: only a new download helps.
+    /// With nothing in `missing`, that copy is gone as a whole.
     pub needs_download: bool,
 }
 
@@ -465,6 +479,13 @@ pub fn check_overlay_files(
     let Some(record) = saved.installed_overlays.get(listing_id) else {
         return Err("That overlay is not installed.".to_string());
     };
+    if is_lost(&overlay_dir) {
+        return Ok(OverlayFilesCheck {
+            total: record.file_count as usize,
+            needs_download: true,
+            ..OverlayFilesCheck::default()
+        });
+    }
     let manifest = load_overlay_manifest(&overlay_dir)?;
     let payload_dir = payload_dir_for(&overlay_dir);
     let mut check = OverlayFilesCheck {
@@ -821,8 +842,10 @@ pub fn install_overlay_update(
 
     let existing_state = state::load_state(state_dir);
     let old_record = existing_state.installed_overlays.get(listing_id).cloned();
-    let was_enabled = old_record.as_ref().is_some_and(|rec| rec.enabled);
-    let should_enable = enable_after || was_enabled;
+    let should_enable = enable_after || old_record.as_ref().is_some_and(|rec| rec.enabled);
+    // Without its list of files there is nothing to switch off first: the new files go over it.
+    let lost = old_record.is_some() && is_lost(&overlay_dir);
+    let was_enabled = !lost && old_record.as_ref().is_some_and(|rec| rec.enabled);
 
     if should_enable && game_running {
         return Err("Close the game before updating or enabling this overlay.".to_string());
@@ -869,6 +892,18 @@ pub fn install_overlay_update(
                 waiting_for_player: true,
             });
         }
+    }
+
+    if automatic
+        && lost
+        && let Some(record) = &old_record
+    {
+        // Nobody can say what the player changed.
+        return Ok(OverlayInstallReport {
+            record: record.clone(),
+            kept: Vec::new(),
+            waiting_for_player: true,
+        });
     }
 
     // 3. Switch the old overlay off. The player's changed files are saved into the store.
@@ -1033,6 +1068,9 @@ pub fn install_overlay_update(
             }
             return Err(reason);
         }
+        if lost {
+            drop_own_backups(&overlay_dir)?;
+        }
         if let Some(enabled_record) = state::load_state(state_dir)
             .installed_overlays
             .get(listing_id)
@@ -1049,6 +1087,31 @@ pub fn install_overlay_update(
         kept,
         waiting_for_player: false,
     })
+}
+
+/// After installing over a lost overlay: a file "backed up" on the way that is the overlay's own
+/// was left there by the lost install. Without this, switching off would put it back.
+fn drop_own_backups(overlay_dir: &Path) -> Result<(), String> {
+    let mut manifest = load_overlay_manifest(overlay_dir)?;
+    let backup_dir = backup_dir_for(overlay_dir);
+    let is_own = |rel: &String| {
+        manifest.files.iter().any(|entry| {
+            entry.rel_path.eq_ignore_ascii_case(rel)
+                && matches!(game_file_state(&backup_dir, rel), GameFile::File(path)
+                    if sha256_file_lower(&path).is_ok_and(|hash| same_hash(&hash, &entry.sha256)))
+        })
+    };
+    let (own, others): (Vec<String>, Vec<String>) =
+        manifest.backed_up_paths.iter().cloned().partition(is_own);
+    if own.is_empty() {
+        return Ok(());
+    }
+    manifest.backed_up_paths = others;
+    save_overlay_manifest(overlay_dir, &manifest)?;
+    for rel in own {
+        let _ = force_remove_file(&join_rel_path(&backup_dir, &rel));
+    }
+    Ok(())
 }
 
 fn old_manifest_version(manifest: &Option<OverlayManifest>) -> String {
@@ -1077,6 +1140,9 @@ pub(super) fn check_enabled_overlay_conflicts(
             continue;
         }
         let other_dir = overlay_dir_for(overlays_root, other_id)?;
+        if is_lost(&other_dir) {
+            continue;
+        }
         let other_manifest = load_overlay_manifest(&other_dir)?;
         let other_files: HashSet<String> = other_manifest
             .files
@@ -1117,6 +1183,9 @@ pub fn enable_overlay_in_dirs(
         return Ok(OverlayOpOutcome::Done);
     }
 
+    if is_lost(&overlay_dir) {
+        return Err(LOST_FOLDER_MESSAGE.to_string());
+    }
     let mut manifest = load_overlay_manifest(&overlay_dir)?;
     let payload_dir = payload_dir_for(&overlay_dir);
     let backup_dir = backup_dir_for(&overlay_dir);
@@ -1359,6 +1428,9 @@ pub fn disable_overlay_reporting(
     }
 
     let canonical_game = validate_game_dir(game_dir)?;
+    if is_lost(&overlay_dir) {
+        return Err(LOST_FOLDER_MESSAGE.to_string());
+    }
     let before = load_overlay_manifest(&overlay_dir)?;
     let mut manifest = before.clone();
     let payload_dir = payload_dir_for(&overlay_dir);
@@ -1587,7 +1659,9 @@ pub fn remove_overlay_reporting(
         .get(listing_id)
         .is_some_and(|rec| rec.enabled);
 
-    if is_enabled {
+    // A lost overlay is only forgotten: its files in the game folder stay, because nothing says
+    // any more which ones are its own.
+    if is_enabled && !is_lost(&overlay_dir) {
         let gd = game_dir.ok_or_else(|| {
             "Set up your game folder before removing an enabled overlay.".to_string()
         })?;
@@ -2445,6 +2519,47 @@ mod tests {
         assert_eq!(rig.read_game("dxgi.dll"), b"dxgi-2");
         assert_eq!(rig.read_game("ReShade.ini"), b"player-ini");
         assert_eq!(rig.record(RS).version, "2.0.0");
+    }
+
+    #[test]
+    fn an_overlay_whose_own_folder_is_gone_can_be_brought_back_or_forgotten() {
+        let rig = Rig::new("lost-folder");
+        let v1 = reshade_v1(&rig);
+        rig.install(RS, "1.0.0", &v1);
+        rig.write_game("ReShade.ini", b"player-ini");
+        fs::remove_dir_all(rig.overlay_dir(RS)).expect("lose the folder");
+
+        let found = check_overlay_files(&rig.overlays_root, &rig.game_dir, &rig.state_dir, RS)
+            .expect("check");
+        assert!(found.needs_download && found.missing.is_empty());
+        assert_eq!(found.total, 2);
+        // It says why it can't be switched, and it doesn't stand in another overlay's way.
+        let off =
+            disable_overlay_in_dirs(&rig.overlays_root, &rig.game_dir, &rig.state_dir, RS, false);
+        assert!(off.unwrap_err().contains("Check files"));
+        let other = rig.zip("other.zip", &[("other.dll", b"other")]);
+        rig.install("other.overlay", "1.0.0", &other);
+
+        // By itself nothing happens; asked for, the same version brings it back.
+        let waits = rig.update(RS, "1.0.0", &v1, false, true).expect("auto");
+        assert!(waits.waiting_for_player);
+        rig.update(RS, "1.0.0", &v1, false, false).expect("again");
+        assert!(rig.record(RS).enabled);
+        assert_eq!(rig.read_game("dxgi.dll"), b"dxgi-1");
+        rig.disable(RS);
+        assert!(!rig.has_game("dxgi.dll"), "its own file is no original");
+        assert_eq!(rig.read_game("ReShade.ini"), b"player-ini");
+
+        // Lost once more, it can be taken off the list.
+        rig.enable(RS);
+        fs::remove_dir_all(rig.overlay_dir(RS)).expect("lose the folder again");
+        rig.remove(RS);
+        assert!(
+            !state::load_state(&rig.state_dir)
+                .installed_overlays
+                .contains_key(RS)
+        );
+        assert!(rig.has_game("dxgi.dll"));
     }
 
     #[test]

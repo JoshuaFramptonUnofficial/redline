@@ -3155,7 +3155,7 @@ export default function App() {
         );
         setListPrompt({
           title: `Download ${title} again?`,
-          intro: `Redline's own copy lost ${files(count)} too. An antivirus program may have taken them.`,
+          intro: `${files(count)} can't be put back from Redline's own copy. An antivirus program may have taken them.`,
           items: [],
           confirmLabel: "Download again",
           onProceed: () => handleRequestInstall(id, same?.version ?? null),
@@ -3163,6 +3163,10 @@ export default function App() {
       };
       try {
         const check = await bridge.mods.checkOverlayFiles(id, false);
+        if (check.needsDownload && check.missing.length === 0) {
+          downloadAgain(check.total);
+          return;
+        }
         if (check.missing.length === 0) {
           const changed = check.changed.length;
           say(
