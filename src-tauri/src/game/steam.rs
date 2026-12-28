@@ -23,12 +23,32 @@ const MAX_BRACE_DEPTH: usize = 32;
 /// Bit 1 (`UpdateRequired`) in Steam's `StateFlags` bitmask.
 const STATE_FLAG_UPDATE_REQUIRED: u64 = 2;
 
+/// Bits of `StateFlags` that mean the files in the game folder are being changed, or are not
+/// whole: files missing, corrupt, an update running, uninstalling, a backup running,
+/// reconfiguring, validating, adding files, preallocating, downloading, staging, committing,
+/// stopping an update. A paused or queued update has none of them; the old game is whole then.
+const STATE_FLAGS_BUSY: u64 = 32
+    | 128
+    | 256
+    | 2048
+    | 4096
+    | 65_536
+    | 131_072
+    | 262_144
+    | 524_288
+    | 1_048_576
+    | 2_097_152
+    | 4_194_304
+    | 8_388_608;
+
 /// Parsed top-level facts from Steam's `appmanifest_5266200.acf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteamManifestInfo {
     pub build_id: u64,
     pub install_dir: String,
     pub update_waiting: bool,
+    /// Steam is changing the game's files, or knows that they are not whole.
+    pub busy: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -201,6 +221,7 @@ pub fn parse_app_manifest(text: &str) -> Option<SteamManifestInfo> {
         build_id,
         install_dir,
         update_waiting: flag_update || download_pending || target_differs,
+        busy: state_flags.is_some_and(|flags| (flags & STATE_FLAGS_BUSY) != 0),
     })
 }
 
@@ -444,6 +465,7 @@ mod tests {
                 build_id: 27_174_492,
                 install_dir: "The War of the Worlds Red Horizon".to_string(),
                 update_waiting: false,
+                busy: false,
             }
         );
     }
@@ -453,6 +475,26 @@ mod tests {
         let acf = REAL_SHAPED_ACF.replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"6\"");
         let info = parse_app_manifest(&acf).expect("manifest should parse");
         assert!(info.update_waiting);
+    }
+
+    #[test]
+    fn an_update_that_only_waits_is_not_busy_and_a_running_one_is() {
+        for (flags, busy) in [(4, false), (6, false), (1026, false), (1542, false)]
+            .into_iter()
+            .chain([
+                (1286, true),
+                (1_049_862, true),
+                (4_194_310, true),
+                (134, true),
+            ])
+        {
+            let acf = REAL_SHAPED_ACF.replace(
+                "\"StateFlags\"\t\t\"4\"",
+                &format!("\"StateFlags\"\t\t\"{flags}\""),
+            );
+            let info = parse_app_manifest(&acf).expect("manifest should parse");
+            assert_eq!(info.busy, busy, "{flags}");
+        }
     }
 
     #[test]

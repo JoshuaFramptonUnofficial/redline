@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { FolderOpen, MoreHorizontal, TriangleAlert, X } from "lucide-react";
+import { FolderOpen, Info, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import type { OpenRhBridge, OpenRhChange, OpenRhFolder, OpenRhStatus } from "@/bridge/openrh";
 import { NoticeBar, PageHeader } from "@/parts/blocks";
 import { HoverText, IconButton, Menu, Switch, Tabs } from "@/parts/controls";
 import { Guide } from "./guide";
 import { ModulesTab } from "./modules-tab";
-import { formatRunDate, isUncheckedBuild } from "./openrh-logic";
+import { formatRunDate, isUncheckedBuild, type OpenRhOffer } from "./openrh-logic";
 import { SettingsTab } from "./settings-tab";
 import { Teaser } from "./teaser";
 import { TerminalTab } from "./terminal-tab";
@@ -23,10 +23,23 @@ const FOLDER_ITEMS: { id: OpenRhFolder; label: string }[] = [
   { id: "loadingScreens", label: "My loading pictures" },
 ];
 
+const LISTING_ITEM = "listing";
+
 export interface OpenRhPageProps {
   bridge: OpenRhBridge;
   /** From the shell, which watches the game; a change reads everything again. */
   gameRunning: boolean;
+  /** What Play starts. The page is about that game version, so it reads again when it changes. */
+  playTarget: string;
+  /** How OpenRH can be had when it is not in the game folder. */
+  offer: OpenRhOffer;
+  /** The newer OpenRH in the mods list, for an installed one. It comes without a Redline update. */
+  updateVersion: string | null;
+  /** Opens OpenRH's own page in the mods list; null while it is not listed. */
+  onOpenListing: (() => void) | null;
+  onUpdate: () => void;
+  /** Switches the overlay that Redline installed on again. */
+  onSwitchOnOverlay: () => void;
   onGameStarted: () => void;
 }
 
@@ -47,12 +60,19 @@ function Fact({ children }: { children: ReactNode }) {
 }
 
 /**
- * OpenRH in the launcher: on or off, its terminal, its mods, its settings and a guide. Nobody can
- * install it yet, so without it in the game folder the page only tells what is coming.
+ * OpenRH in the launcher: on or off, its terminal, its mods, its settings and a guide. OpenRH
+ * itself is an overlay with its own listing, versions and updates; without it in the game folder
+ * the page tells what it is, and offers it once it is listed.
  */
 export function OpenRhPage({
   bridge,
   gameRunning,
+  playTarget,
+  offer,
+  updateVersion,
+  onOpenListing,
+  onUpdate,
+  onSwitchOnOverlay,
   onGameStarted,
 }: OpenRhPageProps) {
   const [status, setStatus] = useState<OpenRhStatus | null>(null);
@@ -74,7 +94,7 @@ export function OpenRhPage({
     setError(null);
     setLater(null);
     void refresh();
-  }, [refresh, gameRunning]);
+  }, [refresh, gameRunning, playTarget, offer]);
 
   // OpenRH may be put into the game folder while Redline is open: look when the player is back.
   useEffect(() => {
@@ -124,7 +144,16 @@ export function OpenRhPage({
     );
   }
 
-  if (!status.found) return <Teaser />;
+  if (!status.found) {
+    return (
+      <Teaser
+        offer={offer}
+        gameRunning={gameRunning}
+        onOpenListing={onOpenListing}
+        onSwitchOn={onSwitchOnOverlay}
+      />
+    );
+  }
 
   const on = status.switch === "on";
   const canSwitch = (on || status.switch === "off") && !status.gameRunning;
@@ -141,6 +170,18 @@ export function OpenRhPage({
           : "The black window stays hidden from the next start. You can minimise it now, but closing it closes the game.",
       );
     });
+
+  // Redline updates the overlay in Steam's game folder; a kept version stays as it was kept.
+  const update =
+    updateVersion !== null && status.versionName === null ? (
+      <NoticeBar
+        tone="plain"
+        role="status"
+        action={{ label: "Update", onClick: onUpdate, disabled: status.gameRunning }}
+      >
+        OpenRH {updateVersion} is ready.
+      </NoticeBar>
+    ) : null;
 
   const warning =
     status.switch === "conflict" ? (
@@ -198,9 +239,17 @@ export function OpenRhPage({
               </span>
             </HoverText>
             <Menu
-              trigger={<IconButton icon={MoreHorizontal} label="Folders" />}
-              items={FOLDER_ITEMS.map((item) => ({ ...item, icon: FolderOpen }))}
-              onSelect={(id) => openFolder(id as OpenRhFolder)}
+              trigger={<IconButton icon={MoreHorizontal} label="More" />}
+              items={[
+                ...(onOpenListing
+                  ? [{ id: LISTING_ITEM, label: "About OpenRH", icon: Info }]
+                  : []),
+                ...FOLDER_ITEMS.map((item) => ({ ...item, icon: FolderOpen })),
+              ]}
+              onSelect={(id) => {
+                if (id === LISTING_ITEM) onOpenListing?.();
+                else openFolder(id as OpenRhFolder);
+              }}
             />
           </div>
         }
@@ -223,7 +272,7 @@ export function OpenRhPage({
           <Fact>Last run {lastRun}</Fact>
         ) : null}
       </p>
-      {errorBar ?? warning}
+      {errorBar ?? warning ?? update}
       <Tabs
         label="OpenRH"
         tabs={tabs}

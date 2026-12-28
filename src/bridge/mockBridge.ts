@@ -1,3 +1,4 @@
+import type { CatalogueListing } from "@/catalogue/types";
 import { isUiScaleSetting } from "@/lib/ui-scale";
 import { validateCatalogue } from "@/catalogue/validate";
 import type {
@@ -78,8 +79,14 @@ import type {
   WindowBridge,
   WinePrefixPickResult,
 } from "./types";
-import { createMockOpenRh, type MockOpenRhOptions } from "./mockOpenrh";
 import { type MockCreatorOptions, createMockCreator } from "./mockCreator";
+import {
+  MOCK_KEPT_VERSIONS,
+  type MockOpenRhOptions,
+  type MockVersionsOptions,
+  createMockOpenRh,
+  createMockVersions,
+} from "./mockOpenrh";
 
 // The mock never checks the catalogue's signature: that is the Rust side's
 // job. It loads the same `{ payload, signature }` file the server publishes
@@ -136,6 +143,8 @@ function createMockFavourites(): FavouritesBridge {
 export interface MockAddonOptions {
   /** Two add-ons that are not in the mods list are installed; `example.first` is on. */
   unlisted?: boolean;
+  /** Redline installed OpenRH 0.3.0, which is on or off as an overlay. */
+  openrh?: "on" | "off";
   /** Only one overlay can be on at a time. */
   clash?: boolean;
   /** Installed overlays lost two of their files. */
@@ -166,6 +175,19 @@ function createMockMods(
       },
     ]),
   );
+  if (addons.openrh) {
+    overlays.set("openrh", {
+      id: "openrh",
+      version: "0.3.0",
+      sha256: "0".repeat(64),
+      sizeBytes: 42_000_000,
+      enabled: addons.openrh === "on",
+      scanned: true,
+      excludedDefender: false,
+      installedAt: "2026-12-28T00:00:00Z",
+      fileCount: 40,
+    });
+  }
   let missingOverlayFiles = addons.missing ? ["dxgi.dll", "ReShade/Shaders/Clarity.fx"] : [];
   // Packs installed through the mock (see `installedPacks` on the snapshot).
   let installedPacks: string[] = [];
@@ -2000,7 +2022,6 @@ export function createMockBridge(
   options?: {
     /** Plays the `wotwmods://` link (tests only); without it no link ever arrives. */
     deepLink?: MockDeepLinkHub;
-    openrh?: MockOpenRhOptions;
     addons?: MockAddonOptions;
     seedReports?: readonly BugReport[];
     /** Items already waiting in the offline queue (tests only). */
@@ -2018,6 +2039,8 @@ export function createMockBridge(
     linuxStatus?: LinuxLayoutStatus;
     /** Answers the Wine prefix picker gives in turn on the Linux stand-in (default: found). */
     winePrefixPicks?: WinePrefixPickResult[];
+    openrh?: MockOpenRhOptions;
+    versions?: MockVersionsOptions;
     /** Somebody who is signed in from the start. */
     initialAccount?: PlayerAccount | null;
     /** Creator tools; without it the stand-in's player is no creator. */
@@ -2091,6 +2114,7 @@ export function createMockBridge(
     updater: mockUpdater,
     favourites: createMockFavourites(),
     mods: createMockMods(load, options?.addons),
+    versions: createMockVersions(options?.versions),
     reports,
     support,
     window: createTabWindow(options?.onUiScale),
@@ -2158,9 +2182,33 @@ function previewCreator(value: string | null): MockCreatorOptions | undefined {
   };
 }
 
+/** ?versions shows kept game versions; ?versions=waiting has a Steam update waiting too. */
+const previewVersions = previewParams.get("versions");
+
+/**
+ * ?openrhListing puts OpenRH 0.3.1 into the mods list, with ?openrhListing=on or =off also Redline's
+ * own copy of 0.3.0. Together with ?openrh this shows the page's Get, Switch on and Update.
+ */
+const previewOpenRhListing = previewParams.get("openrhListing");
+
+async function loadPreview(): Promise<unknown> {
+  const file = (await loadFixture()) as { payload: { listings: CatalogueListing[] } };
+  if (previewOpenRhListing === null) return file;
+  const [listing] = file.payload.listings;
+  const openrh: CatalogueListing = {
+    ...listing,
+    id: "openrh",
+    kind: "overlay",
+    title: "OpenRH",
+    screenshots: [],
+    versions: listing.versions.slice(0, 1).map((version) => ({ ...version, version: "0.3.1" })),
+  };
+  return { ...file, payload: { ...file.payload, listings: [...file.payload.listings, openrh] } };
+}
+
 const previewCreatorOptions = previewCreator(previewParams.get("creator"));
 
-export const mockBridge: Bridge = createMockBridge(loadFixture, {
+export const mockBridge: Bridge = createMockBridge(loadPreview, {
   seedReports: previewCreatorOptions
     ? [...MOCK_PREVIEW_MOD_REPORTS, ...MOCK_PREVIEW_SEED_REPORTS]
     : MOCK_PREVIEW_SEED_REPORTS,
@@ -2176,12 +2224,24 @@ export const mockBridge: Bridge = createMockBridge(loadFixture, {
       }
     : null,
   openrh: { state: previewOpenRh },
-  addons: Object.fromEntries(
-    (previewParams.get("addons") ?? "").split(",").map((name) => [name, true]),
-  ),
+  addons: {
+    ...Object.fromEntries(
+      (previewParams.get("addons") ?? "").split(",").map((name) => [name, true]),
+    ),
+    openrh:
+      previewOpenRhListing === "on" || previewOpenRhListing === "off"
+        ? previewOpenRhListing
+        : undefined,
+  },
   platform: previewParams.get("platform") === "linux" ? "linux" : "windows",
   linuxStatus:
     previewStatus === "neverRun" || previewStatus === "noPrefix" || previewStatus === "noGame"
       ? previewStatus
       : "found",
+  versions: {
+    kept: previewVersions === null ? [] : MOCK_KEPT_VERSIONS,
+    updateWaiting: previewVersions === "waiting",
+    supported: previewParams.get("platform") !== "linux",
+    stepMs: 300,
+  },
 });

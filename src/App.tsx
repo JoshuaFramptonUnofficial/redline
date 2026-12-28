@@ -137,8 +137,9 @@ import {
   type ReportScope,
 } from "@/screens/reports";
 import { isPackagedUpdateReason, PACKAGED_UPDATE_TEXT, SettingsSheet } from "@/screens/settings";
-import { OpenRhPage } from "@/screens/openrh";
+import { OPENRH_LISTING_ID, OpenRhPage, openRhOffer } from "@/screens/openrh";
 import { SupportFormPage } from "@/screens/support";
+import { playedBuild, selectedKept, useGameVersions, VersionPicker } from "@/screens/versions";
 
 const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
   autoUpdateEnabled: false,
@@ -273,6 +274,9 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<SetupSnapshot | null>(null);
   const [changingFolder, setChangingFolder] = useState(false);
   const [activePage, setActivePage] = useState<string>("home");
+  const gameVersions = useGameVersions(bridge.versions);
+  const [settingsAtVersions, setSettingsAtVersions] = useState(false);
+  const [playError, setPlayError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [catalogueStatus, setCatalogueStatus] = useState<CatalogueStatus | null>(null);
@@ -1522,7 +1526,18 @@ export default function App() {
     [modsSnapshot, installedItems],
   );
 
-  const readyGameBuild = snapshot?.game.status === "ready" ? snapshot.game.build : null;
+  // Whether a Steam update waits is read from disk; look again whenever the game was looked at.
+  const { refresh: refreshVersions } = gameVersions;
+  const readyFolder = snapshot?.game.status === "ready" ? snapshot.game.folderDisplay : null;
+  const steamUpdateWaiting = snapshot?.game.status === "ready" && snapshot.game.updateWaiting;
+  useEffect(() => {
+    void refreshVersions();
+  }, [refreshVersions, steamUpdateWaiting, readyFolder, modsSnapshot?.gameRunning]);
+
+  const readyGameBuild =
+    snapshot?.game.status === "ready"
+      ? playedBuild(gameVersions.snapshot, snapshot.game.build)
+      : null;
 
   const installedEntries = useMemo(() => {
     if (!modsSnapshot) return [];
@@ -3272,7 +3287,7 @@ export default function App() {
           : loadedCatalogue
             ? { state: "ready", listings: loadedCatalogue.listings }
             : { state: "failed" },
-      gameBuild: snapshot?.game.status === "ready" ? snapshot.game.build : null,
+      gameBuild: readyGameBuild,
       setupInProgress: snapshot === null || needsFirstRun(snapshot),
       needsFinishing:
         changingFolder ||
@@ -3481,6 +3496,7 @@ export default function App() {
     return <SetupFrame />;
   }
   const readyGame = snapshot.game;
+  const keptGame = selectedKept(gameVersions.snapshot);
 
   // A page for a mod Redline does not know is asked for as `local:<id>`: the id inside a file
   // may be any listing's id, so it must not open that listing's page. Once the file's hash is
@@ -3525,7 +3541,7 @@ export default function App() {
         openListing,
         allListings,
         installedById,
-        readyGame.build,
+        readyGameBuild,
         installingMap,
         installedPacks,
       );
@@ -3547,7 +3563,7 @@ export default function App() {
 
     const availability = openListingIsLocalOnly
       ? null
-      : resolveListingAvailability(openListing, readyGame.build, allListings);
+      : resolveListingAvailability(openListing, readyGameBuild, allListings);
     const entry = openListingIsLocalOnly
       ? undefined
       : installedEntries.find((item) => item.id === openListing.id);
@@ -3556,7 +3572,7 @@ export default function App() {
       : resolveInstalledUpdate(
           diskMod,
           openListing,
-          readyGame.build,
+          readyGameBuild,
           allListings,
           availability ?? undefined,
         );
@@ -3577,9 +3593,9 @@ export default function App() {
       pulledUnsafe: !openListingIsLocalOnly && installedById.get(openListing.id)?.pulled === "unsafe",
       marked:
         entry?.marked ??
-        (readyGame.build !== null &&
+        (readyGameBuild !== null &&
           openListing.versions.some(
-            (v) => v.version === diskMod.version && isBrokenOn(v, readyGame.build!),
+            (v) => v.version === diskMod.version && isBrokenOn(v, readyGameBuild),
           )),
       markedLatestVersion,
     };
@@ -3590,8 +3606,23 @@ export default function App() {
     if (openListing.kind === "pack") return "pack-update";
     const diskMod = installedById.get(openListing.id);
     if (!diskMod) return null;
-    return resolveInstalledUpdate(diskMod, openListing, readyGame.build, allListings)
+    return resolveInstalledUpdate(diskMod, openListing, readyGameBuild, allListings)
       .recommendedVersion;
+  })();
+
+  // OpenRH is an overlay like any other: its own listing, versions and updates.
+  const openRhListing = allListings.find((item) => item.id === OPENRH_LISTING_ID) ?? null;
+  const openRhOverlay =
+    modsSnapshot?.overlays.find((item) => item.id === OPENRH_LISTING_ID) ?? null;
+  const openRhUpdate = (() => {
+    if (!openRhListing || !openRhOverlay?.enabled) return null;
+    const update = resolveInstalledUpdate(
+      openRhOverlay,
+      openRhListing,
+      readyGameBuild,
+      allListings,
+    );
+    return update.updateWaiting ? update.recommendedVersion : null;
   })();
 
   const extrasItems = extrasPrompt ? chainExtraItems(extrasPrompt.chain, allListings) : [];
@@ -3599,7 +3630,7 @@ export default function App() {
     launcherUpdate?.state === "available" && launcherUpdate.required ? launcherUpdate : null;
 
   // Play on a copied or non-Steam game is dimmed until the exe-start test (F7).
-  const playReady = readyGame.source === "steam";
+  const playReady = readyGame.source === "steam" || keptGame !== null;
 
   // Pre-blurred dimmed backdrop for Mod pages and News posts (matching Mod pages).
   const modBackdrop =
@@ -3616,7 +3647,7 @@ export default function App() {
     try {
       const updated = await bridge.setup.recheckGame();
       setSnapshot(updated);
-      await refreshMods();
+      await Promise.all([refreshMods(), gameVersions.refresh()]);
     } finally {
       setRechecking(false);
     }
@@ -3644,7 +3675,10 @@ export default function App() {
         window.setTimeout(() => setLaunchPolling(false), POST_LAUNCH_POLL_MS);
         window.setTimeout(() => void refreshMods(), 2000);
       })
-      .catch(() => {});
+      .catch((error) => {
+        setPlayError(typeof error === "string" ? error : "The game could not be started.");
+        void gameVersions.refresh();
+      });
   }
 
   function handleStopGame() {
@@ -3713,7 +3747,7 @@ export default function App() {
         signedInAccount={account.account}
         listings={allListings}
         installedMods={reportableItems}
-        gameBuild={readyGame.build}
+        gameBuild={readyGameBuild}
         launcherVersion={launcherVersion}
         initialModId={reportFormInitialModId}
         initialSubject={reportFormInitialSubject}
@@ -3736,7 +3770,7 @@ export default function App() {
       <ModPage
         listing={openListing}
         allListings={allListings}
-        gameBuild={readyGame.build}
+        gameBuild={readyGameBuild}
         favourite={favourites.has(openListing.id)}
         downloadCounts={
           openListingIsLocalOnly
@@ -3896,7 +3930,9 @@ export default function App() {
         onNavigate={(pageId) => leaveGuard(() => handleNavigate(pageId))}
         onCloseWindow={() => leaveGuard(() => void bridge.window.close())}
         onSettings={() => {
+          setSettingsAtVersions(false);
           setSettingsOpen(true);
+          void gameVersions.refresh();
           void refreshCache();
         }}
         onAccount={account.openSheet}
@@ -3918,6 +3954,19 @@ export default function App() {
           onPlay: handlePlay,
           onStop: handleStopGame,
         }}
+        playMenu={
+          modsSnapshot?.gameRunning ? null : (
+            <VersionPicker
+              versions={gameVersions.snapshot}
+              onSelect={(target) => void gameVersions.select(target)}
+              onManage={() => {
+                setSettingsAtVersions(true);
+                setSettingsOpen(true);
+                void refreshCache();
+              }}
+            />
+          )
+        }
         glass={settings.glassEnabled}
         backdrop={modBackdrop}
         pushed={pushedContent}
@@ -3929,7 +3978,7 @@ export default function App() {
             installedById={installedById}
             installedPacks={installedPacks}
             installing={installingMap}
-            gameBuild={readyGame.build}
+            gameBuild={readyGameBuild}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
             favourites={favourites}
             downloadCounts={downloadCounts}
@@ -3954,7 +4003,7 @@ export default function App() {
           <MyModsPage
             snapshot={myModsSnapshot}
             listings={allListings}
-            gameBuild={readyGame.build}
+            gameBuild={readyGameBuild}
             favourites={favourites}
             installing={installingMap}
             pausedDownloads={pausedDownloads}
@@ -4030,12 +4079,27 @@ export default function App() {
           <OpenRhPage
             bridge={bridge.openrh}
             gameRunning={Boolean(modsSnapshot?.gameRunning)}
+            playTarget={gameVersions.snapshot.playTarget}
+            offer={openRhOffer(openRhListing !== null, openRhOverlay?.enabled ?? null)}
+            updateVersion={openRhUpdate}
+            onOpenListing={
+              openRhListing
+                ? () => {
+                    setOpenNewsId(null);
+                    setOpenListingId(OPENRH_LISTING_ID);
+                  }
+                : null
+            }
+            onUpdate={() => {
+              if (openRhUpdate) handleUpdateModOrPack(OPENRH_LISTING_ID, openRhUpdate);
+            }}
+            onSwitchOnOverlay={() => handleToggleMod(OPENRH_LISTING_ID, true)}
             onGameStarted={() => void refreshMods()}
           />
         ) : (
           <BrowsePage
             catalogueStatus={catalogueStatus}
-            gameBuild={readyGame.build}
+            gameBuild={readyGameBuild}
             favourites={favourites}
             downloadCounts={downloadCounts}
             installedById={installedById}
@@ -4095,6 +4159,8 @@ export default function App() {
         cacheMessage={cacheMessage}
         onCleanCache={() => void handleCleanCache()}
         onContactSupport={handleOpenSupport}
+        versions={gameVersions}
+        showVersions={settingsAtVersions}
         updateByHand={updateByHand}
         linux={
           isLinux
@@ -4266,6 +4332,18 @@ export default function App() {
       </Confirm>
 
       {/* Not enough free disk space for a download (F10). */}
+      <Confirm
+        title="The game did not start"
+        open={playError !== null}
+        dismissible={false}
+        confirmLabel="Close"
+        cancelLabel="Close"
+        onConfirm={() => setPlayError(null)}
+        onCancel={() => setPlayError(null)}
+      >
+        {playError}
+      </Confirm>
+
       <Confirm
         title="Not enough free space"
         open={lowSpacePrompt !== null}

@@ -1,4 +1,5 @@
-//! The OpenRH page's commands. They work on the saved game folder.
+//! The OpenRH page's commands. They work on the game version Play starts, so a kept version
+//! keeps its own OpenRH, its own settings and its own log.
 
 use std::path::PathBuf;
 
@@ -7,6 +8,7 @@ use serde::Serialize;
 use crate::logging;
 use crate::mods;
 use crate::state;
+use crate::versions;
 
 use super::Folder;
 use super::OpenRhStatus;
@@ -25,10 +27,22 @@ pub struct OpenRhChange {
 struct Target {
     folder: PathBuf,
     build: Option<u64>,
+    version_name: Option<String>,
 }
 
 fn target(app: &tauri::AppHandle) -> Result<Target, String> {
     let saved = state::load_state(&crate::state_dir(app)?);
+    if let Some(kept) = versions::selected_kept(&saved) {
+        let folder = PathBuf::from(&kept.folder);
+        if !folder.is_dir() {
+            return Err("That game version is not there. Is its drive connected?".to_string());
+        }
+        return Ok(Target {
+            folder,
+            build: kept.build,
+            version_name: Some(versions::display_name(kept)),
+        });
+    }
     let folder = saved
         .game_folder
         .as_ref()
@@ -38,6 +52,7 @@ fn target(app: &tauri::AppHandle) -> Result<Target, String> {
     Ok(Target {
         folder,
         build: mods::resolve_current_game_build(&saved),
+        version_name: None,
     })
 }
 
@@ -53,7 +68,7 @@ fn read_status(target: Target) -> OpenRhStatus {
     super::status(
         &target.folder,
         target.build,
-        None,
+        target.version_name,
         mods::process::is_game_running(),
     )
 }

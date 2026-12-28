@@ -75,7 +75,8 @@ export function Guide({ onOpenFolder }: GuideProps) {
       <Part title="After a game update">
         <p>
           A patch that no longer fits the game stays off by itself; the Mods tab shows which. If the
-          game acts up, switch OpenRH off and try again.
+          game acts up, switch OpenRH off and try again. You can also keep the old game version in
+          Settings, Game versions, and play that.
         </p>
       </Part>
       <Part title="Something is wrong">

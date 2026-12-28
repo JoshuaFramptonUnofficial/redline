@@ -114,3 +114,78 @@ export interface OpenRhBridge {
   setPatchEnabled(patchId: string, enabled: boolean): Promise<OpenRhChange>;
   openFolder(folder: OpenRhFolder): Promise<void>;
 }
+
+export interface KeptVersion {
+  id: string;
+  build: number | null;
+  /** The player's own name for it. */
+  name: string | null;
+  folderDisplay: string;
+  /** False when its drive is not there. */
+  available: boolean;
+  sizeBytes: number;
+  keptAt: string;
+  /** Redline made this copy, so it can check it, and removing it deletes it. */
+  copied: boolean;
+}
+
+export interface VersionJob {
+  phase: "copying" | "checking";
+  /** The version being checked; null for a new copy. */
+  id: string | null;
+  doneBytes: number;
+  totalBytes: number;
+}
+
+export interface VersionsSnapshot {
+  /** False on Linux, where a kept version can't be started yet. */
+  supported: boolean;
+  installedBuild: number | null;
+  updateWaiting: boolean;
+  kept: KeptVersion[];
+  /** `steam`, `installed` (skip the waiting update) or a kept version's id. */
+  playTarget: string;
+  job: VersionJob | null;
+}
+
+export type PickedPlace =
+  | { outcome: "cancelled" }
+  | { outcome: "invalid"; reason: string }
+  | {
+      outcome: "ready";
+      folderDisplay: string;
+      neededBytes: number;
+      freeBytes: number | null;
+      enough: boolean;
+    };
+
+export type VersionResult =
+  | { outcome: "done"; snapshot: VersionsSnapshot }
+  | { outcome: "cancelled"; snapshot: VersionsSnapshot }
+  | { outcome: "failed"; reason: string; snapshot: VersionsSnapshot };
+
+export type VersionCheckResult =
+  | { outcome: "fine"; files: number }
+  | { outcome: "damaged"; missing: number; changed: number }
+  | { outcome: "cancelled" }
+  | { outcome: "failed"; reason: string };
+
+/** Kept game versions. Folders are only ever picked in a window that Rust opens (F13). */
+export interface VersionsBridge {
+  list(): Promise<VersionsSnapshot>;
+  /** Asks where the next copy goes; a usable place is remembered for `keep`. */
+  pickPlace(): Promise<PickedPlace>;
+  /** Copies the installed game to the picked place. Takes minutes. */
+  keep(): Promise<VersionResult>;
+  cancel(): Promise<void>;
+  addExisting(): Promise<VersionResult>;
+  check(id: string): Promise<VersionCheckResult>;
+  remove(id: string): Promise<VersionResult>;
+  rename(id: string, name: string): Promise<VersionResult>;
+  /** Asks where a version that is not in its folder any more has gone. */
+  find(id: string): Promise<VersionResult>;
+  select(target: string): Promise<VersionResult>;
+  openFolder(id: string): Promise<void>;
+  openSaveCopies(): Promise<void>;
+  onProgress(listener: (job: VersionJob) => void): () => void;
+}

@@ -58,8 +58,19 @@ pub fn close_game_gracefully(timeout: Duration) -> CloseGameResult {
     }
 }
 
+/// Whether a process with this exe name runs, whatever its folder.
+#[cfg(windows)]
+pub fn is_process_running(exe_name: &str) -> bool {
+    !find_pids(exe_name).is_empty()
+}
+
 #[cfg(windows)]
 fn find_game_pids() -> Vec<u32> {
+    find_pids(crate::game::GAME_EXE_NAME)
+}
+
+#[cfg(windows)]
+fn find_pids(exe_name: &str) -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -96,7 +107,7 @@ fn find_game_pids() -> Vec<u32> {
                 .position(|&ch| ch == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case(crate::game::GAME_EXE_NAME) {
+            if name.eq_ignore_ascii_case(exe_name) {
                 pids.push(entry.th32ProcessID);
             }
             if unsafe { Process32NextW(handle, &mut entry) } == 0 {

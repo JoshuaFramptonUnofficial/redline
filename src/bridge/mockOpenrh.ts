@@ -1,8 +1,13 @@
 import type {
+  KeptVersion,
   OpenRhBridge,
   OpenRhChange,
   OpenRhSettingsFile,
   OpenRhStatus,
+  VersionJob,
+  VersionResult,
+  VersionsBridge,
+  VersionsSnapshot,
 } from "./openrh";
 
 export interface MockOpenRhOptions {
@@ -268,5 +273,134 @@ export function createMockOpenRh(options: MockOpenRhOptions = {}): OpenRhBridge 
           : [...status.disabledPatches, patchId],
       }),
     openFolder: async () => {},
+  };
+}
+
+export interface MockVersionsOptions {
+  kept?: KeptVersion[];
+  updateWaiting?: boolean;
+  supported?: boolean;
+  /** Milliseconds between two steps of a copy; 0 finishes at once. */
+  stepMs?: number;
+}
+
+export const MOCK_KEPT_VERSIONS: KeptVersion[] = [
+  {
+    id: "v-1",
+    build: 27655002,
+    name: null,
+    folderDisplay: "D:\\Game versions\\War of the Worlds 27655002",
+    available: true,
+    sizeBytes: 44_120_000_000,
+    keptAt: "2026-12-24T20:50:00Z",
+    copied: true,
+  },
+  {
+    id: "v-2",
+    build: null,
+    name: "Old 2005 build",
+    folderDisplay: "E:\\Old War of the Worlds",
+    available: false,
+    sizeBytes: 21_400_000_000,
+    keptAt: "2026-12-20T10:00:00Z",
+    copied: false,
+  },
+];
+
+export function createMockVersions(options: MockVersionsOptions = {}): VersionsBridge {
+  const total = 44_220_377_676;
+  const listeners = new Set<(job: VersionJob) => void>();
+  let cancelled = false;
+  let counter = 0;
+  let snapshot: VersionsSnapshot = {
+    supported: options.supported ?? true,
+    installedBuild: BUILD,
+    updateWaiting: options.updateWaiting ?? false,
+    kept: [...(options.kept ?? [])],
+    playTarget: "steam",
+    job: null,
+  };
+
+  const done = (next: Partial<VersionsSnapshot> = {}): VersionResult => {
+    snapshot = { ...snapshot, ...next };
+    return { outcome: "done", snapshot };
+  };
+
+  /** Runs one phase in ten steps. False when it was cancelled. */
+  async function run(phase: VersionJob["phase"], id: string | null): Promise<boolean> {
+    for (let step = 0; step <= 10; step += 1) {
+      const job = { phase, id, doneBytes: (total * step) / 10, totalBytes: total };
+      snapshot = { ...snapshot, job };
+      for (const listener of listeners) listener(job);
+      if (options.stepMs) await new Promise((resolve) => setTimeout(resolve, options.stepMs));
+      if (cancelled) break;
+    }
+    snapshot = { ...snapshot, job: null };
+    return !cancelled;
+  }
+
+  return {
+    list: async () => snapshot,
+    pickPlace: async () => ({
+      outcome: "ready",
+      folderDisplay: "D:\\Game versions",
+      neededBytes: total + 1_073_741_824,
+      freeBytes: 302_000_000_000,
+      enough: true,
+    }),
+    async keep() {
+      cancelled = false;
+      if (!((await run("copying", null)) && (await run("checking", null)))) {
+        return { outcome: "cancelled", snapshot };
+      }
+      counter += 1;
+      return done({
+        kept: [
+          ...snapshot.kept,
+          {
+            id: `v-new-${counter}`,
+            build: BUILD,
+            name: null,
+            folderDisplay: `D:\\Game versions\\War of the Worlds ${BUILD}`,
+            available: true,
+            sizeBytes: total,
+            keptAt: "2026-12-26T22:30:00Z",
+            copied: true,
+          },
+        ],
+      });
+    },
+    async cancel() {
+      cancelled = true;
+    },
+    addExisting: async () => ({ outcome: "cancelled", snapshot }),
+    async check(id) {
+      cancelled = false;
+      return (await run("checking", id)) ? { outcome: "fine", files: 214 } : { outcome: "cancelled" };
+    },
+    remove: async (id) =>
+      done({
+        kept: snapshot.kept.filter((kept) => kept.id !== id),
+        playTarget: snapshot.playTarget === id ? "steam" : snapshot.playTarget,
+      }),
+    rename: async (id, name) =>
+      done({
+        kept: snapshot.kept.map((kept) =>
+          kept.id === id ? { ...kept, name: name.trim() || null } : kept,
+        ),
+      }),
+    find: async (id) =>
+      done({
+        kept: snapshot.kept.map((kept) => (kept.id === id ? { ...kept, available: true } : kept)),
+      }),
+    select: async (playTarget) => done({ playTarget }),
+    openFolder: async () => {},
+    openSaveCopies: async () => {},
+    onProgress(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
 }

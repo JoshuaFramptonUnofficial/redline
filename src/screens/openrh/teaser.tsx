@@ -1,6 +1,8 @@
 import { AudioLines, SlidersHorizontal, SquareTerminal, ToggleRight } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { PageHeader, SectionTitle } from "@/parts/blocks";
+import { Button, HoverText } from "@/parts/controls";
+import type { OpenRhOffer } from "./openrh-logic";
 
 const FEATURES: { icon: LucideIcon; title: string; text: string }[] = [
   {
@@ -25,12 +27,38 @@ const FEATURES: { icon: LucideIcon; title: string; text: string }[] = [
   },
 ];
 
-/** What OpenRH will be, for everyone who does not have it. It says nothing about getting it. */
-export function Teaser() {
+export interface TeaserProps {
+  offer: OpenRhOffer;
+  gameRunning: boolean;
+  onOpenListing: (() => void) | null;
+  onSwitchOn: () => void;
+}
+
+/**
+ * What OpenRH is, for everyone who does not have it. While it is not in the mods list the page says
+ * nothing about getting it, so nobody goes looking; then it leads to OpenRH's own listing.
+ */
+export function Teaser({ offer, gameRunning, onOpenListing, onSwitchOn }: TeaserProps) {
+  const action =
+    offer === "switchOn" ? (
+      <HoverText text={gameRunning ? "Close the game first" : "Puts OpenRH back into the game folder"}>
+        <span className="inline-flex">
+          <Button variant="primary" disabled={gameRunning} onClick={onSwitchOn}>
+            Switch on
+          </Button>
+        </span>
+      </HoverText>
+    ) : offer === "install" && onOpenListing ? (
+      <Button variant="primary" onClick={onOpenListing}>
+        Get OpenRH
+      </Button>
+    ) : (
+      <span className="text-body text-second">Coming soon</span>
+    );
   return (
     <div className="flex max-w-[960px] flex-col gap-10 pb-20">
       <div className="flex flex-col gap-4">
-        <PageHeader title="OpenRH" actions={<span className="text-body text-second">Coming soon</span>} />
+        <PageHeader title="OpenRH" actions={action} />
         <p className="max-w-[640px] text-name leading-6 text-text">
           Most mods can only swap things the game already knows. OpenRH lets a mod run its own code
           in the game, so it can fix and add things nothing else can.

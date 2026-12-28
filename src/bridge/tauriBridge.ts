@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { validateCatalogue } from "@/catalogue/validate";
 import { tauriCreator } from "./tauriCreator";
-import { tauriOpenRh } from "./tauriOpenrh";
+import { tauriOpenRh, tauriVersions } from "./tauriOpenrh";
 import type {
   AttachmentPreviewResult,
   Bridge,
@@ -428,6 +428,7 @@ export const tauriBridge: Bridge = {
     },
   },
   openrh: tauriOpenRh,
+  versions: tauriVersions,
   window: {
     // A window with a bar of its own has the system's buttons; one without has none.
     drawsButtons: async () => !(await own().isDecorated()),

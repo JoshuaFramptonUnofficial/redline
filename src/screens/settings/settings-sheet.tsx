@@ -24,6 +24,7 @@ import { isUiScaleSetting } from "@/lib/ui-scale";
 import { Button, Segmented, Select, Sheet, Switch } from "@/parts/controls";
 import { GameStatusPage } from "@/screens/game-status";
 import { formatBytes } from "@/screens/mod-page";
+import { VersionsSettings, type GameVersions } from "@/screens/versions";
 import { WhereThingsAreContent, type WhereThingsAreProps } from "./where-things-are";
 import {
   cacheGaugePercent,
@@ -77,6 +78,10 @@ export interface SettingsSheetProps {
 
   onContactSupport: () => void;
 
+  versions: GameVersions;
+  /** Opens the sheet at the game versions. */
+  showVersions?: boolean;
+
   /** Linux only: the "Where things are" group, and no Windows Defender rows. */
   linux?: WhereThingsAreProps;
   /** The launcher is packaged (deb, rpm, AUR, Flatpak) and an update has to come the way it came. */
@@ -118,6 +123,11 @@ function Row({
   );
 }
 
+/** The sheet builds its content when it opens, so this runs once each time. */
+function scrollHere(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "start" });
+}
+
 /** The Settings sheet (F12): game, look, security, updates, cache and support in one place. */
 export function SettingsSheet({
   open,
@@ -150,6 +160,8 @@ export function SettingsSheet({
   cacheMessage,
   onCleanCache,
   onContactSupport,
+  versions,
+  showVersions = false,
   linux,
   updateByHand = false,
 }: SettingsSheetProps) {
@@ -168,6 +180,12 @@ export function SettingsSheet({
           onRecheck={onRecheck}
           onResetFirstRun={onResetFirstRun}
         />
+
+        <div ref={showVersions ? scrollHere : undefined}>
+          <Group title="Game versions">
+            <VersionsSettings versions={versions} gameRunning={gameRunning} />
+          </Group>
+        </div>
 
         <Group title="Appearance">
           <Row title="Theme" detail="Colour themes for supporters coming later.">

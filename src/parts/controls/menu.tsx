@@ -12,6 +12,8 @@ export interface MenuItemOption {
   label: string;
   danger?: boolean;
   icon?: LucideIcon;
+  /** Leaves the icon's room free when there is none, so the labels line up. */
+  inset?: boolean;
 }
 
 export interface MenuProps {
@@ -51,9 +53,11 @@ export function Menu({ trigger, items, onSelect, align = "end" }: MenuProps) {
               onClick={() => onSelect(item.id)}
               className="h-8 cursor-pointer gap-2 rounded-md px-4 py-0 text-text transition-colors duration-(--time-state) focus:bg-hover focus:text-text"
             >
-              {Icon && (
+              {Icon ? (
                 <Icon className="size-4 text-second" aria-hidden="true" />
-              )}
+              ) : item.inset ? (
+                <span className="size-4" aria-hidden="true" />
+              ) : null}
               <span className="text-body">{item.label}</span>
             </DropdownMenuItem>
           );

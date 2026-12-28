@@ -16,6 +16,7 @@ import {
   keyLabel,
   logText,
   MAX_LOG_LINES,
+  openRhOffer,
   parseSettingText,
   patchName,
   pressedKeyName,
@@ -206,5 +207,21 @@ describe("settings", () => {
       type: "text",
       value: "Insert",
     });
+  });
+});
+
+describe("how OpenRH can be had", () => {
+  it("only teases while it is not listed", () => {
+    expect(openRhOffer(false, null)).toBe("none");
+  });
+
+  it("leads to its listing, also when Redline's copy is on but gone from the folder", () => {
+    expect(openRhOffer(true, null)).toBe("install");
+    expect(openRhOffer(true, true)).toBe("install");
+  });
+
+  it("switches Redline's own copy on again, listed or not", () => {
+    expect(openRhOffer(true, false)).toBe("switchOn");
+    expect(openRhOffer(false, false)).toBe("switchOn");
   });
 });

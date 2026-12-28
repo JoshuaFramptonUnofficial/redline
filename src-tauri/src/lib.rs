@@ -17,6 +17,7 @@ pub mod platform;
 pub mod reports;
 pub mod state;
 pub mod updater;
+pub mod versions;
 pub mod video;
 mod window;
 
@@ -1558,12 +1559,28 @@ async fn close_game() -> Result<mods::CloseGameResult, String> {
         .map_err(|error| format!("Could not check whether the game closed: {error}"))
 }
 
-/// Launches the game through Steam (`steam://rungameid/5266200`) for Steam installs only.
+/// Starts what the player picked for Play: the game through Steam
+/// (`steam://rungameid/5266200`, Steam installs only), or the exe of a kept version or of the
+/// installed game directly (`versions`), after the saves were copied aside.
 #[tauri::command]
-fn launch_game(app: tauri::AppHandle) -> Result<(), String> {
+async fn launch_game(app: tauri::AppHandle) -> Result<(), String> {
     let dir = state_dir(&app)?;
     let saved = state::load_state(&dir);
-    let res = mods::launch_steam_game(&saved);
+    let res = tokio::task::spawn_blocking(move || match versions::resolve_start(&saved)? {
+        versions::Start::Steam => mods::launch_steam_game(&saved),
+        versions::Start::Direct(folder) => {
+            if mods::process::is_game_running() {
+                return Err("The game is already running.".to_string());
+            }
+            versions::copy_saves(
+                &mods::resolve_default_data_dir()?,
+                &versions::save_copies_dir()?,
+            )?;
+            versions::start_directly(&folder)
+        }
+    })
+    .await
+    .map_err(|error| format!("Could not start the game: {error}"))?;
     if let Err(reason) = &res {
         logging::log_error(&dir, "launch_game", &[], reason);
     }
@@ -3348,6 +3365,7 @@ pub fn run() {
         .manage(account::SignInRuntime::default())
         .manage(creator::CreatorRuntime::default())
         .manage(window::PlaceMemory::default())
+        .manage(versions::VersionsRuntime::default())
         .setup(|app| {
             if let Ok(dir) = state_dir(app.handle()) {
                 logging::log_event(&dir, "startup", &[("version", logging::LAUNCHER_VERSION)]);
@@ -3459,6 +3477,18 @@ pub fn run() {
         openrh::commands::openrh_set_console_window,
         openrh::commands::openrh_set_patch_enabled,
         openrh::commands::openrh_open_folder,
+        versions::commands::versions_list,
+        versions::commands::versions_pick_place,
+        versions::commands::versions_keep,
+        versions::commands::versions_cancel,
+        versions::commands::versions_add_existing,
+        versions::commands::versions_check,
+        versions::commands::versions_remove,
+        versions::commands::versions_find,
+        versions::commands::versions_rename,
+        versions::commands::versions_select,
+        versions::commands::versions_open_folder,
+        versions::commands::versions_open_save_copies,
         deep_link::deep_link_ready,
         deep_link::auth_deep_link_ready,
         account_get_session,
@@ -3593,6 +3623,18 @@ pub fn run() {
         openrh::commands::openrh_set_console_window,
         openrh::commands::openrh_set_patch_enabled,
         openrh::commands::openrh_open_folder,
+        versions::commands::versions_list,
+        versions::commands::versions_pick_place,
+        versions::commands::versions_keep,
+        versions::commands::versions_cancel,
+        versions::commands::versions_add_existing,
+        versions::commands::versions_check,
+        versions::commands::versions_remove,
+        versions::commands::versions_find,
+        versions::commands::versions_rename,
+        versions::commands::versions_select,
+        versions::commands::versions_open_folder,
+        versions::commands::versions_open_save_copies,
         deep_link::deep_link_ready,
         deep_link::auth_deep_link_ready,
         account_get_session,

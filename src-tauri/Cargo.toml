@@ -1,6 +1,6 @@
 [package]
 name = "redline"
-version = "0.3.1"
+version = "0.4.0"
 description = "Redline, the mod launcher for The War of the Worlds: Red Horizon"
 authors = ["JoshuaFramptonUnofficial"]
 edition = "2024"
@@ -47,6 +47,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Copying a game version hashes some 44 GB twice; unoptimised that takes an hour in a developer build.
+[profile.dev.package.sha2]
+opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

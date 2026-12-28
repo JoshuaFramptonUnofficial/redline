@@ -11,6 +11,18 @@ import type {
 /** The id of OpenRH's listing in the mods list (`openrh::LISTING_ID` in Rust). */
 export const OPENRH_LISTING_ID = "openrh";
 
+/**
+ * How OpenRH can be had when it is not in the game folder: not listed yet, listed, or installed by
+ * Redline and switched off as an overlay.
+ */
+export type OpenRhOffer = "none" | "install" | "switchOn";
+
+/** `listed`: OpenRH is in the mods list. `overlayOn`: Redline's own copy; null without one. */
+export function openRhOffer(listed: boolean, overlayOn: boolean | null): OpenRhOffer {
+  if (overlayOn === false) return "switchOn";
+  return listed ? "install" : "none";
+}
+
 export type LogLevel = "info" | "warning" | "error";
 export type LogFilter = "all" | "warning" | "error";
 

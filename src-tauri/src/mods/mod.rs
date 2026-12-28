@@ -1392,8 +1392,12 @@ fn launch_steam_game_linux() -> Result<(), String> {
 }
 
 /// Resolves the current game build by re-reading the saved game folder and
-/// Steam manifest from disk (FIRST-BUILD-SPEC F7).
+/// Steam manifest from disk (FIRST-BUILD-SPEC F7). With a kept version picked for Play, that
+/// one's build: what a player installs has to work on the game they play.
 pub fn resolve_current_game_build(saved: &LauncherState) -> Option<u64> {
+    if let Some(kept) = crate::versions::selected_kept(saved) {
+        return kept.build;
+    }
     let folder = saved.game_folder.as_deref()?;
     let inspected = game::inspect_game_folder(Path::new(folder)).ok()?;
     match inspected.source {

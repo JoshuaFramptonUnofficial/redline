@@ -217,6 +217,16 @@ pub struct LauncherState {
     /// True once the player has dismissed (or completed) the one-time Discord sign-in welcome prompt.
     #[serde(default)]
     pub account_prompt_dismissed: bool,
+    /// Kept game versions, oldest first (`versions.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_versions: Vec<crate::versions::KeptVersion>,
+    /// What Play starts: absent is Steam, `installed` skips a waiting update, else the id of a
+    /// kept version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_target: Option<String>,
+    /// The folder of a copy that is being made. Still there at the next start, it was cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished_version_copy: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -259,6 +269,9 @@ impl Default for LauncherState {
             metrics_token_day: None,
             metrics_daily_token: None,
             account_prompt_dismissed: false,
+            kept_versions: Vec::new(),
+            play_target: None,
+            unfinished_version_copy: None,
         }
     }
 }
@@ -513,6 +526,17 @@ mod tests {
             metrics_token_day: Some("2026-12-24".to_string()),
             metrics_daily_token: Some("0123456789abcdef0123456789abcdef".to_string()),
             account_prompt_dismissed: true,
+            kept_versions: vec![crate::versions::KeptVersion {
+                id: "v-1".to_string(),
+                folder: "D:\\Old".to_string(),
+                build: Some(27_655_002),
+                name: None,
+                size_bytes: 5,
+                kept_at: "2026-12-26T00:00:00Z".to_string(),
+                copied: true,
+            }],
+            play_target: Some("v-1".to_string()),
+            unfinished_version_copy: None,
         };
 
         save_state(dir.path(), &saved).expect("save_state should succeed");

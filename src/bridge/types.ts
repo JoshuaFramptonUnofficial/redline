@@ -5,7 +5,7 @@
 import type { Catalogue, GameBuild } from "@/catalogue/types";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import type { CreatorBridge } from "./creator";
-import type { OpenRhBridge } from "./openrh";
+import type { OpenRhBridge, VersionsBridge } from "./openrh";
 
 /** `verified` and `mock` both carry a catalogue the bridge has already validated. */
 export type CatalogueStatus =
@@ -1149,6 +1149,8 @@ export interface Bridge {
   readonly mods: ModsBridge;
   /** The OpenRH page: its switch, its log, its settings. */
   readonly openrh: OpenRhBridge;
+  /** Kept copies of the game, and which one Play starts. */
+  readonly versions: VersionsBridge;
   /** Bug reports board, submission, attachments, log scrubbing and offline queue. */
   readonly reports: ReportsBridge;
   /** Support request form and offline queue. */
