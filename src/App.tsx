@@ -302,6 +302,7 @@ export default function App() {
   const [reportFormOpen, setReportFormOpen] = useState(false);
   const [reportFormKey, setReportFormKey] = useState(0);
   const [reportFormInitialModId, setReportFormInitialModId] = useState<string | null>(null);
+  const [reportFormInitialKind, setReportFormInitialKind] = useState<"bug" | "suggestion">("bug");
   const [reportFormInitialSubject, setReportFormInitialSubject] =
     useState<ReportSubject>("mod");
   const [launcherVersion, setLauncherVersion] = useState<string>("0.1.0");
@@ -2063,10 +2064,11 @@ export default function App() {
   }, []);
 
   const handleOpenNewReport = useCallback(
-    (modId?: string, subject: ReportSubject = "mod") => {
+    (modId?: string, subject: ReportSubject = "mod", kind: "bug" | "suggestion" = "bug") => {
       setOpenReport(null);
       setSupportOpen(false);
       setReportFormInitialSubject(subject);
+      setReportFormInitialKind(kind);
       setReportFormInitialModId(subject === "mod" ? (modId ?? null) : null);
       setReportFormKey((prev) => prev + 1);
       setReportFormOpen(true);
@@ -3751,6 +3753,7 @@ export default function App() {
         launcherVersion={launcherVersion}
         initialModId={reportFormInitialModId}
         initialSubject={reportFormInitialSubject}
+        initialKind={reportFormInitialKind}
         onBack={handleCloseReportForm}
         onDirtyChange={setReportFormDirty}
         onFindSimilar={handleFindSimilarReports}
@@ -4088,6 +4091,11 @@ export default function App() {
                     setOpenNewsId(null);
                     setOpenListingId(OPENRH_LISTING_ID);
                   }
+                : null
+            }
+            onAskForFeature={
+              openRhListing
+                ? () => handleOpenNewReport(OPENRH_LISTING_ID, "mod", "suggestion")
                 : null
             }
             onUpdate={() => {

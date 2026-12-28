@@ -37,6 +37,8 @@ export interface OpenRhPageProps {
   updateVersion: string | null;
   /** Opens OpenRH's own page in the mods list; null while it is not listed. */
   onOpenListing: (() => void) | null;
+  /** Opens a suggestion about OpenRH; null while it is not listed. */
+  onAskForFeature: (() => void) | null;
   onUpdate: () => void;
   /** Switches the overlay that Redline installed on again. */
   onSwitchOnOverlay: () => void;
@@ -71,6 +73,7 @@ export function OpenRhPage({
   offer,
   updateVersion,
   onOpenListing,
+  onAskForFeature,
   onUpdate,
   onSwitchOnOverlay,
   onGameStarted,
@@ -313,7 +316,7 @@ export function OpenRhPage({
               onReset={(file) => apply(bridge.resetSettings(file))}
             />
           ) : (
-            <Guide onOpenFolder={openFolder} />
+            <Guide onOpenFolder={openFolder} onAskForFeature={onAskForFeature} />
           )}
         </div>
       )}

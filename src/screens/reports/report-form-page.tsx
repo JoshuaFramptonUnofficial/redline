@@ -83,6 +83,8 @@ export interface ReportFormPageProps {
   launcherVersion: string;
   initialModId: string | null;
   initialSubject?: ReportSubject;
+  /** For a mod: whether the form starts as a bug report or as a suggestion. */
+  initialKind?: ModReportKind;
   onBack: () => void;
   /** Tells the app whether the form holds typed text or attachments, so a link never discards them. */
   onDirtyChange?: (dirty: boolean) => void;
@@ -129,6 +131,7 @@ export function ReportFormPage({
   launcherVersion,
   initialModId,
   initialSubject = "mod",
+  initialKind = "bug",
   onBack,
   onDirtyChange,
   onFindSimilar,
@@ -193,7 +196,7 @@ export function ReportFormPage({
   const [gameBuildInput, setGameBuildInput] = useState<string>(
     gameBuild !== null ? String(gameBuild) : "",
   );
-  const [modReportKind, setModReportKind] = useState<ModReportKind>("bug");
+  const [modReportKind, setModReportKind] = useState<ModReportKind>(initialKind);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [steps, setSteps] = useState("");

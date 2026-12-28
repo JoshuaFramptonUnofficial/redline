@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ExternalLink } from "lucide-react";
 import type { OpenRhFolder } from "@/bridge/openrh";
 import { SectionTitle } from "@/parts/blocks";
 import { Button } from "@/parts/controls";
@@ -6,6 +7,8 @@ import { Button } from "@/parts/controls";
 export interface GuideProps {
   /** Opens one of OpenRH's folders; absent while OpenRH is not in the game folder. */
   onOpenFolder?: (folder: OpenRhFolder) => void;
+  /** Opens a suggestion for the people who make OpenRH; null while it is not listed. */
+  onAskForFeature: (() => void) | null;
 }
 
 function Part({ title, children }: { title: string; children: ReactNode }) {
@@ -17,22 +20,11 @@ function Part({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-const EXAMPLE = `using OpenRH.API;
-
-[assembly: RequiresOpenRh("0.2.0")]
-
-[OpenRhModule(id: "yourname.my-mod", name: "My mod",
-              version: "1.0.0", author: "Your name")]
-public sealed class MyMod : OpenRhModule
-{
-    public override void OnInitialize(IRhContext context)
-    {
-        context.CreateLogger("MyMod").Info("Hello from my mod");
-    }
-}`;
+/** OpenRH's own guides, kept in step with its releases. They are online once OpenRH is listed. */
+const GUIDES_ADDRESS = "https://wotwmods.download/openrh/";
 
 /** What a player needs to know, and where a modder starts. */
-export function Guide({ onOpenFolder }: GuideProps) {
+export function Guide({ onOpenFolder, onAskForFeature }: GuideProps) {
   return (
     <div className="flex max-w-[720px] flex-col gap-8 pb-20">
       <Part title="What it is">
@@ -87,19 +79,41 @@ export function Guide({ onOpenFolder }: GuideProps) {
       </Part>
       <Part title="Make your own mod">
         <p>
-          An OpenRH mod is a .NET 6 library that uses <code className="font-mono">OpenRH.API.dll</code>{" "}
-          from the game&apos;s <code className="font-mono">UserLibs</code> folder. Put the finished
-          DLL in <code className="font-mono">Mods\OpenRH</code>, start the game, and what it logs
-          shows up in the terminal.
+          An OpenRH mod is a small C# project. The SDK has one that already works, three examples,
+          and guides from your first mod to publishing it. What your mod logs shows up in the
+          terminal.
         </p>
-        <pre className="w-full overflow-x-auto rounded-2xl border border-line bg-window p-4 font-mono text-small leading-5 select-text">
-          {EXAMPLE}
-        </pre>
-        {onOpenFolder ? (
-          <Button variant="plain" onClick={() => onOpenFolder("mods")}>
-            Open the mods folder
-          </Button>
+        {onAskForFeature ? (
+          <>
+            <p>
+              <a
+                href={GUIDES_ADDRESS}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 underline underline-offset-4 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
+                Guides and SDK
+                <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+              </a>
+            </p>
+            <p>
+              Is something missing that many mods could use? Ask for it. You get the answer in
+              Redline.
+            </p>
+          </>
         ) : null}
+        <div className="flex flex-wrap gap-2">
+          {onAskForFeature ? (
+            <Button variant="plain" onClick={onAskForFeature}>
+              Ask for a feature
+            </Button>
+          ) : null}
+          {onOpenFolder ? (
+            <Button variant="plain" onClick={() => onOpenFolder("mods")}>
+              Open the mods folder
+            </Button>
+          ) : null}
+        </div>
       </Part>
     </div>
   );
