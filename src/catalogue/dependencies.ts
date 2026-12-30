@@ -69,6 +69,50 @@ export function planRequiredDependencies(
 }
 
 /**
+ * What makes `listingId` better but is not needed: its recommended dependencies that are, or
+ * need, the listing `withId` (OpenRH), each with everything it requires, in install order. Null
+ * when there is nothing to offer. One that can't be installed whole is left out: an offer must
+ * never end in "this is missing".
+ */
+export function planRecommendedWith(
+  listingId: string,
+  withId: string,
+  listings: readonly CatalogueListing[],
+  lookup: InstalledLookup,
+): RequiredDependencyPlan | null {
+  const byId = new Map(listings.map((listing) => [listing.id, listing] as const));
+  const toInstall = new Map<string, CatalogueListing>();
+  const toEnable = new Map<string, CatalogueListing>();
+  const nothing: InstalledLookup = () => ({ installed: false, enabled: false });
+
+  for (const dependency of byId.get(listingId)?.dependencies ?? []) {
+    const target = byId.get(dependency.listingId);
+    if (dependency.required || !target || target.packOnly || target.id === listingId) continue;
+    const whole = planRequiredDependencies(target.id, listings, nothing).toInstall;
+    if (target.id !== withId && !whole.some((item) => item.id === withId)) continue;
+
+    const plan = planRequiredDependencies(target.id, listings, lookup);
+    if (plan.missingFromCatalogue.length > 0 || plan.onlyInPacks.length > 0) continue;
+    for (const item of plan.toInstall) toInstall.set(item.id, item);
+    for (const item of plan.toEnable) toEnable.set(item.id, item);
+    const presence = lookup(target.id);
+    if (!presence.installed) toInstall.set(target.id, target);
+    else if (!presence.enabled && target.kind !== "tool") toEnable.set(target.id, target);
+  }
+
+  // The listing itself is what the player asks for, never part of the offer.
+  toInstall.delete(listingId);
+  toEnable.delete(listingId);
+  if (toInstall.size === 0 && toEnable.size === 0) return null;
+  return {
+    toInstall: [...toInstall.values()],
+    toEnable: [...toEnable.values()],
+    missingFromCatalogue: [],
+    onlyInPacks: [],
+  };
+}
+
+/**
  * Plans required dependencies for installing a pack and its `selectedPartIds`. Walks required
  * dependencies of BOTH the pack itself and every selected part depth-first (cycle-safe,
  * dependencies before dependents). Any dependency that is the pack itself or already among

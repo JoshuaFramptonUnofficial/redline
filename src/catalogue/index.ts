@@ -19,6 +19,7 @@ export {
 } from "./labels";
 export {
   findDependentsOf,
+  planRecommendedWith,
   planRequiredDependencies,
   type InstalledLookup,
   type InstalledPresence,

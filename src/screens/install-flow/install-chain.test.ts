@@ -4,6 +4,7 @@ import { planPackRequiredDependencies } from "@/catalogue/dependencies";
 import type { CatalogueListing, ListingKind } from "@/catalogue/types";
 import {
   buildEnableChain,
+  buildExtrasChain,
   buildInstallChain,
   buildPackInstallChain,
   chainExtraItems,
@@ -45,6 +46,26 @@ describe("buildInstallChain", () => {
       { listingId: "bev", kind: "overlay", version: "1.3.0", enable: false },
     ]);
     expect(chain.enableIds).toEqual([{ id: "helper", kind: "mod" }]);
+  });
+});
+
+describe("what is only recommended", () => {
+  const openrh = listing("openrh", "overlay", "OpenRH");
+  const extras = { toInstall: [openrh, reshade], toEnable: [bev], missingFromCatalogue: [], onlyInPacks: [] };
+
+  it("comes after the mod, so the mod is there when an extra fails, and nothing twice", () => {
+    const plan = { toInstall: [reshade], toEnable: [], missingFromCatalogue: [], onlyInPacks: [] };
+    const chain = buildInstallChain(helper, "3.0.0", plan, extras);
+    expect(chain.steps.map((step) => step.listingId)).toEqual(["reshade", "helper", "openrh"]);
+    expect(chain.steps.map((step) => step.enable)).toEqual([true, false, true]);
+    expect(chain.enableIds).toEqual([{ id: "bev", kind: "overlay" }]);
+  });
+
+  it("can be added to a mod that is here already", () => {
+    const chain = buildExtrasChain(helper, extras);
+    expect(chain.mainId).toBe("helper");
+    expect(chain.steps.map((step) => step.listingId)).toEqual(["openrh", "reshade"]);
+    expect(chain.enableIds).toEqual([{ id: "bev", kind: "overlay" }]);
   });
 });
 

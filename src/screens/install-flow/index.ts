@@ -1,5 +1,6 @@
 export {
   buildEnableChain,
+  buildExtrasChain,
   buildInstallChain,
   buildPackInstallChain,
   chainExtraItems,
@@ -22,4 +23,5 @@ export {
   updateRememberedNames,
   type RememberedNames,
 } from "./remembered-names";
+export { extrasAsked, loadExtrasAsked, saveExtrasAsked } from "./extras-asked";
 export { describeKeptFiles, keptFilesOf } from "./kept-files";

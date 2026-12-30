@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { findDependentsOf, planRequiredDependencies, type InstalledLookup } from "./dependencies";
+import {
+  findDependentsOf,
+  planRecommendedWith,
+  planRequiredDependencies,
+  type InstalledLookup,
+} from "./dependencies";
 import type { CatalogueListing, ListingKind } from "./types";
 
 function listing(
@@ -77,6 +82,47 @@ describe("planRequiredDependencies", () => {
     ];
     const plan = planRequiredDependencies("a", cyclic, lookupFrom({}));
     expect(plan.toInstall.map((item) => item.id)).toEqual(["b"]);
+  });
+});
+
+describe("planRecommendedWith", () => {
+  const list = [
+    listing("openrh"),
+    listing("reshade"),
+    listing("extras", [{ listingId: "openrh", required: true }]),
+    listing("tripod", [{ listingId: "extras", required: false }], "mod"),
+    listing("pretty", [{ listingId: "reshade", required: false }], "mod"),
+    listing("needs", [{ listingId: "openrh", required: true }], "mod"),
+  ];
+  const ids = (plan: ReturnType<typeof planRecommendedWith>) =>
+    plan && [plan.toInstall.map((item) => item.id), plan.toEnable.map((item) => item.id)];
+  const plan = (id: string, state: Record<string, boolean | undefined>, from = list) =>
+    ids(planRecommendedWith(id, "openrh", from, lookupFrom(state)));
+
+  it("offers the recommended listing and OpenRH before it", () => {
+    expect(plan("tripod", {})).toEqual([["openrh", "extras"], []]);
+  });
+
+  it("offers only what is missing or off", () => {
+    expect(plan("tripod", { openrh: true })).toEqual([["extras"], []]);
+    expect(plan("tripod", { openrh: false, extras: false })).toEqual([[], ["openrh", "extras"]]);
+    expect(plan("tripod", { openrh: true, extras: true })).toBeNull();
+  });
+
+  it("offers OpenRH alone when that is what is recommended", () => {
+    expect(
+      plan("plain", {}, [
+        listing("openrh"),
+        listing("plain", [{ listingId: "openrh", required: false }], "mod"),
+      ]),
+    ).toEqual([["openrh"], []]);
+  });
+
+  it("stays quiet about other recommendations, required ones and what can't be installed", () => {
+    expect(plan("pretty", {})).toBeNull();
+    expect(plan("needs", {})).toBeNull();
+    expect(plan("tripod", {}, list.filter((item) => item.id !== "openrh"))).toBeNull();
+    expect(plan("tripod", {}, list.filter((item) => item.id !== "extras"))).toBeNull();
   });
 });
 

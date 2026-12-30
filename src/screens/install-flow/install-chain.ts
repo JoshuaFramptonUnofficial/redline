@@ -45,12 +45,17 @@ export function chainKindOf(listing: Pick<CatalogueListing, "kind">): ChainKind 
   return "mod";
 }
 
-/** Install `listing` after installing and enabling what it requires. */
+/**
+ * Install `listing` after installing and enabling what it requires. `extras` are recommended
+ * only, so they come after it: when one of them fails, the listing is already there.
+ */
 export function buildInstallChain(
   listing: CatalogueListing,
   version: string | null,
   plan: RequiredDependencyPlan,
+  extras?: RequiredDependencyPlan | null,
 ): InstallChain {
+  const needed = new Set([...plan.toInstall, ...plan.toEnable].map((item) => item.id));
   return {
     mainId: listing.id,
     steps: [
@@ -61,11 +66,39 @@ export function buildInstallChain(
         enable: true,
       })),
       { listingId: listing.id, kind: chainKindOf(listing), version, enable: false },
+      ...(extras?.toInstall ?? [])
+        .filter((item) => !needed.has(item.id))
+        .map((item) => ({
+          listingId: item.id,
+          kind: chainKindOf(item),
+          version: null,
+          enable: true,
+        })),
     ],
-    enableIds: plan.toEnable.map((dependency) => ({
+    enableIds: [
+      ...plan.toEnable,
+      ...(extras?.toEnable ?? []).filter((item) => !needed.has(item.id)),
+    ].map((dependency) => ({
       id: dependency.id,
       kind: chainKindOf(dependency),
     })),
+  };
+}
+
+/** Add what is recommended to `listing`, which is on this PC already. */
+export function buildExtrasChain(
+  listing: Pick<CatalogueListing, "id">,
+  extras: RequiredDependencyPlan,
+): InstallChain {
+  return {
+    mainId: listing.id,
+    steps: extras.toInstall.map((item) => ({
+      listingId: item.id,
+      kind: chainKindOf(item),
+      version: null,
+      enable: true,
+    })),
+    enableIds: extras.toEnable.map((item) => ({ id: item.id, kind: chainKindOf(item) })),
   };
 }
 

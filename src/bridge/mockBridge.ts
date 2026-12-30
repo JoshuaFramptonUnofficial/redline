@@ -2195,7 +2195,8 @@ const previewVersions = previewParams.get("versions");
 
 /**
  * ?openrhListing puts OpenRH 0.3.1 into the mods list, with ?openrhListing=on or =off also Redline's
- * own copy of 0.3.0. Together with ?openrh this shows the page's Get, Switch on and Update.
+ * own copy of 0.3.0. Together with ?openrh this shows the page's Get, Switch on and Update. The
+ * first mod then recommends OpenRH, so installing it asks "Runs better with OpenRH".
  */
 const previewOpenRhListing = previewParams.get("openrhListing");
 
@@ -2211,7 +2212,11 @@ async function loadPreview(): Promise<unknown> {
     screenshots: [],
     versions: listing.versions.slice(0, 1).map((version) => ({ ...version, version: "0.3.1" })),
   };
-  return { ...file, payload: { ...file.payload, listings: [...file.payload.listings, openrh] } };
+  const first = file.payload.listings.find((item) => item.kind === "mod" && !item.packOnly);
+  const listings = file.payload.listings.map((item) =>
+    item === first ? { ...item, dependencies: [{ listingId: "openrh", required: false }] } : item,
+  );
+  return { ...file, payload: { ...file.payload, listings: [...listings, openrh] } };
 }
 
 const previewCreatorOptions = previewCreator(previewParams.get("creator"));

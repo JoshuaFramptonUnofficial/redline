@@ -34,6 +34,7 @@ import type {
 import {
   findDependentsOf,
   planPackRequiredDependencies,
+  planRecommendedWith,
   planRequiredDependencies,
 } from "@/catalogue/dependencies";
 import type { InstalledItem } from "@/catalogue/installed-match";
@@ -83,6 +84,7 @@ import {
 } from "@/screens/account";
 import {
   buildEnableChain,
+  buildExtrasChain,
   buildInstallChain,
   buildPackInstallChain,
   chainExtraItems,
@@ -90,14 +92,17 @@ import {
   describeClash,
   describeExceptionFolders,
   describeKeptFiles,
+  extrasAsked,
   keptFilesOf,
   linkedItemsById,
+  loadExtrasAsked,
   loadRememberedNames,
   mergeInstalledItems,
-  saveRememberedNames,
-  updateRememberedNames,
   planHasWork,
   presenceFrom,
+  saveExtrasAsked,
+  saveRememberedNames,
+  updateRememberedNames,
   type InstallChain,
 } from "@/screens/install-flow";
 import {
@@ -204,7 +209,12 @@ interface ListPromptState {
   items: string[];
   confirmLabel: string;
   onProceed: () => void;
+  /** A second way to go on, such as installing without what is only recommended. */
+  other?: { label: string; onProceed: () => void };
 }
+
+/** The id of the notice that a mod runs better with OpenRH; the listing's id follows. */
+const EXTRAS_NOTICE = "better-with-openrh:";
 
 /** Why these can't be installed by this Redline (the catalogue's `needsRedline`). */
 function newerRedlineReason(listings: readonly CatalogueListing[]): string {
@@ -394,6 +404,7 @@ export default function App() {
     () => new Set<string>(),
   );
   const [listPrompt, setListPrompt] = useState<ListPromptState | null>(null);
+  const [askedExtras, setAskedExtras] = useState(loadExtrasAsked);
   const [extrasPrompt, setExtrasPrompt] = useState<ExtrasPromptState | null>(null);
   const [lowSpacePrompt, setLowSpacePrompt] = useState<LowSpacePromptState | null>(null);
 
@@ -2501,6 +2512,31 @@ export default function App() {
     ],
   );
 
+  const markExtrasAsked = useCallback((id: string) => {
+    setAskedExtras((prev) => {
+      const next = extrasAsked(prev, id);
+      if (next !== prev) saveExtrasAsked(next);
+      return next;
+    });
+  }, []);
+
+  // What a mod's creator recommends with it, when that is OpenRH or needs it. OpenRH is for Windows.
+  const planOpenRhExtras = useCallback(
+    (id: string) => {
+      if (isLinux) return null;
+      const extras = planRecommendedWith(
+        id,
+        OPENRH_LISTING_ID,
+        allListings,
+        presenceFrom(installedById),
+      );
+      return extras?.toInstall.some((item) => needsNewerRedline(item, launcherVersion))
+        ? null
+        : extras;
+    },
+    [allListings, installedById, isLinux, launcherVersion],
+  );
+
   const handleRequestInstall = useCallback(
     (modId: string, version: string | null) => {
       const isAlreadyInstalled = installedById.has(modId);
@@ -2540,6 +2576,39 @@ export default function App() {
           }));
           return;
         }
+        const needs = [
+          ...plan.toInstall.map((item) => `${item.title} (install and turn on)`),
+          ...plan.toEnable.map((item) => `${item.title} (turn on)`),
+        ];
+        // It works alone but does more with OpenRH: asked at every install, once at an update.
+        const extras = planOpenRhExtras(modId);
+        if (extras && (!isAlreadyInstalled || !askedExtras.has(modId))) {
+          const start = (withExtras: boolean) => {
+            markExtrasAsked(modId);
+            queueOrStartTarget(
+              withExtras || listing.kind !== "mod" || planHasWork(plan)
+                ? {
+                    kind: "chain",
+                    chain: buildInstallChain(listing, version, plan, withExtras ? extras : null),
+                  }
+                : { kind: "mod", modId, version },
+              isAlreadyInstalled,
+            );
+          };
+          setListPrompt({
+            title: "Runs better with OpenRH",
+            intro: `${listing.title} works on its own, but some of its features need OpenRH. Redline can add it now:`,
+            items: [
+              ...needs,
+              ...extras.toInstall.map((item) => `${item.title} (install and turn on)`),
+              ...extras.toEnable.map((item) => `${item.title} (turn on)`),
+            ].filter((item, index, all) => all.indexOf(item) === index),
+            confirmLabel: isAlreadyInstalled ? "Update and add OpenRH" : "Install with OpenRH",
+            onProceed: () => start(true),
+            other: { label: "Without OpenRH", onProceed: () => start(false) },
+          });
+          return;
+        }
         // A tool, an overlay, or anything with unmet requirements goes through a chain.
         if (listing.kind !== "mod" || planHasWork(plan)) {
           const chain = buildInstallChain(listing, version, plan);
@@ -2548,10 +2617,7 @@ export default function App() {
             setListPrompt({
               title: "Install what this needs?",
               intro: `${listing.title} needs:`,
-              items: [
-                ...plan.toInstall.map((item) => `${item.title} (install and turn on)`),
-                ...plan.toEnable.map((item) => `${item.title} (turn on)`),
-              ],
+              items: needs,
               confirmLabel: "Install and turn on",
               onProceed: proceed,
             });
@@ -2563,7 +2629,15 @@ export default function App() {
       }
       queueOrStartTarget({ kind: "mod", modId, version }, isAlreadyInstalled);
     },
-    [allListings, installedById, launcherVersion, queueOrStartTarget],
+    [
+      allListings,
+      askedExtras,
+      installedById,
+      launcherVersion,
+      markExtrasAsked,
+      planOpenRhExtras,
+      queueOrStartTarget,
+    ],
   );
 
   const handleRequestInstallPack = useCallback(
@@ -3144,9 +3218,35 @@ export default function App() {
     [account.deleteReport],
   );
 
-  const handleDismissNotice = useCallback((id: string) => {
-    setDismissedNoticeIds((prev) => new Set(prev).add(id));
-  }, []);
+  const handleDismissNotice = useCallback(
+    (id: string) => {
+      setDismissedNoticeIds((prev) => new Set(prev).add(id));
+      if (id.startsWith(EXTRAS_NOTICE)) markExtrasAsked(id.slice(EXTRAS_NOTICE.length));
+    },
+    [markExtrasAsked],
+  );
+
+  // A mod that updated itself never went through the question at Install, so it is said here, once.
+  const extrasNotice = useMemo(() => {
+    for (const item of installedItems) {
+      if (item.listingId === null || !item.enabled || askedExtras.has(item.listingId)) continue;
+      if (installingMap[item.listingId]) continue;
+      const listing = allListings.find((entry) => entry.id === item.listingId);
+      if (!listing || listing.kind !== "mod") continue;
+      if (resolveInstalledUpdate(item, listing, readyGameBuild, allListings).updateWaiting) continue;
+      const extras = planOpenRhExtras(listing.id);
+      if (extras) return { listing, extras };
+    }
+    return null;
+  }, [allListings, askedExtras, installedItems, installingMap, planOpenRhExtras, readyGameBuild]);
+
+  const handleAddExtras = useCallback(() => {
+    if (!extrasNotice) return;
+    const { listing, extras } = extrasNotice;
+    markExtrasAsked(listing.id);
+    setOpenListingId(listing.id);
+    queueOrStartTarget({ kind: "chain", chain: buildExtrasChain(listing, extras) }, false);
+  }, [extrasNotice, markExtrasAsked, queueOrStartTarget]);
 
   // "Check files" on an overlay's page: says that all is there, or offers to bring back what an
   // antivirus program took. Files the player changed are left alone.
@@ -3386,9 +3486,20 @@ export default function App() {
         dismissible: true,
       });
     }
+    if (extrasNotice) {
+      list.push({
+        id: `${EXTRAS_NOTICE}${extrasNotice.listing.id}`,
+        level: "info",
+        message: `${extrasNotice.listing.title} runs better with OpenRH.`,
+        dismissible: true,
+        action: { label: "Add OpenRH", onClick: handleAddExtras },
+      });
+    }
     return activeNotices(list, dismissedNoticeIds);
   }, [
     loadedCatalogue,
+    extrasNotice,
+    handleAddExtras,
     cacheStatus,
     launcherUpdate,
     settings.skippedUpdateVersion,
@@ -4271,6 +4382,18 @@ export default function App() {
           action?.();
         }}
         onCancel={() => setListPrompt(null)}
+        secondaryAction={
+          listPrompt?.other
+            ? {
+                label: listPrompt.other.label,
+                onClick: () => {
+                  const action = listPrompt.other?.onProceed;
+                  setListPrompt(null);
+                  action?.();
+                },
+              }
+            : undefined
+        }
         extra={
           listPrompt && listPrompt.items.length > 0 ? (
             <ul className="flex flex-col gap-1 rounded-lg border border-line bg-raised p-3 text-body text-text">
