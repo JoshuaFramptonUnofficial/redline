@@ -2,6 +2,7 @@
 //! UAC-elevated folder exclusion helper (`Add-MpPreference`, FIRST-BUILD-SPEC F14).
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
@@ -14,6 +15,31 @@ pub const DEFENDER_EXE_PATH: &str = r"C:\Program Files\Windows Defender\MpCmdRun
 /// Error returned when Windows Defender detects a threat (exit code 2).
 pub const DEFENDER_THREAT_MESSAGE: &str =
     "Windows Defender flagged this file. It hasn't been installed.";
+
+/// Defender's live protection took the file or refused access to it.
+pub const DEFENDER_BLOCKED_MESSAGE: &str =
+    "Windows Defender blocked this file. It hasn't been installed.";
+
+/// The same for a Tool or overlay, which can be installed with an exception.
+pub const DEFENDER_BLOCKED_ADDON_MESSAGE: &str = "Windows Defender blocked this file. It hasn't been installed. If you trust it, install it again and choose \"Add exception\".";
+
+/// `ERROR_VIRUS_INFECTED` and `ERROR_VIRUS_DELETED`.
+const ANTIVIRUS_OS_ERRORS: [i32; 2] = [225, 226];
+
+pub fn is_antivirus_os_error(code: i32) -> bool {
+    ANTIVIRUS_OS_ERRORS.contains(&code)
+}
+
+/// `blocked` when `reason` holds one of Windows's antivirus errors (Rust ends an I/O error's text
+/// with "(os error N)"). What Redline put back after a failed overlay update is still told.
+pub fn blocked_sentence(reason: &str, blocked: &str) -> Option<String> {
+    let rest = ANTIVIRUS_OS_ERRORS
+        .iter()
+        .find_map(|code| reason.split_once(&format!("(os error {code})")))?
+        .1;
+    let put_back = rest.starts_with(" The version you had");
+    Some(format!("{blocked}{}", if put_back { rest } else { "" }))
+}
 
 /// Non-blocking notice when Defender cannot run and the file installs without a shield.
 pub const DEFENDER_UNAVAILABLE_NOTICE: &str =
@@ -125,15 +151,45 @@ pub enum DefenderAction {
     AddException,
 }
 
-/// Which folder an "Add exception" request is about. The interface names only the
-/// kind (and a catalogue id for a Tool); Rust derives the path itself (F13).
+/// What an "Add exception" request is about. The interface names only the kind and a catalogue
+/// id; Rust derives the folders itself (F13).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DefenderExceptionTarget {
     /// `%LOCALAPPDATA%\Redline\Tools\<id>`.
     Tool { id: String },
-    /// The saved `<GameFolder>`.
-    Overlay,
+    /// The saved `<GameFolder>` and `%LOCALAPPDATA%\Redline\Overlays\<id>`.
+    Overlay { id: String },
+}
+
+/// The folders an exception for `targets` covers, each once: only where the files are downloaded,
+/// unpacked, kept and used.
+pub fn exclusion_folders(
+    targets: &[DefenderExceptionTarget],
+    tools_root: &Path,
+    overlays_root: &Path,
+    game_folder: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for target in targets {
+        let wanted = match target {
+            DefenderExceptionTarget::Tool { id } => {
+                vec![super::tools::tool_dir_for(tools_root, id)?]
+            }
+            DefenderExceptionTarget::Overlay { id } => vec![
+                game_folder
+                    .ok_or_else(|| "Set up your game folder first.".to_string())?
+                    .to_path_buf(),
+                super::overlays::overlay_dir_for(overlays_root, id)?,
+            ],
+        };
+        for folder in wanted {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    Ok(folders)
 }
 
 /// Outcome of requesting an elevated Windows Defender exclusion via UAC (F14).
@@ -150,8 +206,8 @@ pub enum DefenderExclusionResult {
     Cancelled,
     Failed {
         reason: String,
-        /// The folder, for the by-hand steps the interface shows. Only ever shown, never taken.
-        folder: String,
+        /// The folders, for the by-hand steps the interface shows. Only ever shown, never taken.
+        folders: Vec<String>,
     },
 }
 
@@ -182,12 +238,8 @@ fn exclusion_failure_reason(exit_code: u32) -> String {
     }
 }
 
-/// Validates `target_dir` and returns the UTF-16LE Base64-encoded PowerShell
-/// `-EncodedCommand` payload for `Add-MpPreference -ExclusionPath`.
-///
-/// Using a single-quoted PowerShell literal (`'` doubled to `''`) inside
-/// `-EncodedCommand` eliminates shell metacharacter and quoting injection.
-pub fn encode_add_exclusion_command(target_dir: &Path) -> Result<String, String> {
+/// Validates one folder and returns it as a single-quoted PowerShell literal (`'` doubled).
+fn quoted_folder(target_dir: &Path) -> Result<String, String> {
     let raw = target_dir
         .to_str()
         .ok_or_else(|| "Exclusion folder path is not valid UTF-8.".to_string())?;
@@ -201,12 +253,27 @@ pub fn encode_add_exclusion_command(target_dir: &Path) -> Result<String, String>
     if trimmed.chars().any(char::is_control) {
         return Err("Exclusion folder path contains invalid control characters.".to_string());
     }
+    Ok(format!("'{}'", trimmed.replace('\'', "''")))
+}
 
-    let escaped = trimmed.replace('\'', "''");
-    // It looks afterwards whether Windows kept the exclusion; when it can't look, it was added.
+/// Validates `target_dirs` and returns the UTF-16LE Base64-encoded PowerShell
+/// `-EncodedCommand` payload for `Add-MpPreference -ExclusionPath`.
+///
+/// Using single-quoted PowerShell literals inside `-EncodedCommand` eliminates shell
+/// metacharacter and quoting injection.
+pub fn encode_add_exclusion_command(target_dirs: &[PathBuf]) -> Result<String, String> {
+    if target_dirs.is_empty() {
+        return Err("No folder to exclude.".to_string());
+    }
+    let quoted = target_dirs
+        .iter()
+        .map(|dir| quoted_folder(dir))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    // It looks afterwards whether Windows kept the exclusions; when it can't look, they were added.
     let script = format!(
-        "$path = '{escaped}'
-try {{ Add-MpPreference -ExclusionPath $path -ErrorAction Stop }}
+        "$paths = @({quoted})
+try {{ Add-MpPreference -ExclusionPath $paths -ErrorAction Stop }}
 catch {{
   $id = [string]$_.FullyQualifiedErrorId
   if ($id -like 'CommandNotFoundException*' -or $id -like 'CouldNotAutoLoadModule*') {{ exit {EXIT_NO_DEFENDER} }}
@@ -215,7 +282,8 @@ catch {{
   exit 10
 }}
 try {{ $kept = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) }} catch {{ exit 0 }}
-if (@($kept | Where-Object {{ $_ -and $_.TrimEnd('\\') -eq $path.TrimEnd('\\') }}).Count -eq 0) {{ exit {EXIT_NOT_KEPT} }}
+$kept = @($kept | Where-Object {{ $_ }} | ForEach-Object {{ $_.TrimEnd('\\') }})
+foreach ($path in $paths) {{ if ($kept -notcontains $path.TrimEnd('\\')) {{ exit {EXIT_NOT_KEPT} }} }}
 exit 0"
     );
     let mut utf16le = Vec::with_capacity(script.len() * 2);
@@ -226,16 +294,19 @@ exit 0"
 }
 
 /// Launches elevated PowerShell via Windows UAC (`ShellExecuteExW` with verb
-/// `"runas"`) to add `target_dir` to Windows Defender's exclusion list.
+/// `"runas"`) to add `target_dirs` to Windows Defender's exclusion list, with one prompt.
 ///
 /// Never silently bypasses Defender: if the player cancels UAC (`ERROR_CANCELLED`),
 /// returns [`DefenderExclusionResult::Cancelled`].
-pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
+pub fn add_defender_exclusion(target_dirs: &[PathBuf]) -> DefenderExclusionResult {
     let failed = |reason: String| DefenderExclusionResult::Failed {
         reason,
-        folder: target_dir.display().to_string(),
+        folders: target_dirs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect(),
     };
-    let encoded = match encode_add_exclusion_command(target_dir) {
+    let encoded = match encode_add_exclusion_command(target_dirs) {
         Ok(encoded) => encoded,
         Err(reason) => return failed(reason),
     };
@@ -327,7 +398,6 @@ pub fn add_defender_exclusion(target_dir: &Path) -> DefenderExclusionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn decode_utf16le_base64(encoded: &str) -> String {
         let bytes = BASE64_STANDARD.decode(encoded).expect("valid base64");
@@ -348,22 +418,25 @@ mod tests {
         } else {
             PathBuf::from("/tmp/O'Connor/Redline/Tools/my.tool")
         };
-        let encoded = encode_add_exclusion_command(&path).expect("encode valid path");
+        let encoded = encode_add_exclusion_command(&[path, std::env::temp_dir()])
+            .expect("encode valid paths");
         let decoded = decode_utf16le_base64(&encoded);
-        assert!(decoded.starts_with("$path = '"));
-        assert!(decoded.contains("Add-MpPreference -ExclusionPath $path -ErrorAction Stop"));
+        assert!(decoded.starts_with("$paths = @('"));
+        assert!(decoded.contains("Add-MpPreference -ExclusionPath $paths -ErrorAction Stop"));
         assert!(decoded.contains("O''Connor"));
+        assert!(decoded.contains("', '"));
+        assert!(encode_add_exclusion_command(&[]).is_err());
     }
 
     #[test]
     fn encode_add_exclusion_command_rejects_relative_and_control_char_paths() {
-        assert!(encode_add_exclusion_command(Path::new("relative/folder")).is_err());
+        assert!(encode_add_exclusion_command(&["relative/folder".into()]).is_err());
         let bad = if cfg!(windows) {
             PathBuf::from("C:\\Games\\Bad\nPath")
         } else {
             PathBuf::from("/tmp/Bad\nPath")
         };
-        assert!(encode_add_exclusion_command(&bad).is_err());
+        assert!(encode_add_exclusion_command(&[std::env::temp_dir(), bad]).is_err());
     }
 
     #[test]
@@ -377,12 +450,12 @@ mod tests {
 
         let val = serde_json::to_value(DefenderExclusionResult::Failed {
             reason: "nope".to_string(),
-            folder: "C:\\Games".to_string(),
+            folders: vec!["C:\\Games".to_string()],
         })
         .expect("serialize exclusion");
         assert_eq!(val["outcome"], "failed");
         assert_eq!(val["reason"], "nope");
-        assert_eq!(val["folder"], "C:\\Games");
+        assert_eq!(val["folders"][0], "C:\\Games");
         assert!(exclusion_failure_reason(EXIT_DEFENDER_OFF).contains("another antivirus"));
         assert!(exclusion_failure_reason(10).contains("code 10"));
 
@@ -424,12 +497,77 @@ mod tests {
             }
         );
         let overlay: DefenderExceptionTarget =
-            serde_json::from_str(r#"{"kind":"overlay"}"#).expect("overlay target");
-        assert_eq!(overlay, DefenderExceptionTarget::Overlay);
+            serde_json::from_str(r#"{"kind":"overlay","id":"crow.reshade"}"#)
+                .expect("overlay target");
+        assert_eq!(
+            overlay,
+            DefenderExceptionTarget::Overlay {
+                id: "crow.reshade".to_string()
+            }
+        );
         // A path is never accepted from the interface.
         assert!(
             serde_json::from_str::<DefenderExceptionTarget>(r#"{"kind":"path","path":"C:/x"}"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn exclusion_folders_are_only_the_ones_the_files_go_through_and_each_once() {
+        let tools = Path::new("/data/Tools");
+        let overlays = Path::new("/data/Overlays");
+        let game = Path::new("/games/Red Horizon");
+        let tool = |id: &str| DefenderExceptionTarget::Tool { id: id.to_string() };
+        let overlay = |id: &str| DefenderExceptionTarget::Overlay { id: id.to_string() };
+
+        assert_eq!(
+            exclusion_folders(&[tool("crow.helper")], tools, overlays, None),
+            Ok(vec![tools.join("crow.helper")])
+        );
+        assert_eq!(
+            exclusion_folders(
+                &[
+                    overlay("crow.reshade"),
+                    overlay("crow.view"),
+                    tool("crow.helper")
+                ],
+                tools,
+                overlays,
+                Some(game)
+            ),
+            Ok(vec![
+                game.to_path_buf(),
+                overlays.join("crow.reshade"),
+                overlays.join("crow.view"),
+                tools.join("crow.helper"),
+            ])
+        );
+        // No game folder, or an id that would widen the exception, is refused.
+        assert!(exclusion_folders(&[overlay("crow.reshade")], tools, overlays, None).is_err());
+        for id in ["", ".", "..", "../x", "a/b", "_kept"] {
+            assert!(exclusion_folders(&[overlay(id)], tools, overlays, Some(game)).is_err());
+        }
+        assert!(exclusion_folders(&[tool("..")], tools, overlays, None).is_err());
+    }
+
+    #[test]
+    fn antivirus_errors_become_the_blocked_sentence_and_keep_what_was_put_back() {
+        let error = std::io::Error::from_raw_os_error(225);
+        assert_eq!(
+            blocked_sentence(&format!("Could not write file: {error}"), "Blocked."),
+            Some("Blocked.".to_string())
+        );
+        assert_eq!(
+            blocked_sentence(
+                &format!("Could not copy: {error} The version you had is switched on again."),
+                "Blocked."
+            ),
+            Some("Blocked. The version you had is switched on again.".to_string())
+        );
+        let other = std::io::Error::from_raw_os_error(5);
+        assert_eq!(
+            blocked_sentence(&format!("Could not write: {other}"), "Blocked."),
+            None
         );
     }
 }

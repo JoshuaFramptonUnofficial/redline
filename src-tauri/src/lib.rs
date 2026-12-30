@@ -1415,10 +1415,10 @@ fn all_partial_download_dirs() -> Vec<PathBuf> {
         dirs.push(mods::installer::partial_downloads_dir(&data_dir));
     }
     if let Ok(tools_root) = mods::tools::resolve_tools_root_dir() {
-        dirs.push(tools_root.join(".downloads"));
+        dirs.extend(mods::installer::addon_download_dirs(&tools_root));
     }
     if let Ok(overlays_root) = mods::overlays::resolve_overlays_root_dir() {
-        dirs.push(overlays_root.join(".downloads"));
+        dirs.extend(mods::installer::addon_download_dirs(&overlays_root));
     }
     dirs
 }
@@ -3189,38 +3189,39 @@ async fn adopt_detected_overlay(
     Ok(res)
 }
 
-/// Asks Windows (UAC) to add a Defender exclusion for a Tool's folder or the game folder
-/// (F14). The interface names only the kind and a tool id; Rust derives the path. A declined
-/// prompt is `uacCancelled`, never success.
+/// Asks Windows (UAC, once) to add a Defender exclusion for the folders of every Tool and
+/// overlay in `targets` (F14). The interface names only the kind and an id; Rust derives the
+/// folders. A declined prompt is `uacCancelled`, never success.
 #[tauri::command]
 async fn add_defender_exception(
-    target: mods::defender::DefenderExceptionTarget,
+    targets: Vec<mods::defender::DefenderExceptionTarget>,
     app: tauri::AppHandle,
     mods_runtime: tauri::State<'_, mods::ModsRuntime>,
 ) -> Result<mods::defender::DefenderExclusionResult, String> {
     let dir = state_dir(&app)?;
-    let (folder, kind) = match target {
-        mods::defender::DefenderExceptionTarget::Tool { id } => {
-            if !catalogue::is_valid_mod_id(&id) {
-                return Err("Invalid tool id.".to_string());
-            }
-            let tools_root = mods::tools::resolve_tools_root_dir()?;
-            (mods::tools::tool_dir_for(&tools_root, &id)?, "tool")
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let game_folder = state::load_state(&dir).game_folder.map(PathBuf::from);
+    let folders = mods::defender::exclusion_folders(
+        &targets,
+        &tools_root,
+        &overlays_root,
+        game_folder.as_deref(),
+    )?;
+    for folder in &folders {
+        if Some(folder) == game_folder.as_ref() {
+            let _ = game::inspect_game_folder(folder)?;
+        } else {
+            // It must exist to be picked by hand, should Windows not add it.
+            mods::scanner::ensure_not_reparse_point(folder)?;
+            std::fs::create_dir_all(folder)
+                .map_err(|error| format!("Could not create the install folder: {error}"))?;
         }
-        mods::defender::DefenderExceptionTarget::Overlay => {
-            let saved = state::load_state(&dir);
-            let folder = saved
-                .game_folder
-                .as_deref()
-                .ok_or_else(|| "Set up your game folder first.".to_string())?;
-            let folder = PathBuf::from(folder);
-            let _ = game::inspect_game_folder(&folder)?;
-            (folder, "overlay")
-        }
-    };
+    }
 
+    let folder_count = folders.len().to_string();
     let excluder = mods_runtime.defender_excluder();
-    let outcome = tokio::task::spawn_blocking(move || excluder(&folder))
+    let outcome = tokio::task::spawn_blocking(move || excluder(&folders))
         .await
         .map_err(|error| format!("Could not ask Windows for permission: {error}"))?;
     let outcome_name = match &outcome {
@@ -3231,7 +3232,7 @@ async fn add_defender_exception(
     logging::log_event(
         &dir,
         "defender_exception",
-        &[("target", kind), ("outcome", outcome_name)],
+        &[("folders", &folder_count), ("outcome", outcome_name)],
     );
     Ok(outcome)
 }

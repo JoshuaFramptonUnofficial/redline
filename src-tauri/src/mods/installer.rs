@@ -24,6 +24,7 @@ use crate::catalogue::Listing;
 use crate::catalogue::ListingKind;
 use crate::catalogue::Version;
 use crate::catalogue::is_valid_mod_id;
+use crate::logging;
 use crate::state;
 use crate::state::ScannedModRecord;
 
@@ -36,9 +37,11 @@ use super::cache::check_free_space_for_download;
 use super::cache::clean_package_cache;
 use super::cache::is_lower_sha256_hex;
 use super::cache::sha256_file_lower;
+use super::defender;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
 use super::defender::DefenderAction;
+use super::defender::DefenderExceptionTarget;
 use super::defender::DefenderExclusionResult;
 use super::defender::DefenderOutcome;
 use super::hashing;
@@ -55,6 +58,7 @@ use super::scanner::mods_dir_for;
 use super::scanner::profile_path_for;
 use super::scanner::read_manifest_from_archive;
 use super::scanner::scan_mods_dir;
+use super::tools::EmptyDirGuard;
 use super::tools::install_tool_from_verified_zip;
 
 /// Hard upper limit on any single `.wotwmod` download (5 GiB). The download is streamed to
@@ -95,6 +99,36 @@ pub const NO_GAME_BUILD_MESSAGE: &str = "Set up your game folder before installi
 /// Shown when the player declines Windows's UAC prompt for "Add exception" (PLAN-11 Q2).
 pub const UAC_CANCELLED_MESSAGE: &str =
     "Administrator permission was cancelled — no exception was added.";
+
+pub const MOD_CONNECTION_MESSAGE: &str =
+    "Could not download this mod right now. Check your connection and try again.";
+pub const FILE_CONNECTION_MESSAGE: &str =
+    "Could not download this file right now. Check your connection and try again.";
+pub const FILE_MISSING_MESSAGE: &str =
+    "This version's file is missing on the server. Pick an older version for now.";
+pub const DISK_FULL_MESSAGE: &str =
+    "Your disk is full, so the download stopped. Free up some space and try again.";
+pub const DISK_ERROR_MESSAGE: &str = "Redline couldn't save this download on your disk. Check the disk and its folder permissions, then try again.";
+
+/// A server that sends nothing for this long counts as a dropped connection.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait before each new try after a dropped connection.
+#[cfg(not(test))]
+fn retry_waits() -> [Duration; 3] {
+    [2, 5, 10].map(Duration::from_secs)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RETRY_WAIT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::from_millis(5)) };
+}
+
+#[cfg(test)]
+fn retry_waits() -> [Duration; 3] {
+    [TEST_RETRY_WAIT.get(); 3]
+}
 
 const MAX_REDIRECTS: usize = 5;
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(120);
@@ -153,8 +187,9 @@ pub struct OverlayInstallExtras {
 /// Type alias for an injectable Defender scanner function.
 pub type DefenderScannerFn = Arc<dyn Fn(&Path) -> DefenderOutcome + Send + Sync>;
 
-/// Type alias for an injectable elevated Defender exclusion helper.
-pub type DefenderExcluderFn = Arc<dyn Fn(&Path) -> DefenderExclusionResult + Send + Sync>;
+/// Type alias for an injectable elevated Defender exclusion helper. It gets every folder of one
+/// request, so Windows asks for administrator permission once.
+pub type DefenderExcluderFn = Arc<dyn Fn(&[PathBuf]) -> DefenderExclusionResult + Send + Sync>;
 
 /// Maximum size of a `.part.json` sidecar file (8 KiB).
 const MAX_SIDECAR_BYTES: u64 = 8 * 1024;
@@ -164,6 +199,60 @@ const PART_HASH_PREFIX_LEN: usize = 16;
 /// Lives on the same volume as `<data_dir>\Mods` so final installs remain atomic renames.
 pub fn partial_downloads_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("WotWMods").join("Downloads")
+}
+
+/// Name of the folder for resumable downloads inside a Tool's or an overlay's own folder.
+const ADDON_DOWNLOADS_DIR: &str = ".downloads";
+
+/// Returns `<root>\<id>\.downloads`: a Tool or overlay downloads inside its own folder, which is
+/// the folder "Add exception" covers, so the exception holds from the first byte.
+pub fn addon_downloads_dir(root: &Path, id: &str) -> PathBuf {
+    root.join(id).join(ADDON_DOWNLOADS_DIR)
+}
+
+/// Every folder under a Tools or Overlays root that may hold a resumable download, with the
+/// shared one that versions before 0.4.0 used.
+pub fn addon_download_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join(ADDON_DOWNLOADS_DIR)];
+    if is_reparse_point(root) {
+        return dirs;
+    }
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str()
+            && is_valid_mod_id(id)
+            && !is_reparse_point(&entry.path())
+        {
+            let dir = addon_downloads_dir(root, id);
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Moves a paused download of `id` out of the shared folder that older versions used.
+fn move_old_partials(root: &Path, id: &str) {
+    let old_dir = root.join(ADDON_DOWNLOADS_DIR);
+    if is_reparse_point(&old_dir) {
+        return;
+    }
+    let new_dir = addon_downloads_dir(root, id);
+    for entry in fs::read_dir(&old_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let target = new_dir.join(&name);
+        if name
+            .to_str()
+            .is_some_and(|name| matches_part_filename_for_mod(name, id).is_some())
+            && !is_reparse_point(&entry.path())
+            && !target.exists()
+        {
+            let _ = fs::rename(entry.path(), target);
+        }
+    }
+    let _ = remove_part_files_for_mod(&old_dir, id, None);
+    let _ = fs::remove_dir(&old_dir);
 }
 
 /// Sidecar JSON stored beside a resumable `.part` file (`<id>-<sha16>.part.json`).
@@ -672,14 +761,124 @@ fn build_http_client(
     reqwest::Client::builder()
         .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(READ_TIMEOUT)
         .user_agent("Redline/0.1")
         .build()
         .map_err(|error| format!("Could not start the downloader: {error}"))
 }
 
+/// Why a download attempt broke off, which decides the player's sentence and what happens next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    /// Dropped connection or a 5xx answer: worth another try at the same address.
+    Connection,
+    /// The server or the address said no: another try would get the same answer.
+    Refused,
+    /// 404 or 410: the file is not on the server.
+    FileMissing,
+    /// Windows stopped the file as a virus or unwanted software.
+    Blocked,
+    DiskFull,
+    Disk,
+}
+
+impl TransportKind {
+    fn from_status(status: reqwest::StatusCode) -> Self {
+        match status.as_u16() {
+            404 | 410 => Self::FileMissing,
+            500..=599 => Self::Connection,
+            _ => Self::Refused,
+        }
+    }
+
+    fn from_io(error: &std::io::Error) -> Self {
+        if error
+            .raw_os_error()
+            .is_some_and(defender::is_antivirus_os_error)
+        {
+            Self::Blocked
+        } else if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            Self::DiskFull
+        } else {
+            Self::Disk
+        }
+    }
+
+    /// The other address, or a later try, may still work, and the bytes so far are good.
+    fn is_network(self) -> bool {
+        matches!(self, Self::Connection | Self::Refused)
+    }
+
+    fn is_local(self) -> bool {
+        matches!(self, Self::Blocked | Self::DiskFull | Self::Disk)
+    }
+
+    fn message(self, messages: DownloadMessages) -> &'static str {
+        match self {
+            Self::Connection | Self::Refused => messages.connection,
+            Self::FileMissing => FILE_MISSING_MESSAGE,
+            Self::Blocked => messages.blocked,
+            Self::DiskFull => DISK_FULL_MESSAGE,
+            Self::Disk => DISK_ERROR_MESSAGE,
+        }
+    }
+}
+
+/// The sentences that differ between a mod and a Tool or overlay.
+#[derive(Clone, Copy)]
+struct DownloadMessages {
+    connection: &'static str,
+    blocked: &'static str,
+}
+
+impl DownloadMessages {
+    const MOD: Self = Self {
+        connection: MOD_CONNECTION_MESSAGE,
+        blocked: defender::DEFENDER_BLOCKED_MESSAGE,
+    };
+
+    /// `exception_added`: the player chose "Add exception" just now, so it is not offered again.
+    fn addon(exception_added: bool) -> Self {
+        Self {
+            connection: FILE_CONNECTION_MESSAGE,
+            blocked: if exception_added {
+                defender::DEFENDER_BLOCKED_MESSAGE
+            } else {
+                defender::DEFENDER_BLOCKED_ADDON_MESSAGE
+            },
+        }
+    }
+}
+
+/// The downloaded file was there a moment ago: on Windows that is Defender's doing.
+fn part_was_taken(part_path: &Path) -> bool {
+    cfg!(windows) && !part_path.exists()
+}
+
+/// Logs a failed step in full and returns the player's sentence: `blocked` when antivirus stopped
+/// the file, else `otherwise`.
+fn file_step_failed(
+    state_dir: &Path,
+    listing_id: &str,
+    part_path: &Path,
+    detail: &str,
+    blocked: &str,
+    otherwise: &str,
+) -> InstallPipelineOutcome {
+    logging::log_error(state_dir, "download_file", &[("id", listing_id)], detail);
+    InstallPipelineOutcome::Failed(match defender::blocked_sentence(detail, blocked) {
+        Some(sentence) => sentence,
+        None if part_was_taken(part_path) => blocked.to_string(),
+        None => otherwise.to_string(),
+    })
+}
+
 enum DownloadAttemptError {
-    /// Connection, HTTP status, or stream failure eligible for fallback URL retry.
-    Transport(#[allow(dead_code)] String),
+    /// Connection, HTTP status, disk or antivirus failure. `detail` is for the log only.
+    Transport { kind: TransportKind, detail: String },
     /// Hard check failure (e.g. exceeded size limit) that should report directly.
     SizeMismatch,
     /// Player paused the download before completion; `.part` + sidecar remain on disk.
@@ -690,6 +889,35 @@ enum DownloadAttemptError {
     },
     /// Player cancelled the download before completion; `.part` + sidecar deleted.
     Cancelled,
+}
+
+impl DownloadAttemptError {
+    fn transport(kind: TransportKind, detail: impl Into<String>) -> Self {
+        Self::Transport {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    fn disk(step: &str, error: &std::io::Error) -> Self {
+        Self::transport(TransportKind::from_io(error), format!("{step}: {error}"))
+    }
+
+    fn network(step: &str, error: reqwest::Error) -> Self {
+        let kind = if error.is_redirect() {
+            TransportKind::Refused
+        } else {
+            TransportKind::Connection
+        };
+        let error = error.without_url();
+        let mut detail = format!("{step}: {error}");
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            detail.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        Self::transport(kind, detail)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -844,7 +1072,7 @@ where
     }
 
     let client = build_http_client(allow_github_fallback, policy)
-        .map_err(DownloadAttemptError::Transport)?;
+        .map_err(|reason| DownloadAttemptError::transport(TransportKind::Refused, reason))?;
 
     // Up to 2 attempts: attempt 0 may send `Range` if a partial file exists; on `416` or
     // invalid `206 Content-Range`, remove the stale `.part` and retry once from byte 0.
@@ -860,9 +1088,10 @@ where
                 request = request.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
             }
 
-            let resp = request.send().await.map_err(|error| {
-                DownloadAttemptError::Transport(format!("Download failed: {error}"))
-            })?;
+            let resp = request
+                .send()
+                .await
+                .map_err(|error| DownloadAttemptError::network("Download failed", error))?;
 
             if stop_check.is_cancelled() {
                 return Err(DownloadAttemptError::Cancelled);
@@ -879,8 +1108,9 @@ where
                 if attempt == 0 {
                     continue;
                 }
-                return Err(DownloadAttemptError::Transport(
-                    "Download server returned HTTP 416.".to_string(),
+                return Err(DownloadAttemptError::transport(
+                    TransportKind::Refused,
+                    "Download server returned HTTP 416.",
                 ));
             }
 
@@ -922,29 +1152,27 @@ where
                 break;
             }
 
-            return Err(DownloadAttemptError::Transport(format!(
-                "Download server returned HTTP {}.",
-                status.as_u16()
-            )));
+            return Err(DownloadAttemptError::transport(
+                TransportKind::from_status(status),
+                format!("Download server returned HTTP {}.", status.as_u16()),
+            ));
         }
 
         chosen.ok_or_else(|| {
-            DownloadAttemptError::Transport("Download could not start.".to_string())
+            DownloadAttemptError::transport(TransportKind::Refused, "Download could not start.")
         })?
     };
 
-    ensure_not_reparse_point(part_path).map_err(DownloadAttemptError::Transport)?;
+    ensure_not_reparse_point(part_path)
+        .map_err(|reason| DownloadAttemptError::transport(TransportKind::Disk, reason))?;
     let file = if resume_offset > 0 {
         fs::OpenOptions::new()
             .append(true)
             .open(part_path)
-            .map_err(|error| {
-                DownloadAttemptError::Transport(format!("Could not reopen partial file: {error}"))
-            })?
+            .map_err(|error| DownloadAttemptError::disk("Could not reopen partial file", &error))?
     } else {
-        fs::File::create(part_path).map_err(|error| {
-            DownloadAttemptError::Transport(format!("Could not create partial file: {error}"))
-        })?
+        fs::File::create(part_path)
+            .map_err(|error| DownloadAttemptError::disk("Could not create partial file", &error))?
     };
 
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
@@ -1004,7 +1232,7 @@ where
             if downloaded > 0 {
                 let _ = write_part_sidecar(sidecar_path, &make_sidecar(downloaded));
             }
-            DownloadAttemptError::Transport(format!("Download interrupted: {error}"))
+            DownloadAttemptError::network("Download interrupted", error)
         })?;
 
         let Some(chunk) = next_chunk else {
@@ -1023,7 +1251,7 @@ where
         }
 
         writer.write_all(&chunk).map_err(|error| {
-            DownloadAttemptError::Transport(format!("Could not write download to disk: {error}"))
+            DownloadAttemptError::disk("Could not write download to disk", &error)
         })?;
 
         let percent = compute_percent(downloaded, expected_size_bytes);
@@ -1070,15 +1298,15 @@ where
         StopReason::None => {}
     }
 
-    writer.flush().map_err(|error| {
-        DownloadAttemptError::Transport(format!("Could not flush download: {error}"))
-    })?;
-    let inner = writer.into_inner().map_err(|error| {
-        DownloadAttemptError::Transport(format!("Could not finish download: {error}"))
-    })?;
-    inner.sync_all().map_err(|error| {
-        DownloadAttemptError::Transport(format!("Could not sync download: {error}"))
-    })?;
+    writer
+        .flush()
+        .map_err(|error| DownloadAttemptError::disk("Could not flush download", &error))?;
+    let inner = writer
+        .into_inner()
+        .map_err(|error| DownloadAttemptError::disk("Could not finish download", error.error()))?;
+    inner
+        .sync_all()
+        .map_err(|error| DownloadAttemptError::disk("Could not sync download", &error))?;
     drop(inner);
 
     if last_percent != 100 {
@@ -1094,42 +1322,142 @@ where
     Ok(downloaded)
 }
 
-/// Downloads into a deterministic resumable `.part` file (with primary -> fallback retry)
-/// and always verifies the full SHA-256 of the completed file from byte 0.
+/// Waits before the next try, and returns early when the player pauses or cancels.
+async fn wait_or_stop(wait: Duration, stop_check: StopCheck<'_>) {
+    let until = Instant::now() + wait;
+    while stop_check.reason() == StopReason::None {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+    }
+}
+
+/// [`stream_url_to_part`], tried again at the same address after a dropped connection. Each try
+/// goes on from the bytes already in the `.part` file.
+#[allow(clippy::too_many_arguments)]
+async fn stream_with_retries<F>(
+    url: &url::Url,
+    allow_github_fallback: bool,
+    policy: HostPolicy,
+    part_guard: &PartFileGuard,
+    state_dir: &Path,
+    listing_id: &str,
+    version: &Version,
+    expected_sha256_lower: &str,
+    kind: ListingKind,
+    stop_check: StopCheck<'_>,
+    on_progress: &mut F,
+) -> Result<u64, DownloadAttemptError>
+where
+    F: FnMut(InstallProgressEvent),
+{
+    let mut waits = retry_waits().into_iter();
+    loop {
+        // Also answers a pause or cancel that arrived during the wait.
+        let result = stream_url_to_part(
+            url,
+            allow_github_fallback,
+            policy,
+            part_guard.part_path(),
+            part_guard.sidecar_path(),
+            listing_id,
+            &version.version,
+            expected_sha256_lower,
+            version.size_bytes,
+            kind,
+            stop_check,
+            on_progress,
+        )
+        .await;
+        let Err(DownloadAttemptError::Transport { kind, detail }) = &result else {
+            return result;
+        };
+        logging::log_error(
+            state_dir,
+            "download_attempt",
+            &[("id", listing_id), ("version", &version.version)],
+            detail,
+        );
+        if *kind != TransportKind::Connection {
+            return result;
+        }
+        let Some(wait) = waits.next() else {
+            return result;
+        };
+        wait_or_stop(wait, stop_check).await;
+    }
+}
+
+/// Downloads into a deterministic resumable `.part` file (each address with retries, then the
+/// fallback) and always verifies the full SHA-256 of the completed file from byte 0.
 #[allow(clippy::too_many_arguments)]
 async fn download_and_verify_part<F>(
     primary_url: &url::Url,
     fallback_url: Option<&url::Url>,
     host_policy: HostPolicy,
     part_guard: &mut PartFileGuard,
+    state_dir: &Path,
     version: &Version,
     expected_sha256_lower: &str,
     listing_id: &str,
     kind: ListingKind,
     never_install_hashes: &[String],
     stop_check: StopCheck<'_>,
-    transport_err_message: &str,
+    messages: DownloadMessages,
     on_progress: &mut F,
 ) -> Result<(u64, String), InstallPipelineOutcome>
 where
     F: FnMut(InstallProgressEvent),
 {
-    let downloaded_bytes = match stream_url_to_part(
+    let mut result = stream_with_retries(
         primary_url,
         false,
         host_policy,
-        part_guard.part_path(),
-        part_guard.sidecar_path(),
+        part_guard,
+        state_dir,
         listing_id,
-        &version.version,
+        version,
         expected_sha256_lower,
-        version.size_bytes,
         kind,
         stop_check,
         on_progress,
     )
-    .await
+    .await;
+    // The other address can't help when this PC's disk or antivirus is the trouble.
+    if let Err(DownloadAttemptError::Transport {
+        kind: first_kind, ..
+    }) = &result
+        && !first_kind.is_local()
+        && !stop_check.is_cancelled()
+        && let Some(fb_url) = fallback_url
     {
+        let first_kind = *first_kind;
+        result = stream_with_retries(
+            fb_url,
+            true,
+            host_policy,
+            part_guard,
+            state_dir,
+            listing_id,
+            version,
+            expected_sha256_lower,
+            kind,
+            stop_check,
+            on_progress,
+        )
+        .await;
+        // Only "missing" at both addresses means that the file is gone.
+        if first_kind.is_network()
+            && let Err(DownloadAttemptError::Transport { kind, .. }) = &mut result
+            && *kind == TransportKind::FileMissing
+        {
+            *kind = first_kind;
+        }
+    }
+
+    let downloaded_bytes = match result {
         Ok(bytes) => bytes,
         Err(DownloadAttemptError::Cancelled) => return Err(InstallPipelineOutcome::Cancelled),
         Err(DownloadAttemptError::Paused {
@@ -1149,59 +1477,19 @@ where
                 RECORD_MISMATCH_MESSAGE.to_string(),
             ));
         }
-        Err(DownloadAttemptError::Transport(_)) => {
+        Err(DownloadAttemptError::Transport { kind, .. }) => {
             if stop_check.is_cancelled() {
                 return Err(InstallPipelineOutcome::Cancelled);
             }
-            if let Some(fb_url) = fallback_url {
-                match stream_url_to_part(
-                    fb_url,
-                    true,
-                    host_policy,
-                    part_guard.part_path(),
-                    part_guard.sidecar_path(),
-                    listing_id,
-                    &version.version,
-                    expected_sha256_lower,
-                    version.size_bytes,
-                    kind,
-                    stop_check,
-                    on_progress,
-                )
-                .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(DownloadAttemptError::Cancelled) => {
-                        return Err(InstallPipelineOutcome::Cancelled);
-                    }
-                    Err(DownloadAttemptError::Paused {
-                        downloaded_bytes,
-                        total_bytes,
-                        percent,
-                    }) => {
-                        part_guard.keep();
-                        return Err(InstallPipelineOutcome::Paused {
-                            downloaded_bytes,
-                            total_bytes,
-                            percent,
-                        });
-                    }
-                    Err(DownloadAttemptError::SizeMismatch) => {
-                        return Err(InstallPipelineOutcome::Failed(
-                            RECORD_MISMATCH_MESSAGE.to_string(),
-                        ));
-                    }
-                    Err(DownloadAttemptError::Transport(_)) => {
-                        return Err(InstallPipelineOutcome::Failed(
-                            transport_err_message.to_string(),
-                        ));
-                    }
-                }
-            } else {
-                return Err(InstallPipelineOutcome::Failed(
-                    transport_err_message.to_string(),
-                ));
+            // The next press goes on from here, and until then it shows as a paused download.
+            if kind.is_network()
+                && fs::symlink_metadata(part_guard.part_path()).is_ok_and(|meta| meta.len() > 0)
+            {
+                part_guard.keep();
             }
+            return Err(InstallPipelineOutcome::Failed(
+                kind.message(messages).to_string(),
+            ));
         }
     };
 
@@ -1228,7 +1516,17 @@ where
     let actual_sha256 =
         match tokio::task::spawn_blocking(move || sha256_file_lower(&part_path_owned)).await {
             Ok(Ok(hex)) => hex,
-            _ => {
+            Ok(Err(detail)) => {
+                return Err(file_step_failed(
+                    state_dir,
+                    listing_id,
+                    part_guard.part_path(),
+                    &detail,
+                    messages.blocked,
+                    DISK_ERROR_MESSAGE,
+                ));
+            }
+            Err(_) => {
                 return Err(InstallPipelineOutcome::Failed(
                     RECORD_MISMATCH_MESSAGE.to_string(),
                 ));
@@ -1550,13 +1848,14 @@ where
         fallback_url.as_ref(),
         host_policy,
         &mut part_guard,
+        state_dir,
         version,
         &expected_sha256_lower,
         mod_id,
         ListingKind::Mod,
         &saved.never_install_hashes,
         stop_check,
-        "Could not download this mod right now. Check your connection and try again.",
+        DownloadMessages::MOD,
         &mut on_progress,
     )
     .await
@@ -1568,7 +1867,16 @@ where
     // Check 3: inspect mod.json inside archive without extracting (<= 64 KiB).
     let manifest = match read_manifest_from_archive(part_guard.part_path()) {
         Ok(manifest) => manifest,
-        Err(_) => return InstallPipelineOutcome::Failed(LISTING_MISMATCH_MESSAGE.to_string()),
+        Err(detail) => {
+            return file_step_failed(
+                state_dir,
+                mod_id,
+                part_guard.part_path(),
+                &detail,
+                defender::DEFENDER_BLOCKED_MESSAGE,
+                LISTING_MISMATCH_MESSAGE,
+            );
+        }
     };
     if manifest.id != listing.id || !is_valid_mod_id(&manifest.id) {
         return InstallPipelineOutcome::Failed(LISTING_MISMATCH_MESSAGE.to_string());
@@ -1606,6 +1914,10 @@ where
 
     if stop_check.is_cancelled() {
         return InstallPipelineOutcome::Cancelled;
+    }
+
+    if part_was_taken(part_guard.part_path()) {
+        return InstallPipelineOutcome::Failed(defender::DEFENDER_BLOCKED_MESSAGE.to_string());
     }
 
     // Step 5: atomic swap-in (never unzip; keep updated mods on if they were already on).
@@ -1704,7 +2016,15 @@ where
 
     if let Err(error) = fs::rename(part_guard.part_path(), &target_path) {
         restore_moved_aside(&moved_aside);
-        return InstallPipelineOutcome::Failed(format!("Could not install the mod file: {error}"));
+        let detail = format!("Could not install the mod file: {error}");
+        return file_step_failed(
+            state_dir,
+            mod_id,
+            part_guard.part_path(),
+            &detail,
+            defender::DEFENDER_BLOCKED_MESSAGE,
+            &detail,
+        );
     }
     part_guard.disarm_part_only();
 
@@ -2320,6 +2640,44 @@ fn select_version_for_tool_or_overlay<'a>(
     Err("No compatible version is available right now.".to_string())
 }
 
+/// Asks for the exception on `folders`. An `Err` is the outcome of the install that stops here.
+async fn request_exclusion(
+    excluder: &DefenderExcluderFn,
+    folders: Vec<PathBuf>,
+) -> Result<(), InstallPipelineOutcome> {
+    let excluder = Arc::clone(excluder);
+    let (reason, uac_cancelled) =
+        match tokio::task::spawn_blocking(move || excluder(&folders)).await {
+            Ok(DefenderExclusionResult::Added) => return Ok(()),
+            Ok(DefenderExclusionResult::Cancelled) => (UAC_CANCELLED_MESSAGE.to_string(), true),
+            Ok(DefenderExclusionResult::Failed { reason, .. }) => (reason, false),
+            Err(_) => (
+                "Could not start the Windows Defender exclusion step.".to_string(),
+                false,
+            ),
+        };
+    Err(InstallPipelineOutcome::DefenderCancelled {
+        reason,
+        uac_cancelled,
+    })
+}
+
+/// Creates `<root>\<id>\.downloads` and moves an older version's paused download into it.
+fn prepare_addon_downloads(root: &Path, id: &str) -> Result<PathBuf, String> {
+    let downloads = addon_downloads_dir(root, id);
+    let check = || {
+        ensure_not_reparse_point(root)
+            .and_then(|()| ensure_not_reparse_point(&root.join(id)))
+            .and_then(|()| ensure_not_reparse_point(&downloads))
+    };
+    check()?;
+    fs::create_dir_all(&downloads)
+        .map_err(|error| format!("Could not create the download folder: {error}"))?;
+    check()?;
+    move_old_partials(root, id);
+    Ok(downloads)
+}
+
 /// Downloads, verifies, applies the player's Defender choice (Scan anyway or
 /// elevated Add exception), and safely unpacks a standalone Tool into
 /// `%LOCALAPPDATA%\Redline\Tools\<tool_id>\` (F14).
@@ -2394,20 +2752,13 @@ where
         _ => None,
     };
 
-    let partials_dir = tools_root.join(".downloads");
-    if let Err(reason) =
-        ensure_not_reparse_point(tools_root).and_then(|()| ensure_not_reparse_point(&partials_dir))
-    {
-        return InstallPipelineOutcome::Failed(reason);
-    }
-    if let Err(error) = fs::create_dir_all(&partials_dir) {
-        return InstallPipelineOutcome::Failed(format!("Could not create Tools folder: {error}"));
-    }
-    if let Err(reason) =
-        ensure_not_reparse_point(tools_root).and_then(|()| ensure_not_reparse_point(&partials_dir))
-    {
-        return InstallPipelineOutcome::Failed(reason);
-    }
+    let partials_dir = match prepare_addon_downloads(tools_root, tool_id) {
+        Ok(dir) => dir,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    // Dropped after the partial file's guard: a stopped install leaves no empty folders.
+    let _own_dir = EmptyDirGuard::new(tools_root.join(tool_id));
+    let _downloads_dir = EmptyDirGuard::new(partials_dir.clone());
 
     if !ignore_low_space
         && let Some(low) = check_free_space_for_download(tools_root, version.size_bytes)
@@ -2420,35 +2771,23 @@ where
 
     let excluded_defender = match defender_action {
         DefenderAction::AddException => {
-            let target_dir = tools_root.join(tool_id);
-            let shown_folder = target_dir.display().to_string();
-            let excluder = Arc::clone(&defender_excluder);
-            let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
-                Ok(outcome) => outcome,
-                Err(_) => DefenderExclusionResult::Failed {
-                    reason: "Could not start the Windows Defender exclusion step.".to_string(),
-                    folder: shown_folder,
-                },
+            let target = DefenderExceptionTarget::Tool {
+                id: tool_id.to_string(),
             };
-            match res {
-                DefenderExclusionResult::Added => true,
-                DefenderExclusionResult::Cancelled => {
-                    return InstallPipelineOutcome::DefenderCancelled {
-                        reason: UAC_CANCELLED_MESSAGE.to_string(),
-                        uac_cancelled: true,
-                    };
-                }
-                DefenderExclusionResult::Failed { reason, .. } => {
-                    return InstallPipelineOutcome::DefenderCancelled {
-                        reason,
-                        uac_cancelled: false,
-                    };
-                }
+            let folders =
+                match defender::exclusion_folders(&[target], tools_root, Path::new(""), None) {
+                    Ok(folders) => folders,
+                    Err(reason) => return InstallPipelineOutcome::Failed(reason),
+                };
+            if let Err(outcome) = request_exclusion(&defender_excluder, folders).await {
+                return outcome;
             }
+            true
         }
         DefenderAction::ScanAnyway => false,
     };
 
+    let messages = DownloadMessages::addon(excluded_defender);
     let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
     let (part_path, sidecar_path) = match part_paths(&partials_dir, tool_id, &expected_sha256_lower)
     {
@@ -2467,13 +2806,14 @@ where
         fallback_url.as_ref(),
         host_policy,
         &mut part_guard,
+        state_dir,
         version,
         &expected_sha256_lower,
         tool_id,
         ListingKind::Tool,
         &saved.never_install_hashes,
         stop_check,
-        "Could not download this file right now. Check your connection and try again.",
+        messages,
         &mut on_progress,
     )
     .await
@@ -2516,6 +2856,10 @@ where
         return InstallPipelineOutcome::Cancelled;
     }
 
+    if part_was_taken(part_guard.part_path()) {
+        return InstallPipelineOutcome::Failed(messages.blocked.to_string());
+    }
+
     on_progress(InstallProgressEvent {
         mod_id: tool_id.to_string(),
         stage: InstallStage::Installing,
@@ -2552,13 +2896,19 @@ where
             scanned,
             defender_notice,
         },
-        Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
+        Ok(Err(reason)) => match defender::blocked_sentence(&reason, messages.blocked) {
+            Some(sentence) => {
+                logging::log_error(state_dir, "unpack_file", &[("id", tool_id)], &reason);
+                InstallPipelineOutcome::Failed(sentence)
+            }
+            None => InstallPipelineOutcome::Failed(reason),
+        },
         Err(_) => InstallPipelineOutcome::Failed("Could not unpack tool archive.".to_string()),
     }
 }
 
 /// Downloads, verifies, applies the player's Defender choice (Scan anyway or
-/// elevated Add exception on `<GameFolder>`), and unpacks a manifest-tracked
+/// elevated Add exception on `<GameFolder>` and the overlay's own folder), and unpacks a manifest-tracked
 /// game-folder overlay into `%LOCALAPPDATA%\Redline\Overlays\<id>\` (PLAN-11 D6).
 ///
 /// `automatic` is the background update: it never asks (a scan, or no scan when the overlay
@@ -2676,22 +3026,13 @@ where
         _ => None,
     };
 
-    let partials_dir = overlays_root.join(".downloads");
-    if let Err(reason) = ensure_not_reparse_point(overlays_root)
-        .and_then(|()| ensure_not_reparse_point(&partials_dir))
-    {
-        return InstallPipelineOutcome::Failed(reason);
-    }
-    if let Err(error) = fs::create_dir_all(&partials_dir) {
-        return InstallPipelineOutcome::Failed(format!(
-            "Could not create Overlays folder: {error}"
-        ));
-    }
-    if let Err(reason) = ensure_not_reparse_point(overlays_root)
-        .and_then(|()| ensure_not_reparse_point(&partials_dir))
-    {
-        return InstallPipelineOutcome::Failed(reason);
-    }
+    let partials_dir = match prepare_addon_downloads(overlays_root, overlay_id) {
+        Ok(dir) => dir,
+        Err(reason) => return InstallPipelineOutcome::Failed(reason),
+    };
+    // Dropped after the partial file's guard: a stopped install leaves no empty folders.
+    let _own_dir = EmptyDirGuard::new(overlays_root.join(overlay_id));
+    let _downloads_dir = EmptyDirGuard::new(partials_dir.clone());
 
     if !ignore_low_space {
         if let Some(low) = check_free_space_for_download(overlays_root, version.size_bytes) {
@@ -2713,36 +3054,29 @@ where
     } else {
         match defender_action {
             DefenderAction::AddException => {
-                let target_dir = game_folder.to_path_buf();
-                let shown_folder = target_dir.display().to_string();
-                let excluder = Arc::clone(&defender_excluder);
-                let res = match tokio::task::spawn_blocking(move || excluder(&target_dir)).await {
-                    Ok(outcome) => outcome,
-                    Err(_) => DefenderExclusionResult::Failed {
-                        reason: "Could not start the Windows Defender exclusion step.".to_string(),
-                        folder: shown_folder,
-                    },
+                let target = DefenderExceptionTarget::Overlay {
+                    id: overlay_id.to_string(),
                 };
-                match res {
-                    DefenderExclusionResult::Added => true,
-                    DefenderExclusionResult::Cancelled => {
-                        return InstallPipelineOutcome::DefenderCancelled {
-                            reason: UAC_CANCELLED_MESSAGE.to_string(),
-                            uac_cancelled: true,
-                        };
-                    }
-                    DefenderExclusionResult::Failed { reason, .. } => {
-                        return InstallPipelineOutcome::DefenderCancelled {
-                            reason,
-                            uac_cancelled: false,
-                        };
-                    }
+                let folders = match defender::exclusion_folders(
+                    &[target],
+                    Path::new(""),
+                    overlays_root,
+                    Some(game_folder),
+                ) {
+                    Ok(folders) => folders,
+                    Err(reason) => return InstallPipelineOutcome::Failed(reason),
+                };
+                if let Err(outcome) = request_exclusion(&defender_excluder, folders).await {
+                    return outcome;
                 }
+                true
             }
             DefenderAction::ScanAnyway => false,
         }
     };
 
+    // A background update adds no exception, and one from before 0.4.0 left out this folder.
+    let messages = DownloadMessages::addon(excluded_defender && !already_excluded);
     let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
     let (part_path, sidecar_path) =
         match part_paths(&partials_dir, overlay_id, &expected_sha256_lower) {
@@ -2761,13 +3095,14 @@ where
         fallback_url.as_ref(),
         host_policy,
         &mut part_guard,
+        state_dir,
         version,
         &expected_sha256_lower,
         overlay_id,
         ListingKind::Overlay,
         &saved.never_install_hashes,
         stop_check,
-        "Could not download this file right now. Check your connection and try again.",
+        messages,
         &mut on_progress,
     )
     .await
@@ -2812,6 +3147,10 @@ where
     }
     if (was_enabled || enable_after) && is_game_running() {
         return InstallPipelineOutcome::GameRunning;
+    }
+
+    if part_was_taken(part_guard.part_path()) {
+        return InstallPipelineOutcome::Failed(messages.blocked.to_string());
     }
 
     on_progress(InstallProgressEvent {
@@ -2862,7 +3201,13 @@ where
                 defender_notice,
             }
         }
-        Ok(Err(reason)) => InstallPipelineOutcome::Failed(reason),
+        Ok(Err(reason)) => match defender::blocked_sentence(&reason, messages.blocked) {
+            Some(sentence) => {
+                logging::log_error(state_dir, "unpack_file", &[("id", overlay_id)], &reason);
+                InstallPipelineOutcome::Failed(sentence)
+            }
+            None => InstallPipelineOutcome::Failed(reason),
+        },
         Err(_) => InstallPipelineOutcome::Failed("Could not unpack overlay archive.".to_string()),
     }
 }
@@ -2908,10 +3253,14 @@ mod resume_tests {
     }
 
     fn build_archive(mod_id: &str, payload_size: usize) -> Vec<u8> {
+        build_archive_with("mod.json", mod_id, payload_size)
+    }
+
+    fn build_archive_with(first_file: &str, mod_id: &str, payload_size: usize) -> Vec<u8> {
         let cursor = std::io::Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        writer.start_file("mod.json", options).unwrap();
+        writer.start_file(first_file, options).unwrap();
         let manifest = format!(
             r#"{{"formatVersion":1,"id":"{mod_id}","displayName":"Resume Test","version":"1.0.0","slot":"tripod"}}"#
         );
@@ -3369,6 +3718,451 @@ mod resume_tests {
             !mods_dir_for(&data_dir)
                 .join(format!("{mod_id}.wotwmod"))
                 .exists()
+        );
+    }
+
+    /// One answer of [`scripted_server`].
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Status(&'static str),
+        /// Promises the whole file (or the rest of it), sends this many bytes and hangs up.
+        Drop(usize),
+        /// The whole file, or the rest of it when a range was asked for.
+        Serve,
+    }
+
+    /// Gives one reply per request and returns the `Range` header of each.
+    fn scripted_server(
+        file: &[u8],
+        replies: Vec<Reply>,
+    ) -> (String, thread::JoinHandle<Vec<Option<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let file = file.to_vec();
+        let handle = thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let range = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                let start: usize = range
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok())
+                    .unwrap_or(0);
+                let rest = &file[start..];
+                let status = match (reply, start) {
+                    (Reply::Status(status), _) => {
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                        ranges.push(range);
+                        continue;
+                    }
+                    (_, 0) => "200 OK".to_string(),
+                    _ => format!(
+                        "206 Partial Content\r\nContent-Range: bytes {start}-{}/{}",
+                        file.len() - 1,
+                        file.len()
+                    ),
+                };
+                let sent = match reply {
+                    Reply::Drop(bytes) => &rest[..bytes],
+                    _ => rest,
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        rest.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(sent);
+                let _ = stream.flush();
+                ranges.push(range);
+            }
+            ranges
+        });
+        (format!("http://{addr}/mod.wotwmod"), handle)
+    }
+
+    struct ModRig {
+        dir: TempDir,
+        id: &'static str,
+        archive: Vec<u8>,
+    }
+
+    impl ModRig {
+        fn new(id: &'static str) -> Self {
+            Self {
+                dir: TempDir::new(id),
+                id,
+                archive: build_archive(id, 64 * 1024),
+            }
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.dir.path().join("data")
+        }
+
+        fn install(
+            &self,
+            url: String,
+            fallback: Option<String>,
+            control: &InstallStopControl,
+        ) -> InstallPipelineOutcome {
+            let mut catalogue = catalogue_for(self.id, &self.archive, url);
+            catalogue.listings[0].versions[0].fallback_url = fallback;
+            run_rt(install_mod_into_dirs_with_control(
+                &self.data_dir(),
+                &self.dir.path().join("state"),
+                &catalogue,
+                1_798_070_400,
+                Some(27_174_492),
+                self.id,
+                None,
+                false,
+                true,
+                HostPolicy::LoopbackOnly,
+                Some(control),
+                || false,
+                Arc::new(|_| DefenderOutcome::Clean),
+                |_| {},
+            ))
+        }
+
+        fn paused(&self) -> Vec<PausedDownloadInfo> {
+            list_paused_downloads_in_dir(&partial_downloads_dir(&self.data_dir()))
+        }
+
+        fn assert_installed(&self) {
+            let path = mods_dir_for(&self.data_dir()).join(format!("{}.wotwmod", self.id));
+            assert_eq!(fs::read(path).unwrap(), self.archive);
+            assert!(self.paused().is_empty());
+        }
+    }
+
+    const INSTALLED_UNSCANNED: InstallPipelineOutcome = InstallPipelineOutcome::Installed {
+        scanned: false,
+        defender_notice: None,
+    };
+
+    fn failed(message: &str) -> InstallPipelineOutcome {
+        InstallPipelineOutcome::Failed(message.to_string())
+    }
+
+    #[test]
+    fn a_missing_file_says_so_and_is_asked_for_once() {
+        for status in ["404 Not Found", "410 Gone"] {
+            let rig = ModRig::new("missing.mod");
+            let (url, server) = scripted_server(&rig.archive, vec![Reply::Status(status)]);
+            let outcome = rig.install(url, None, &InstallStopControl::new());
+            assert_eq!(outcome, failed(FILE_MISSING_MESSAGE));
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert!(rig.paused().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_missing_fallback_does_not_hide_a_connection_problem() {
+        let rig = ModRig::new("fallback-missing.mod");
+        let (url, server) =
+            scripted_server(&rig.archive, vec![Reply::Status("503 Unavailable"); 4]);
+        let (fallback, fallback_server) =
+            scripted_server(&rig.archive, vec![Reply::Status("404 Not Found")]);
+        let outcome = rig.install(url, Some(fallback), &InstallStopControl::new());
+        assert_eq!(outcome, failed(MOD_CONNECTION_MESSAGE));
+        server.join().unwrap();
+        fallback_server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_error_and_a_drop_are_retried_from_the_bytes_already_here() {
+        let rig = ModRig::new("retry.mod");
+        let (url, server) = scripted_server(
+            &rig.archive,
+            vec![
+                Reply::Status("503 Service Unavailable"),
+                Reply::Drop(8192),
+                Reply::Drop(4096),
+                Reply::Serve,
+            ],
+        );
+        let outcome = rig.install(url, None, &InstallStopControl::new());
+        assert_eq!(outcome, INSTALLED_UNSCANNED);
+        let ranges = server.join().unwrap();
+        assert_eq!(ranges[..2], [None, None]);
+        assert_eq!(ranges[2].as_deref(), Some("bytes=8192-"));
+        assert_eq!(ranges[3].as_deref(), Some("bytes=12288-"));
+        rig.assert_installed();
+    }
+
+    #[test]
+    fn when_every_retry_fails_the_partial_stays_and_the_next_press_resumes() {
+        let rig = ModRig::new("dropped.mod");
+        let (url, server) = scripted_server(&rig.archive, vec![Reply::Drop(4096); 4]);
+        let outcome = rig.install(url, None, &InstallStopControl::new());
+        assert_eq!(outcome, failed(MOD_CONNECTION_MESSAGE));
+        assert_eq!(server.join().unwrap().len(), 4);
+
+        let paused = rig.paused();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].listing_id, rig.id);
+        assert_eq!(paused[0].downloaded_bytes, 4 * 4096);
+
+        let (url, server) = scripted_server(&rig.archive, vec![Reply::Serve]);
+        let outcome = rig.install(url, None, &InstallStopControl::new());
+        assert_eq!(outcome, INSTALLED_UNSCANNED);
+        assert_eq!(
+            server.join().unwrap(),
+            [Some(format!("bytes={}-", 4 * 4096))]
+        );
+        rig.assert_installed();
+    }
+
+    #[test]
+    fn pause_and_cancel_answer_during_the_wait_for_a_retry() {
+        TEST_RETRY_WAIT.set(Duration::from_secs(60));
+        for pause in [true, false] {
+            let rig = ModRig::new("waiting.mod");
+            let (url, server) = scripted_server(&rig.archive, vec![Reply::Drop(8192)]);
+            let control = Arc::new(InstallStopControl::new());
+            let player = Arc::clone(&control);
+            let press = thread::spawn(move || {
+                server.join().unwrap();
+                thread::sleep(Duration::from_millis(300));
+                if pause {
+                    player.request_pause();
+                } else {
+                    player.request_cancel();
+                }
+            });
+            let started = Instant::now();
+            let outcome = rig.install(url, None, &control);
+            press.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            if pause {
+                assert!(matches!(
+                    outcome,
+                    InstallPipelineOutcome::Paused {
+                        downloaded_bytes: 8192,
+                        ..
+                    }
+                ));
+                assert_eq!(rig.paused().len(), 1);
+            } else {
+                assert_eq!(outcome, InstallPipelineOutcome::Cancelled);
+                assert!(rig.paused().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn disk_and_antivirus_errors_get_their_own_sentence() {
+        let sentence = |code: i32, messages: DownloadMessages| {
+            TransportKind::from_io(&std::io::Error::from_raw_os_error(code)).message(messages)
+        };
+        for code in [225, 226] {
+            assert_eq!(
+                sentence(code, DownloadMessages::MOD),
+                defender::DEFENDER_BLOCKED_MESSAGE
+            );
+            assert_eq!(
+                sentence(code, DownloadMessages::addon(false)),
+                defender::DEFENDER_BLOCKED_ADDON_MESSAGE
+            );
+            assert_eq!(
+                sentence(code, DownloadMessages::addon(true)),
+                defender::DEFENDER_BLOCKED_MESSAGE
+            );
+        }
+        assert!(!defender::DEFENDER_BLOCKED_MESSAGE.contains("exception"));
+        assert_eq!(sentence(5, DownloadMessages::MOD), DISK_ERROR_MESSAGE);
+        let full = if cfg!(windows) { 112 } else { 28 };
+        assert_eq!(sentence(full, DownloadMessages::MOD), DISK_FULL_MESSAGE);
+    }
+
+    #[test]
+    fn a_file_blocked_or_taken_after_the_download_is_not_called_a_mismatch() {
+        let dir = TempDir::new("taken");
+        let part = dir.path().join("x.part");
+        let step = |detail: &str| file_step_failed(dir.path(), "x.mod", &part, detail, "B", "O");
+
+        fs::write(&part, b"x").unwrap();
+        assert_eq!(step("Could not open file: no (os error 225)"), failed("B"));
+        assert_eq!(step("Could not open file: no (os error 5)"), failed("O"));
+        fs::remove_file(&part).unwrap();
+        let gone = if cfg!(windows) { "B" } else { "O" };
+        assert_eq!(step("Could not open file: no (os error 2)"), failed(gone));
+    }
+
+    fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                files_under(&entry.path(), found);
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+
+    /// Installs a Tool or an overlay with "Add exception", with a paused download of an older
+    /// Redline in place, and checks that every file stays inside the excluded folders.
+    fn install_addon_with_exception(kind: ListingKind, id: &str) {
+        let dir = TempDir::new(id);
+        let root = dir.path().join("Root");
+        let state_dir = dir.path().join("state");
+        let game_dir = dir.path().join("Game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join(crate::game::GAME_EXE_NAME), b"game").unwrap();
+
+        let archive = build_archive_with("helper.txt", id, 64 * 1024);
+        let sha = sha256_lower(&archive);
+        let old_downloads = root.join(ADDON_DOWNLOADS_DIR);
+        fs::create_dir_all(&old_downloads).unwrap();
+        let (old_part, old_sidecar) = part_paths(&old_downloads, id, &sha).unwrap();
+        fs::write(&old_part, &archive[..4096]).unwrap();
+        let sidecar = PartSidecar {
+            listing_id: id.to_string(),
+            version: "1.0.0".to_string(),
+            expected_sha256: sha,
+            total_bytes: archive.len() as u64,
+            downloaded_bytes: 4096,
+            kind: listing_kind_str(kind).to_string(),
+        };
+        write_part_sidecar(&old_sidecar, &sidecar).unwrap();
+
+        let (url, server) = scripted_server(&archive, vec![Reply::Drop(4096), Reply::Serve]);
+        let mut catalogue = catalogue_for(id, &archive, url);
+        catalogue.listings[0].kind = kind;
+
+        let asked = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let asked_by = Arc::clone(&asked);
+        let excluder: DefenderExcluderFn = Arc::new(move |folders| {
+            asked_by.lock().unwrap().push(folders.to_vec());
+            DefenderExclusionResult::Added
+        });
+        let scanner: DefenderScannerFn = Arc::new(|_| panic!("no scan with an exception"));
+        let seen_files = std::cell::Cell::new(0usize);
+        let on_progress = |_: InstallProgressEvent| {
+            let mut files = Vec::new();
+            files_under(&root, &mut files);
+            let asked = asked.lock().unwrap();
+            for file in &files {
+                assert!(
+                    asked[0].iter().any(|folder| file.starts_with(folder)),
+                    "outside the exception: {file:?}"
+                );
+            }
+            seen_files.set(seen_files.get() + files.len());
+        };
+
+        let outcome = if kind == ListingKind::Tool {
+            run_rt(install_tool_into_dirs(
+                &root,
+                &state_dir,
+                &catalogue,
+                1_798_070_400,
+                Some(27_174_492),
+                id,
+                None,
+                DefenderAction::AddException,
+                true,
+                HostPolicy::LoopbackOnly,
+                None,
+                scanner,
+                excluder,
+                on_progress,
+            ))
+        } else {
+            run_rt(install_overlay_into_dirs(
+                &root,
+                Some(&game_dir),
+                &state_dir,
+                &catalogue,
+                1_798_070_400,
+                Some(27_174_492),
+                id,
+                None,
+                DefenderAction::AddException,
+                false,
+                true,
+                HostPolicy::LoopbackOnly,
+                None,
+                || false,
+                scanner,
+                excluder,
+                false,
+                &mut OverlayInstallExtras::default(),
+                on_progress,
+            ))
+        };
+        assert_eq!(outcome, INSTALLED_UNSCANNED);
+        assert!(seen_files.get() > 0);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                Some("bytes=4096-".to_string()),
+                Some("bytes=8192-".to_string())
+            ]
+        );
+
+        let own = root.join(id);
+        let expected = if kind == ListingKind::Tool {
+            vec![own.clone()]
+        } else {
+            vec![game_dir, own.clone()]
+        };
+        assert_eq!(*asked.lock().unwrap(), [expected]);
+
+        // Only the installed files are left: no download, no staging, no shared folder.
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&root), [id]);
+        let installed = if kind == ListingKind::Tool {
+            ["helper.txt", "payload.bin"]
+        } else {
+            ["manifest.json", "payload"]
+        };
+        assert_eq!(names(&own), installed);
+    }
+
+    #[test]
+    fn a_tool_downloads_and_unpacks_inside_its_excluded_folder() {
+        install_addon_with_exception(ListingKind::Tool, "crow.helper");
+    }
+
+    #[test]
+    fn an_overlay_downloads_and_unpacks_inside_its_excluded_folder() {
+        install_addon_with_exception(ListingKind::Overlay, "crow.reshade");
+    }
+
+    #[test]
+    fn download_folders_of_tools_and_overlays_are_found_for_the_paused_list() {
+        let dir = TempDir::new("addon-dirs");
+        let root = dir.path();
+        fs::create_dir_all(addon_downloads_dir(root, "crow.reshade")).unwrap();
+        fs::create_dir_all(root.join("crow.view")).unwrap();
+        fs::create_dir_all(root.join(".hidden").join(ADDON_DOWNLOADS_DIR)).unwrap();
+        assert_eq!(
+            addon_download_dirs(root),
+            [
+                root.join(ADDON_DOWNLOADS_DIR),
+                addon_downloads_dir(root, "crow.reshade")
+            ]
         );
     }
 }

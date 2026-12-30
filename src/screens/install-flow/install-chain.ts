@@ -155,6 +155,20 @@ export function chainExtraItems(
   return items;
 }
 
+/** What "Add exception" covers for these add-ons, in the words of the heads-up. */
+export function describeExceptionFolders(
+  items: readonly { title: string; kind: "tool" | "overlay" }[],
+): string {
+  const titles = items.map((item) => item.title).join(", ");
+  const own =
+    items.length === 1
+      ? `Redline’s own folder for ${titles}, where it is downloaded and unpacked,`
+      : `Redline’s own folders for ${titles}, where they are downloaded and unpacked,`;
+  return items.some((item) => item.kind === "overlay")
+    ? `${own} and your whole game folder out of Defender’s scans, including any overlay or mod you add there later.`
+    : `${own} out of Defender’s scans.`;
+}
+
 /**
  * What is on this PC, as items. Each `.wotwmod` is recognised by the hash of its file against
  * every version in the catalogue (see `installed-match`); one that matches nothing is an unknown

@@ -258,8 +258,8 @@ export const tauriBridge: Bridge = {
       ),
     adoptDetectedOverlay: (listingId) =>
       invoke<OverlayActionResult>("adopt_detected_overlay", { listingId }),
-    addDefenderException: (target) =>
-      invoke<DefenderExceptionResult>("add_defender_exception", { target }),
+    addDefenderException: (targets) =>
+      invoke<DefenderExceptionResult>("add_defender_exception", { targets }),
     onModsHashed(listener) {
       let disposed = false;
       const pending = listen<null>("redline://mods-hashed", () => {

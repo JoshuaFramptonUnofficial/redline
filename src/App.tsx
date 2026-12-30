@@ -88,6 +88,7 @@ import {
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
   describeClash,
+  describeExceptionFolders,
   describeKeptFiles,
   keptFilesOf,
   linkedItemsById,
@@ -223,8 +224,8 @@ const LINUX_WHERE_THINGS_ARE = () => bridge.linux.whereThingsAre();
 interface ExtrasPromptState {
   chain: InstallChain;
   error: string | null;
-  /** The folder to leave out by hand, once Windows did not add the exception. */
-  folder?: string;
+  /** The folders to leave out by hand, once Windows did not add the exception. */
+  folders?: string[];
   busy: boolean;
 }
 
@@ -1010,6 +1011,7 @@ export default function App() {
               ? `Not updated. ${describeClash(titleOf(overlayId), titleOf(result.conflictWith))}`
               : result.reason;
           setInstallErrors((prev) => ({ ...prev, [overlayId]: reason }));
+          void refreshPausedDownloads();
         }
         // Waiting for the player, the game running, a stopped download or low disk space: nothing
         // is shown and nothing is asked. The update stays on offer.
@@ -1019,7 +1021,7 @@ export default function App() {
         setInstallingMap((prev) => withoutKey(prev, overlayId));
       }
     },
-    [refreshCache, titleOf],
+    [refreshCache, refreshPausedDownloads, titleOf],
   );
 
   // Installs a chain in order: required dependencies, then the listing, then whatever must be
@@ -1137,6 +1139,8 @@ export default function App() {
               ...prev,
               [mainId]: step.listingId === mainId ? reason : `${step.listingId}: ${reason}`,
             }));
+            // A dropped connection keeps what arrived, and it shows as a paused download.
+            void refreshPausedDownloads();
             return;
           }
           if (step.kind === "mod" && step.enable) {
@@ -2798,45 +2802,37 @@ export default function App() {
     const { chain } = extrasPrompt;
     setExtrasPrompt({ chain, error: null, busy: true });
 
-    const targets: DefenderExceptionTarget[] = [];
-    let overlaySeen = false;
-    for (const step of chain.steps) {
-      if (step.kind === "tool") {
-        targets.push({ kind: "tool", id: step.listingId });
-      } else if (step.kind === "overlay" && !overlaySeen) {
-        overlaySeen = true;
-        targets.push({ kind: "overlay" });
-      }
+    const targets = chain.steps.flatMap((step): DefenderExceptionTarget[] =>
+      step.kind === "tool" || step.kind === "overlay"
+        ? [{ kind: step.kind, id: step.listingId }]
+        : [],
+    );
+    let result: DefenderExceptionResult;
+    try {
+      result = await bridge.mods.addDefenderException(targets);
+    } catch (error) {
+      result = {
+        outcome: "failed",
+        reason: typeof error === "string" ? error : "Windows would not add the exception.",
+      };
     }
-
-    for (const target of targets) {
-      let result: DefenderExceptionResult;
-      try {
-        result = await bridge.mods.addDefenderException(target);
-      } catch (error) {
-        result = {
-          outcome: "failed",
-          reason: typeof error === "string" ? error : "Windows would not add the exception.",
-        };
-      }
-      if (result.outcome === "uacCancelled") {
-        // Back to the dialog: never skip Defender silently.
-        setExtrasPrompt({
-          chain,
-          busy: false,
-          error: "Administrator permission was cancelled \u2014 no exception was added.",
-        });
-        return;
-      }
-      if (result.outcome === "failed") {
-        setExtrasPrompt({
-          chain,
-          busy: false,
-          error: `The exception was not added. ${result.reason}`,
-          folder: result.folder,
-        });
-        return;
-      }
+    if (result.outcome === "uacCancelled") {
+      // Back to the dialog: never skip Defender silently.
+      setExtrasPrompt({
+        chain,
+        busy: false,
+        error: "Administrator permission was cancelled \u2014 no exception was added.",
+      });
+      return;
+    }
+    if (result.outcome === "failed") {
+      setExtrasPrompt({
+        chain,
+        busy: false,
+        error: `The exception was not added. ${result.reason}`,
+        folders: result.folders,
+      });
+      return;
     }
 
     setExtrasPrompt(null);
@@ -4319,9 +4315,7 @@ export default function App() {
                 <>
                   Scan anyway checks the download with Windows Defender and stops if it finds
                   something known. Add exception asks Windows for administrator permission to leave{" "}
-                  {extrasItems.some((item) => item.kind === "overlay")
-                    ? "your whole game folder out of Defender’s scans, including any overlay or mod you add there later."
-                    : "the install folder out of Defender’s scans."}
+                  {describeExceptionFolders(extrasItems)}
                 </>
               )}
             </p>
@@ -4330,7 +4324,7 @@ export default function App() {
                 {extrasPrompt.error}
               </p>
             ) : null}
-            {extrasPrompt?.folder ? <ExceptionByHand folder={extrasPrompt.folder} /> : null}
+            {extrasPrompt?.folders?.length ? <ExceptionByHand folders={extrasPrompt.folders} /> : null}
           </>
         }
       >

@@ -159,18 +159,32 @@ impl ModsRuntime {
     /// `add_defender_exception`. A folder that was already excluded this session is not
     /// excluded again; a declined UAC prompt is never treated as success.
     pub fn defender_excluder(&self) -> installer::DefenderExcluderFn {
+        self.excluder_with(defender::add_defender_exclusion)
+    }
+
+    /// [`Self::defender_excluder`] with the step that asks Windows passed in.
+    fn excluder_with<F>(&self, add: F) -> installer::DefenderExcluderFn
+    where
+        F: Fn(&[PathBuf]) -> defender::DefenderExclusionResult + Send + Sync + 'static,
+    {
         let granted = Arc::clone(&self.granted_exclusions);
-        Arc::new(move |target: &Path| {
-            if let Ok(set) = granted.lock()
-                && set.contains(target)
-            {
+        Arc::new(move |targets: &[PathBuf]| {
+            let missing: Vec<PathBuf> = match granted.lock() {
+                Ok(set) => targets
+                    .iter()
+                    .filter(|target| !set.contains(*target))
+                    .cloned()
+                    .collect(),
+                Err(_) => targets.to_vec(),
+            };
+            if missing.is_empty() {
                 return defender::DefenderExclusionResult::Added;
             }
-            let outcome = defender::add_defender_exclusion(target);
+            let outcome = add(&missing);
             if outcome == defender::DefenderExclusionResult::Added
                 && let Ok(mut set) = granted.lock()
             {
-                set.insert(target.to_path_buf());
+                set.extend(missing);
             }
             outcome
         })

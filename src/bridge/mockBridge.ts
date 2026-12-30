@@ -698,13 +698,21 @@ function createMockMods(
       return { outcome: "ok", snapshot: snapshot() };
     },
 
-    async addDefenderException() {
+    async addDefenderException(targets) {
       if (addons.exceptionFails) {
         return {
           outcome: "failed" as const,
           reason:
             "Windows Defender is off, usually because another antivirus program runs. Add the exception in that program.",
-          folder: "C:\\Games\\The War of the Worlds Red Horizon",
+          folders: [
+            ...(targets.some((target) => target.kind === "overlay")
+              ? ["C:\\Games\\The War of the Worlds Red Horizon"]
+              : []),
+            ...targets.map(
+              ({ kind, id }) =>
+                `C:\\Users\\Player\\AppData\\Local\\Redline\\${kind === "tool" ? "Tools" : "Overlays"}\\${id}`,
+            ),
+          ],
         };
       }
       return { outcome: "added" as const };

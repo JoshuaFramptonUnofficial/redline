@@ -29,6 +29,7 @@ use crate::state::InstalledOverlayRecord;
 use super::cache::sha256_file_lower;
 use super::scanner::ensure_not_reparse_point;
 use super::scanner::is_reparse_point;
+use super::tools::EmptyDirGuard;
 use super::tools::ExtractedEntry;
 use super::tools::TempDirGuard;
 use super::tools::ZipExtractMode;
@@ -868,7 +869,9 @@ pub fn install_overlay_update(
 
     // 1. Unpack and verify the new ZIP. Nothing of the old overlay is touched before this works.
     let nonce = next_temp_nonce();
-    let staging_payload = overlays_root.join(format!(".{listing_id}.payload-staging-{nonce}"));
+    // Inside the overlay's own folder, which "Add exception" covers.
+    let staging_payload = overlay_dir.join(format!(".payload-staging-{nonce}"));
+    let _own_dir = EmptyDirGuard::new(overlay_dir.clone());
     let mut staging_guard = TempDirGuard::new(staging_payload);
     let extracted = extract_safe_zip(zip_path, staging_guard.path(), ZipExtractMode::Overlay)?;
 
@@ -1039,7 +1042,8 @@ pub fn install_overlay_update(
         size_bytes: archive_size,
         enabled: false,
         scanned,
-        // The exclusion is on the game folder and stays there, whatever this install chose.
+        // The exclusion stays, whatever this install chose. One from before 0.4.0 is on the game
+        // folder only.
         excluded_defender: excluded_defender
             || old_record.as_ref().is_some_and(|rec| rec.excluded_defender),
         start_file: normalized_start,

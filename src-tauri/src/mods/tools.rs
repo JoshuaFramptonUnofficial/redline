@@ -89,6 +89,21 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Removes a folder on drop when nothing is left in it.
+pub(crate) struct EmptyDirGuard(PathBuf);
+
+impl EmptyDirGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for EmptyDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 pub(crate) fn next_temp_nonce() -> String {
     let seq = TEMP_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -477,8 +492,9 @@ pub fn extract_safe_zip(
     Ok(extracted)
 }
 
-/// Unpacks a verified Tool ZIP into `<tools_root>\<tool_id>` via an atomic sibling
-/// swap and updates `state.installed_tools`. Never executes any file.
+/// Unpacks a verified Tool ZIP inside `<tools_root>\<tool_id>` (the folder "Add exception"
+/// covers), then makes the unpacked files that folder with two renames, and updates
+/// `state.installed_tools`. Never executes any file.
 #[allow(clippy::too_many_arguments)]
 pub fn install_tool_from_verified_zip(
     tools_root: &Path,
@@ -505,8 +521,9 @@ pub fn install_tool_from_verified_zip(
     ensure_not_reparse_point(&target_dir)?;
 
     let nonce = next_temp_nonce();
-    let staging_dir = tools_root.join(format!(".{tool_id}.staging-{nonce}"));
-    let mut staging_guard = TempDirGuard::new(staging_dir);
+    let staging_name = format!(".staging-{nonce}");
+    let _own_dir = EmptyDirGuard::new(target_dir.clone());
+    let mut staging_guard = TempDirGuard::new(target_dir.join(&staging_name));
 
     let extracted = extract_safe_zip(zip_path, staging_guard.path(), ZipExtractMode::Tool)?;
 
@@ -525,25 +542,15 @@ pub fn install_tool_from_verified_zip(
     };
 
     let old_aside = tools_root.join(format!(".{tool_id}.old-{nonce}"));
-    let had_existing = target_dir.exists();
-    if had_existing {
-        ensure_not_reparse_point(&target_dir)?;
-        fs::rename(&target_dir, &old_aside).map_err(|error| {
-            format!("Could not replace the previous tool installation: {error}")
-        })?;
-    }
-
-    if let Err(error) = fs::rename(staging_guard.path(), &target_dir) {
-        if had_existing {
-            let _ = fs::rename(&old_aside, &target_dir);
-        }
+    // Whatever is in the folder now (the version before, the downloaded ZIP) goes with it.
+    fs::rename(&target_dir, &old_aside)
+        .map_err(|error| format!("Could not replace the previous tool installation: {error}"))?;
+    if let Err(error) = fs::rename(old_aside.join(&staging_name), &target_dir) {
+        let _ = fs::rename(&old_aside, &target_dir);
         return Err(format!("Could not install tool files: {error}"));
     }
     staging_guard.disarm();
-
-    if had_existing {
-        let _ = fs::remove_dir_all(&old_aside);
-    }
+    let _ = fs::remove_dir_all(&old_aside);
 
     let record = InstalledToolRecord {
         id: tool_id.to_string(),

@@ -866,7 +866,8 @@ fn installer_falls_back_when_primary_returns_500() {
                 },
             ),
         ],
-        2,
+        // The first address and its three retries, then the fallback.
+        5,
     );
 
     let catalogue = test_catalogue(
@@ -3609,4 +3610,34 @@ fn links_above_the_wine_prefix_are_allowed_but_links_in_mods_are_refused() {
     fs::remove_dir_all(&mods_dir).expect("remove Mods folder");
     std::os::unix::fs::symlink(&outside, &mods_dir).expect("link as Mods");
     assert!(super::ensure_not_reparse_point(&mods_dir).is_err());
+}
+
+#[test]
+fn an_exception_granted_this_session_is_not_asked_for_again() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<Vec<PathBuf>>::new()));
+    let asked_by = Arc::clone(&asked);
+    let runtime = crate::mods::ModsRuntime::default();
+    let excluder = runtime.excluder_with(move |folders| {
+        asked_by.lock().expect("lock").push(folders.to_vec());
+        crate::mods::defender::DefenderExclusionResult::Added
+    });
+    let folder = |name: &str| PathBuf::from(name);
+
+    excluder(&[folder("game")]);
+    // The game folder alone does not cover an overlay: only the missing folder is asked for.
+    excluder(&[folder("game"), folder("overlay")]);
+    excluder(&[folder("game"), folder("overlay")]);
+    assert_eq!(
+        *asked.lock().expect("lock"),
+        [vec![folder("game")], vec![folder("overlay")]]
+    );
+
+    let declined =
+        runtime.excluder_with(|_| crate::mods::defender::DefenderExclusionResult::Cancelled);
+    for _ in 0..2 {
+        assert_eq!(
+            declined(&[folder("tool")]),
+            crate::mods::defender::DefenderExclusionResult::Cancelled
+        );
+    }
 }

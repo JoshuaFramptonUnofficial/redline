@@ -370,15 +370,15 @@ export type InstallModResult =
  */
 export type DefenderChoice = "scan" | "exception";
 
-/** What a Defender exclusion is for; Rust derives the folder itself (F13). */
-export type DefenderExceptionTarget = { kind: "tool"; id: string } | { kind: "overlay" };
+/** What a Defender exclusion is for; Rust derives the folders itself (F13). */
+export type DefenderExceptionTarget = { kind: "tool" | "overlay"; id: string };
 
 export type DefenderExceptionResult =
   | { outcome: "added" }
   /** The player cancelled Windows's own administrator prompt: no exception was added. */
   | { outcome: "uacCancelled" }
-  /** `folder` is only shown, in the by-hand steps. */
-  | { outcome: "failed"; reason: string; folder?: string };
+  /** `folders` is only shown, in the by-hand steps. */
+  | { outcome: "failed"; reason: string; folders?: string[] };
 
 export interface DefenderPreference {
   /** True once the player has answered the first-download Defender prompt. */
@@ -487,8 +487,8 @@ export interface ModsBridge {
    * never moved, and it is recorded as on with the version "unknown". Needs the game closed.
    */
   adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult>;
-  /** Asks Windows for administrator rights (UAC) to add the exclusion; may come back cancelled. */
-  addDefenderException(target: DefenderExceptionTarget): Promise<DefenderExceptionResult>;
+  /** Asks Windows for administrator rights (UAC, once for all of them); may come back cancelled. */
+  addDefenderException(targets: DefenderExceptionTarget[]): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
   /**
    * Fires when Rust has finished hashing some files that were pending in the last `list()`, so

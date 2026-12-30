@@ -8,6 +8,7 @@ import {
   buildPackInstallChain,
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
+  describeExceptionFolders,
   linkedItemsById,
   mergeInstalledItems,
   planHasWork,
@@ -120,6 +121,20 @@ describe("buildEnableChain", () => {
     const chain = buildEnableChain(bev, { toInstall: [], toEnable: [reshade], missingFromCatalogue: [], onlyInPacks: [] });
     expect(chain.steps).toEqual([]);
     expect(chain.enableIds.map((item) => item.id)).toEqual(["reshade", "bev"]);
+  });
+});
+
+describe("describeExceptionFolders", () => {
+  const overlay = { title: "ReShade", kind: "overlay" } as const;
+  const tool = { title: "Helper", kind: "tool" } as const;
+
+  it("names the game folder only when an overlay is among them", () => {
+    expect(describeExceptionFolders([tool])).toBe(
+      "Redline’s own folder for Helper, where it is downloaded and unpacked, out of Defender’s scans.",
+    );
+    const text = describeExceptionFolders([overlay, tool]);
+    expect(text).toContain("Redline’s own folders for ReShade, Helper");
+    expect(text).toContain("your whole game folder");
   });
 });
 
