@@ -780,7 +780,7 @@ function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): S
 
   async function snapshot(): Promise<SetupSnapshot> {
     return {
-      termsVersion: 3,
+      termsVersion: 4,
       termsAcceptedVersion,
       crashReports,
       theme: prefs.theme,
@@ -795,7 +795,7 @@ function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): S
   return {
     state: snapshot,
     async acceptTerms(nextCrashReports: boolean): Promise<SetupSnapshot> {
-      termsAcceptedVersion = 3;
+      termsAcceptedVersion = 4;
       crashReports = nextCrashReports;
       return snapshot();
     },

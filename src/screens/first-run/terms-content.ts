@@ -25,7 +25,7 @@ export const TERMS_SECTIONS: readonly TermsSection[] = [
   {
     id: "writes",
     heading: "What Redline writes",
-    body: "Saves its settings in %APPDATA%\\Redline, puts installed .wotwmod files in the game's Mods folder, and edits WotWMods\\profile.json when you switch mods on or off. Game-folder overlays write only the files they declare; Redline never modifies the game's own files.",
+    body: "Saves its settings in %APPDATA%\\Redline, puts installed .wotwmod files in the game's Mods folder, and edits WotWMods\\profile.json when you switch mods on or off. Game-folder overlays write only the files they declare; Redline never modifies the game's own files. If you keep a game version, it puts a full copy of the game (about 44 GB) in the folder you choose, and before it starts a kept version it copies your saves aside (the last 10 copies stay). On the OpenRH page it changes OpenRH's own settings, and switches it off by renaming one of its files.",
   },
   {
     id: "mods-and-tools",
