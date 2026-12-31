@@ -1115,7 +1115,6 @@ export function ModPage({
 
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
                   <span>
-                    {localOnly ? "" : creators.length > 1 ? "Creators: " : "Creator: "}
                     {creators.map((name, index) => (
                       <Fragment key={name}>
                         {creatorJoint(index, creators.length)}

@@ -263,13 +263,10 @@ describe("who made it", () => {
 
   it("names the owner and every co-owner, each in bold", () => {
     const html = render({ listing: listing({ creator: "Ann", coOwners: ["Ben"] }) });
-    expect(text(html)).toContain("Creators: Ann &amp; Ben");
+    expect(text(html)).toContain("Ann &amp; Ben");
+    expect(text(html)).not.toContain("Creators:");
     expect(html).toMatch(/<strong[^>]*>Ann<\/strong>/);
     expect(html).toMatch(/<strong[^>]*>Ben<\/strong>/);
-  });
-
-  it("says Creator for one", () => {
-    expect(text(render({ listing: listing({ creator: "Ann" }) }))).toContain("Creator: Ann");
   });
 });
 
