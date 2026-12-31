@@ -36,7 +36,13 @@ import {
   planPackRequiredDependencies,
   planRecommendedWith,
   planRequiredDependencies,
+  type RequiredDependencyPlan,
 } from "@/catalogue/dependencies";
+import {
+  hiddenPartsLeftBehind,
+  isCoveredHiddenPart,
+  isHiddenPart,
+} from "@/catalogue/hidden-parts";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CreatorReport } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
@@ -131,6 +137,7 @@ import {
   resolvePackInstalledState,
   resolveShownPacks,
   usesModFileDescription,
+  waitingHiddenParts,
 } from "@/screens/my-mods";
 import {
   readPersistedExpandedStacks,
@@ -215,6 +222,16 @@ interface ListPromptState {
 
 /** The id of the notice that a mod runs better with OpenRH; the listing's id follows. */
 const EXTRAS_NOTICE = "better-with-openrh:";
+
+/** A plan that installs these and nothing else. */
+function planOnly(toInstall: CatalogueListing[]): RequiredDependencyPlan {
+  return { toInstall, toEnable: [], missingFromCatalogue: [], onlyInPacks: [] };
+}
+
+/** True when OpenRH itself is here and on, and only a mod's own part for it is missing. */
+function onlyHiddenParts(plan: RequiredDependencyPlan): boolean {
+  return [...plan.toInstall, ...plan.toEnable].every(isHiddenPart);
+}
 
 /** Why these can't be installed by this Redline (the catalogue's `needsRedline`). */
 function newerRedlineReason(listings: readonly CatalogueListing[]): string {
@@ -1248,6 +1265,13 @@ export default function App() {
         setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
         return;
       }
+      // Its hidden parts go with it.
+      const { listings, items } = displacementRef.current;
+      const here = new Set(items.map((item) => item.listingId));
+      for (const partId of hiddenPartsLeftBehind(modId, listings, (id) => here.has(id))) {
+        const part = await bridge.mods.removeOverlay(partId);
+        setModsSnapshot(part.snapshot);
+      }
       setInstallErrors((prev) => {
         if (!(modId in prev)) return prev;
         const next = { ...prev };
@@ -1416,7 +1440,11 @@ export default function App() {
   const reportableItems = useMemo(
     () =>
       installedItems.filter(
-        (item) => item.listingId !== null || !allListings.some((listing) => listing.id === item.id),
+        (item) =>
+          (item.listingId !== null || !allListings.some((listing) => listing.id === item.id)) &&
+          !isCoveredHiddenPart(item.id, allListings, (id) =>
+            installedItems.some((other) => other.listingId === id),
+          ),
       ),
     [installedItems, allListings],
   );
@@ -2582,6 +2610,29 @@ export default function App() {
         ];
         // It works alone but does more with OpenRH: asked at every install, once at an update.
         const extras = planOpenRhExtras(modId);
+        const partUpdates = waitingHiddenParts(
+          listing,
+          allListings,
+          installedById,
+          readyGameBuild,
+        ).map((item) => item.part);
+        if (partUpdates.length > 0 || (extras && onlyHiddenParts(extras))) {
+          // OpenRH is here already: the mod's own part for it simply comes along.
+          const along: RequiredDependencyPlan = {
+            toInstall: [
+              ...partUpdates,
+              ...(extras && onlyHiddenParts(extras) ? extras.toInstall : []),
+            ],
+            toEnable: extras && onlyHiddenParts(extras) ? extras.toEnable : [],
+            missingFromCatalogue: [],
+            onlyInPacks: [],
+          };
+          queueOrStartTarget(
+            { kind: "chain", chain: buildInstallChain(listing, version, plan, along) },
+            isAlreadyInstalled,
+          );
+          return;
+        }
         if (extras && (!isAlreadyInstalled || !askedExtras.has(modId))) {
           const start = (withExtras: boolean) => {
             markExtrasAsked(modId);
@@ -2600,8 +2651,12 @@ export default function App() {
             intro: `${listing.title} works on its own, but some of its features need OpenRH. Redline can add it now:`,
             items: [
               ...needs,
-              ...extras.toInstall.map((item) => `${item.title} (install and turn on)`),
-              ...extras.toEnable.map((item) => `${item.title} (turn on)`),
+              ...extras.toInstall
+                .filter((item) => !isHiddenPart(item))
+                .map((item) => `${item.title} (install and turn on)`),
+              ...extras.toEnable
+                .filter((item) => !isHiddenPart(item))
+                .map((item) => `${item.title} (turn on)`),
             ].filter((item, index, all) => all.indexOf(item) === index),
             confirmLabel: isAlreadyInstalled ? "Update and add OpenRH" : "Install with OpenRH",
             onProceed: () => start(true),
@@ -2637,6 +2692,7 @@ export default function App() {
       markExtrasAsked,
       planOpenRhExtras,
       queueOrStartTarget,
+      readyGameBuild,
     ],
   );
 
@@ -2728,6 +2784,17 @@ export default function App() {
         if (owner) handleRequestInstallPack(owner.id, [id]);
         return;
       }
+      const installed = installedById.get(id);
+      if (listing && installed) {
+        const parts = waitingHiddenParts(listing, allListings, installedById, readyGameBuild);
+        const own = resolveInstalledUpdate(installed, listing, readyGameBuild, allListings);
+        if (parts.length > 0 && !own.updateWaiting) {
+          // Only the hidden part is behind: the mod itself is not downloaded again.
+          const plan = planOnly(parts.map((item) => item.part));
+          queueOrStartTarget({ kind: "chain", chain: buildExtrasChain(listing, plan) }, true);
+          return;
+        }
+      }
       handleRequestInstall(id, version);
     },
     [
@@ -2738,6 +2805,7 @@ export default function App() {
       installingMap,
       handleRequestInstallPack,
       handleRequestInstall,
+      queueOrStartTarget,
     ],
   );
 
@@ -3229,21 +3297,25 @@ export default function App() {
   // A mod that updated itself never went through the question at Install, so it is said here, once.
   const extrasNotice = useMemo(() => {
     for (const item of installedItems) {
-      if (item.listingId === null || !item.enabled || askedExtras.has(item.listingId)) continue;
+      if (item.listingId === null || !item.enabled) continue;
       if (installingMap[item.listingId]) continue;
       const listing = allListings.find((entry) => entry.id === item.listingId);
       if (!listing || listing.kind !== "mod") continue;
       if (resolveInstalledUpdate(item, listing, readyGameBuild, allListings).updateWaiting) continue;
       const extras = planOpenRhExtras(listing.id);
-      if (extras) return { listing, extras };
+      if (!extras) continue;
+      // Said once; once more when OpenRH has come since then and only the mod's own part is missing.
+      const partOnly = onlyHiddenParts(extras);
+      const key = partOnly ? `${listing.id}#part` : listing.id;
+      if (!askedExtras.has(key)) return { listing, extras, partOnly, key };
     }
     return null;
   }, [allListings, askedExtras, installedItems, installingMap, planOpenRhExtras, readyGameBuild]);
 
   const handleAddExtras = useCallback(() => {
     if (!extrasNotice) return;
-    const { listing, extras } = extrasNotice;
-    markExtrasAsked(listing.id);
+    const { listing, extras, key } = extrasNotice;
+    markExtrasAsked(key);
     setOpenListingId(listing.id);
     queueOrStartTarget({ kind: "chain", chain: buildExtrasChain(listing, extras) }, false);
   }, [extrasNotice, markExtrasAsked, queueOrStartTarget]);
@@ -3488,11 +3560,16 @@ export default function App() {
     }
     if (extrasNotice) {
       list.push({
-        id: `${EXTRAS_NOTICE}${extrasNotice.listing.id}`,
+        id: `${EXTRAS_NOTICE}${extrasNotice.key}`,
         level: "info",
-        message: `${extrasNotice.listing.title} runs better with OpenRH.`,
+        message: extrasNotice.partOnly
+          ? `${extrasNotice.listing.title} can do more now that you have OpenRH.`
+          : `${extrasNotice.listing.title} runs better with OpenRH.`,
         dismissible: true,
-        action: { label: "Add OpenRH", onClick: handleAddExtras },
+        action: {
+          label: extrasNotice.partOnly ? "Add its features" : "Add OpenRH",
+          onClick: handleAddExtras,
+        },
       });
     }
     return activeNotices(list, dismissedNoticeIds);
@@ -3697,7 +3774,10 @@ export default function App() {
       version: diskMod.version,
       on: diskMod.enabled,
       scanned: diskMod.scanned,
-      updateWaiting: updateStatus.updateWaiting,
+      updateWaiting:
+        updateStatus.updateWaiting ||
+        (!openListingIsLocalOnly &&
+          waitingHiddenParts(openListing, allListings, installedById, readyGameBuild).length > 0),
       gameRunning: Boolean(modsSnapshot?.gameRunning),
       pulledUnsafe: !openListingIsLocalOnly && installedById.get(openListing.id)?.pulled === "unsafe",
       marked:
@@ -3715,8 +3795,10 @@ export default function App() {
     if (openListing.kind === "pack") return "pack-update";
     const diskMod = installedById.get(openListing.id);
     if (!diskMod) return null;
-    return resolveInstalledUpdate(diskMod, openListing, readyGameBuild, allListings)
-      .recommendedVersion;
+    const own = resolveInstalledUpdate(diskMod, openListing, readyGameBuild, allListings);
+    if (own.updateWaiting) return own.recommendedVersion;
+    const [part] = waitingHiddenParts(openListing, allListings, installedById, readyGameBuild);
+    return part?.version ?? own.recommendedVersion;
   })();
 
   // OpenRH is an overlay like any other: its own listing, versions and updates.

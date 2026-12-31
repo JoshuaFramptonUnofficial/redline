@@ -1,3 +1,4 @@
+import { isHiddenPart } from "./hidden-parts";
 import type { CatalogueListing } from "./types";
 
 /** What the dialogs need of one installed listing: whether it is on this PC and whether it is switched on. */
@@ -87,7 +88,9 @@ export function planRecommendedWith(
 
   for (const dependency of byId.get(listingId)?.dependencies ?? []) {
     const target = byId.get(dependency.listingId);
-    if (dependency.required || !target || target.packOnly || target.id === listingId) continue;
+    if (dependency.required || !target || target.id === listingId) continue;
+    // A pack's part is never installed alone; a hidden part of this mod is what it is all about.
+    if (target.packOnly && !isHiddenPart(target)) continue;
     const whole = planRequiredDependencies(target.id, listings, nothing).toInstall;
     if (target.id !== withId && !whole.some((item) => item.id === withId)) continue;
 

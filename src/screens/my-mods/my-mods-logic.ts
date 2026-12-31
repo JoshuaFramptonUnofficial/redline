@@ -11,6 +11,12 @@ import {
   planRequiredDependencies,
   type InstalledLookup as DependencyLookup,
 } from "@/catalogue/dependencies";
+import {
+  hiddenPartsOf,
+  isCoveredHiddenPart,
+  isHiddenPart,
+  ownersOfHiddenPart,
+} from "@/catalogue/hidden-parts";
 import { needsNewerRedline } from "@/catalogue/redline-version";
 import { isUnknownMod, type InstalledItem } from "@/catalogue/installed-match";
 import type { CatalogueListing, CatalogueVersion, ListingKind } from "@/catalogue/types";
@@ -225,6 +231,23 @@ export function resolveInstalledVersionMarks(
     marked: isBrokenOn(record, gameBuild),
     needsNewerGame: record.gameBuild > gameBuild,
   };
+}
+
+/** The hidden parts of an installed mod that have an update, each with the version to install. */
+export function waitingHiddenParts(
+  listing: CatalogueListing,
+  listings: readonly CatalogueListing[],
+  installedById: ReadonlyMap<string, InstalledItem>,
+  gameBuild: number | null,
+): { part: CatalogueListing; version: string }[] {
+  return hiddenPartsOf(listing, listings).flatMap((part) => {
+    const item = installedById.get(part.id);
+    if (!item) return [];
+    const status = resolveInstalledUpdate(item, part, gameBuild, listings);
+    return status.updateWaiting && status.recommendedVersion
+      ? [{ part, version: status.recommendedVersion }]
+      : [];
+  });
 }
 
 /** What an unknown mod is called under its title: Redline cannot say who made the file. */
@@ -773,6 +796,13 @@ export function buildInstalledModEntries({
 
   for (const item of mods) {
     if (item.listingId !== null && coveredByInstalledPack.has(item.listingId)) continue;
+    // A hidden part has no row of its own while its mod is here.
+    if (
+      item.listingId !== null &&
+      isCoveredHiddenPart(item.listingId, listings, (id) => installedById.has(id))
+    ) {
+      continue;
+    }
 
     if (item.listingId === null) {
       // Not recognised by its hash (or still being hashed): the file's own name, nothing from
@@ -831,6 +861,9 @@ export function buildInstalledModEntries({
       listings,
       availability ?? undefined,
     );
+    const partUpdate = listing
+      ? waitingHiddenParts(listing, listings, installedById, gameBuild)[0]
+      : undefined;
     const marks = resolveInstalledVersionMarks(item.version, listing, gameBuild);
 
     const activeInstall = installing[item.id];
@@ -853,8 +886,8 @@ export function buildInstalledModEntries({
       installedPartIds: [],
       updatablePartIds: [],
       missingRequiredPartIds: [],
-      updateWaiting: updateStatus.updateWaiting,
-      recommendedVersion: updateStatus.recommendedVersion,
+      updateWaiting: updateStatus.updateWaiting || partUpdate !== undefined,
+      recommendedVersion: updateStatus.recommendedVersion ?? partUpdate?.version ?? null,
       marked: marks.marked,
       needsNewerGame: marks.needsNewerGame,
       pulledUnsafe: item.pulled === "unsafe",
@@ -961,8 +994,14 @@ export function pickOverlayAutoUpdates(input: {
     if (item.slot !== "overlay" || item.listingId === null || installing[item.id]) continue;
     if (isAdoptedOverlayVersion(item.version)) continue;
     const listing = listingById.get(item.listingId);
-    if (!listing || listing.kind !== "overlay" || listing.packOnly) continue;
-    if (!resolveAutoUpdate(prefs, listing.id)) continue;
+    if (!listing || listing.kind !== "overlay") continue;
+    if (isHiddenPart(listing)) {
+      // It follows the setting of the mod it belongs to.
+      const owners = ownersOfHiddenPart(listing.id, listings).filter((owner) =>
+        items.some((other) => other.listingId === owner.id),
+      );
+      if (!owners.some((owner) => resolveAutoUpdate(prefs, owner.id))) continue;
+    } else if (!resolveAutoUpdate(prefs, listing.id)) continue;
 
     const status = resolveInstalledUpdate(item, listing, gameBuild, listings);
     if (!status.updateWaiting || !status.recommendedVersion) continue;

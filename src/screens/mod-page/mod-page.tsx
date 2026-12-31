@@ -32,6 +32,7 @@ import type {
   PausedDownloadInfo,
 } from "@/bridge/types";
 import { creatorJoint, creatorNames } from "@/catalogue/creators";
+import { isHiddenPart } from "@/catalogue/hidden-parts";
 import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -479,8 +480,10 @@ export function ModPage({
 
   const requirements = useMemo(
     () =>
-      (listing.dependencies ?? []).map((dependency) => {
+      (listing.dependencies ?? []).flatMap((dependency) => {
         const target = allListings.find((item) => item.id === dependency.listingId);
+        // A part of this mod's own, not something else to get.
+        if (isHiddenPart(target)) return [];
         const disk = installedById?.get(dependency.listingId);
         return {
           listingId: dependency.listingId,

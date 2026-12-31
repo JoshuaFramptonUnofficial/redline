@@ -270,7 +270,7 @@ function createMockMods(
       if (!listing || !chosen || chosen.pulled !== null) {
         return { outcome: "failed", reason: "That version isn't available.", snapshot: snapshot() };
       }
-      if (listing.packOnly) {
+      if (listing.packOnly && kind !== "overlay") {
         return {
           outcome: "failed",
           reason: "This is part of a pack. Install the pack to get it.",
@@ -2196,7 +2196,8 @@ const previewVersions = previewParams.get("versions");
 /**
  * ?openrhListing puts OpenRH 0.3.1 into the mods list, with ?openrhListing=on or =off also Redline's
  * own copy of 0.3.0. Together with ?openrh this shows the page's Get, Switch on and Update. The
- * first mod then recommends OpenRH, so installing it asks "Runs better with OpenRH".
+ * first mod then recommends OpenRH, so installing it asks "Runs better with OpenRH"; with
+ * ?openrhPart also it does so through a hidden part of its own, as 05 Revive does.
  */
 const previewOpenRhListing = previewParams.get("openrhListing");
 
@@ -2214,9 +2215,21 @@ async function loadPreview(): Promise<unknown> {
   };
   const first = file.payload.listings.find((item) => item.kind === "mod" && !item.packOnly);
   const listings = file.payload.listings.map((item) =>
-    item === first ? { ...item, dependencies: [{ listingId: "openrh", required: false }] } : item,
+    item === first
+      ? {
+          ...item,
+          dependencies: [{ listingId: previewParams.has("openrhPart") ? "preview.part" : "openrh", required: false }],
+        }
+      : item,
   );
-  return { ...file, payload: { ...file.payload, listings: [...listings, openrh] } };
+  const part: CatalogueListing = {
+    ...openrh,
+    id: "preview.part",
+    title: `${first?.title ?? "A mod"} (OpenRH part)`,
+    packOnly: true,
+    dependencies: [{ listingId: "openrh", required: true }],
+  };
+  return { ...file, payload: { ...file.payload, listings: [...listings, openrh, part] } };
 }
 
 const previewCreatorOptions = previewCreator(previewParams.get("creator"));

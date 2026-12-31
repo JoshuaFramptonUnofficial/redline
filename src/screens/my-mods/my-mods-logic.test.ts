@@ -1618,6 +1618,28 @@ describe("pickOverlayAutoUpdates", () => {
     expect(pick({ items: [linked] })).toEqual([]);
   });
 
+  it("updates a hidden part by the setting of its mod", () => {
+    const hidden = overlayListing({ packOnly: true });
+    const owner = makeListing({
+      id: "revive",
+      dependencies: [{ listingId: hidden.id, required: false }],
+    });
+    const items = [overlayItem(), makeInstalled({ id: "revive", version: "1.0.0" })];
+    const listings = [hidden, owner];
+    expect(pick({ items, listings })).toHaveLength(1);
+    expect(pick({ items, listings, prefs: { ...on, perModOverrides: { revive: false } } })).toEqual([]);
+
+    // One row for both, with the part's update on it.
+    const entries = buildInstalledModEntries({
+      mods: items,
+      listings,
+      gameBuild: 27181,
+      favourites: new Set(),
+    });
+    expect(entries.map((entry) => entry.id)).toEqual(["revive"]);
+    expect(entries[0].updateWaiting).toBe(true);
+  });
+
   it("skips a pack-only overlay, one that is installing, and one nothing recognised", () => {
     expect(pick({ listings: [overlayListing({ packOnly: true })] })).toEqual([]);
     expect(pick({ installing: { "crow.reshade": { stage: "downloading" } } })).toEqual([]);

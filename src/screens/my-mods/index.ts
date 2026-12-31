@@ -19,6 +19,7 @@ export {
   updateWaitsForPlayer,
   resolveAutoUpdate,
   resolveInstalledUpdate,
+  waitingHiddenParts,
   resolveInstalledVersionMarks,
   resolvePackInstalledState,
   resolveShownPacks,

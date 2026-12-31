@@ -2977,9 +2977,8 @@ where
     if listing.needs_newer_redline(env!("CARGO_PKG_VERSION")) {
         return InstallPipelineOutcome::Failed(NEEDS_NEWER_REDLINE_MESSAGE.to_string());
     }
-    if listing.pack_only {
-        return InstallPipelineOutcome::Failed(PACK_ONLY_MESSAGE.to_string());
-    }
+    // An overlay with `pack_only` is the hidden part of a mod: the interface installs it with that
+    // mod and never offers it by itself.
 
     let saved = state::load_state(state_dir);
     let was_enabled = saved
