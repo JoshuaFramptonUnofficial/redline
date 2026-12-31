@@ -47,6 +47,11 @@ export function hasVersionChoice(versions: VersionsSnapshot): boolean {
   return versions.supported && (versions.kept.length > 0 || versions.updateWaiting);
 }
 
+/** No copy kept and nothing waiting: the button beside Play is a + that shows how to keep one. */
+export function invitesFirstCopy(versions: VersionsSnapshot): boolean {
+  return versions.supported && versions.kept.length === 0 && !versions.updateWaiting;
+}
+
 export const MANAGE = "manage";
 
 /** The installed build, when an update is about to replace it and no copy of it is kept. */

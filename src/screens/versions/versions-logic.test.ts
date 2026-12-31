@@ -6,6 +6,7 @@ import {
   describeCheck,
   EMPTY_VERSIONS,
   hasVersionChoice,
+  invitesFirstCopy,
   jobPercent,
   pickedLabel,
   playedBuild,
@@ -23,6 +24,13 @@ describe("the button beside Play", () => {
     expect(hasVersionChoice({ ...base, updateWaiting: true })).toBe(true);
     expect(hasVersionChoice(kept)).toBe(true);
     expect(hasVersionChoice({ ...kept, supported: false })).toBe(false);
+  });
+
+  it("is a + until the first copy is kept, but not while an update waits", () => {
+    expect(invitesFirstCopy(base)).toBe(true);
+    expect(invitesFirstCopy(kept)).toBe(false);
+    expect(invitesFirstCopy({ ...base, updateWaiting: true })).toBe(false);
+    expect(invitesFirstCopy({ ...base, supported: false })).toBe(false);
   });
 
   it("offers to skip an update only while one waits", () => {

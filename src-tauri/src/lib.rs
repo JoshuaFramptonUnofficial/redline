@@ -406,15 +406,25 @@ async fn get_download_counts() -> BTreeMap<String, catalogue::fetch::DownloadCou
     catalogue::fetch::fetch_download_counts(&api_base, policy).await
 }
 
-/// Fires an anonymous, privacy-friendly metrics ping (`launcher_open` or `mod_view`) in a
-/// detached background task. Takes no paths or URLs (F13) and silently ignores errors.
+/// Fires an anonymous, privacy-friendly metrics ping (`launcher_open`, `mod_view` or
+/// `feature_use`) in a detached background task, unless the player switched usage counts off. Takes no paths or URLs (F13) and silently ignores errors.
 #[tauri::command]
-fn ping_metrics(event: String, listing_id: Option<String>, app: tauri::AppHandle) {
+fn ping_metrics(
+    event: String,
+    listing_id: Option<String>,
+    feature: Option<String>,
+    app: tauri::AppHandle,
+) {
+    let Ok(dir) = state_dir(&app) else { return };
+    if !state::load_state(&dir).may_count() {
+        return;
+    }
     let (api_base, policy) = catalogue::fetch::resolve_runtime_api();
     match event.as_str() {
-        "launcher_open" => {
-            if let Ok(dir) = state_dir(&app) {
-                metrics::send_launcher_open_ping(dir, api_base, policy);
+        "launcher_open" => metrics::send_launcher_open_ping(dir, api_base, policy),
+        "feature_use" => {
+            if let Some(feature) = feature {
+                metrics::send_feature_ping(dir, &feature, api_base, policy);
             }
         }
         "mod_view" => {
@@ -2108,6 +2118,7 @@ fn launcher_settings_from_state(saved: &state::LauncherState) -> mods::LauncherS
             saved.skipped_update_version.as_deref(),
         ),
         minimize_on_play: saved.minimize_on_play,
+        usage_counts: saved.usage_counts,
         account_prompt_dismissed: saved.account_prompt_dismissed,
     }
 }
@@ -2147,6 +2158,7 @@ fn set_launcher_settings(
     saved.auto_download_launcher_updates = settings.auto_download_launcher_updates;
     saved.skipped_update_version = settings.skipped_update_version.clone();
     saved.minimize_on_play = settings.minimize_on_play;
+    saved.usage_counts = settings.usage_counts;
     if settings.account_prompt_dismissed {
         saved.account_prompt_dismissed = true;
     }

@@ -2,6 +2,7 @@
 // call a Bridge, never the Tauri API and never fetch, so the interface stays
 // cheap to change later.
 
+import type { Feature } from "@/count-use";
 import type { Catalogue, GameBuild } from "@/catalogue/types";
 import type { UiScaleSetting } from "@/lib/ui-scale";
 import type { CreatorBridge } from "./creator";
@@ -885,6 +886,8 @@ export interface LauncherSettings {
   videoInApp: boolean;
   /** Minimise Redline when Play starts the game; absent means off. */
   minimizeOnPlay?: boolean;
+  /** The anonymous usage counts; absent means on. */
+  usageCounts?: boolean;
   /**
    * Interface size: `"auto"` (follows the window's size) or a fixed percentage as text, one of
    * 90, 100, 110, 125, 150, 175, 200. A settings file without it reads as auto.
@@ -965,6 +968,7 @@ export interface UpdaterBridge {
 export interface MetricsBridge {
   pingLauncherOpen(): Promise<void>;
   pingModView(listingId: string): Promise<void>;
+  pingFeature(feature: Feature): Promise<void>;
 }
 
 /** Role badges linked to a signed-in Discord player account. */

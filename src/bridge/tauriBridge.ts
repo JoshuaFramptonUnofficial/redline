@@ -147,6 +147,10 @@ export const tauriBridge: Bridge = {
       invoke<void>("ping_metrics", { event: "launcher_open", listingId: null }).catch(() => {}),
     pingModView: (listingId) =>
       invoke<void>("ping_metrics", { event: "mod_view", listingId }).catch(() => {}),
+    pingFeature: (feature) =>
+      invoke<void>("ping_metrics", { event: "feature_use", listingId: null, feature }).catch(
+        () => {},
+      ),
   },
   account: {
     getSession: () => invoke<PlayerAccount | null>("account_get_session").catch(() => null),

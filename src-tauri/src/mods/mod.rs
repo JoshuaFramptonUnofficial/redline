@@ -475,6 +475,10 @@ pub enum OverlayActionResult {
     },
 }
 
+fn default_usage_counts() -> bool {
+    true
+}
+
 fn default_video_in_app() -> bool {
     true
 }
@@ -508,6 +512,9 @@ pub struct LauncherSettings {
     /// Minimise Redline when Play starts the game. Absent means off.
     #[serde(default)]
     pub minimize_on_play: bool,
+    /// The anonymous usage counts. Absent means on.
+    #[serde(default = "default_usage_counts")]
+    pub usage_counts: bool,
     /// True once the player has dismissed the one-time Discord sign-in welcome prompt.
     #[serde(default)]
     pub account_prompt_dismissed: bool,

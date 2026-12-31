@@ -1,3 +1,4 @@
+import { countUse } from "@/count-use";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { FolderOpen, Info, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import type { OpenRhBridge, OpenRhChange, OpenRhFolder, OpenRhStatus } from "@/bridge/openrh";
@@ -310,9 +311,10 @@ export function OpenRhPage({
               bridge={bridge}
               status={status}
               onConsoleWindow={setConsoleWindow}
-              onSet={(file, setting, value) =>
-                apply(bridge.setSetting(file, setting.section, setting.key, value))
-              }
+              onSet={(file, setting, value) => {
+                countUse("openrh_setting");
+                return apply(bridge.setSetting(file, setting.section, setting.key, value));
+              }}
               onReset={(file) => apply(bridge.resetSettings(file))}
             />
           ) : (

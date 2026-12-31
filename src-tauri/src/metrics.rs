@@ -6,6 +6,11 @@
 //!   individuals across days.
 //! - `mod_view` sends only the validated catalogue `listingId` when a player opens a
 //!   catalogue listing's page.
+//! - `feature_use` sends only the name of a part of Redline, from the fixed list below, and
+//!   each at most once per UTC day. No token goes with it, so two features of one launcher
+//!   can't be put together.
+//!
+//! Nothing is sent before the current terms are accepted or while "Usage counts" is off.
 //!
 //! All network calls run on detached background tasks with a short timeout, strictly
 //! obey [`ApiHostPolicy`] (HTTPS-only `api.wotwmods.download` in release builds with no
@@ -34,6 +39,36 @@ use crate::state;
 const METRICS_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const DAILY_TOKEN_LEN: usize = 32;
 
+/// Everything `feature_use` may name. The same keys as `src/count-use.ts` and the server's
+/// `metrics-features.ts`.
+pub const FEATURES: &[&str] = &[
+    "play",
+    "play_kept",
+    "versions_plus",
+    "version_kept",
+    "version_added",
+    "has_kept_version",
+    "install",
+    "update",
+    "remove",
+    "with_openrh",
+    "without_openrh",
+    "loadout",
+    "check_files",
+    "auto_update_on",
+    "openrh_page",
+    "openrh_setting",
+    "has_openrh",
+    "browse_page",
+    "my_mods_page",
+    "reports_page",
+    "settings",
+    "search",
+    "copy_link",
+    "report",
+    "signed_in",
+];
+
 static TOKEN_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// JSON payload sent to `POST /metrics/ping`.
@@ -46,6 +81,8 @@ pub struct MetricsPingPayload {
     pub daily_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
 }
 
 impl MetricsPingPayload {
@@ -55,6 +92,7 @@ impl MetricsPingPayload {
             source: "launcher".to_string(),
             daily_token: Some(daily_token),
             listing_id: None,
+            feature: None,
         }
     }
 
@@ -64,6 +102,17 @@ impl MetricsPingPayload {
             source: "launcher".to_string(),
             daily_token: None,
             listing_id: Some(listing_id),
+            feature: None,
+        }
+    }
+
+    pub fn feature_use(feature: &str) -> Self {
+        Self {
+            event: "feature_use".to_string(),
+            source: "launcher".to_string(),
+            daily_token: None,
+            listing_id: None,
+            feature: Some(feature.to_string()),
         }
     }
 }
@@ -201,6 +250,43 @@ pub fn send_mod_view_ping(listing_id: String, api_base: String, policy: ApiHostP
     });
 }
 
+/// Notes that `feature` was used today. True the first time on a UTC day, false after that and
+/// for a name that is not in [`FEATURES`].
+pub fn first_use_today(state_dir: &Path, feature: &str, now_unix_secs: u64) -> bool {
+    if !FEATURES.contains(&feature) {
+        return false;
+    }
+    let today = utc_day_string(now_unix_secs);
+    let _write_guard = state::lock_state_writes();
+    let mut saved = state::load_state(state_dir);
+    if saved.metrics_features_day.as_deref() != Some(today.as_str()) {
+        saved.metrics_features_day = Some(today);
+        saved.metrics_features.clear();
+    }
+    if saved.metrics_features.iter().any(|known| known == feature) {
+        return false;
+    }
+    saved.metrics_features.push(feature.to_string());
+    state::save_state(state_dir, &saved).is_ok()
+}
+
+/// Sends `{ event: "feature_use", source: "launcher", feature }` in the background, the first
+/// time that day. One that gets lost on the way is not sent again: a count may be low, never high.
+pub fn send_feature_ping(
+    state_dir: PathBuf,
+    feature: &str,
+    api_base: String,
+    policy: ApiHostPolicy,
+) {
+    if !first_use_today(&state_dir, feature, current_unix_secs()) {
+        return;
+    }
+    let payload = MetricsPingPayload::feature_use(feature);
+    tauri::async_runtime::spawn(async move {
+        let _ = post_metrics_ping(&api_base, policy, &payload).await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +369,33 @@ mod tests {
             saved_day2.metrics_daily_token.as_deref(),
             Some(token2.as_str())
         );
+    }
+
+    #[test]
+    fn a_feature_counts_once_a_day_and_only_from_the_list() {
+        let dir = TempDir::new("features");
+        let day1 = 1_798_070_400;
+        assert!(first_use_today(dir.path(), "play", day1));
+        assert!(!first_use_today(dir.path(), "play", day1 + 3_600));
+        assert!(first_use_today(dir.path(), "search", day1 + 3_600));
+        assert!(!first_use_today(dir.path(), "C:\\Users\\me", day1));
+        assert!(first_use_today(dir.path(), "play", day1 + 86_400));
+
+        let json = serde_json::to_value(MetricsPingPayload::feature_use("play")).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({ "event": "feature_use", "source": "launcher", "feature": "play" })
+        );
+    }
+
+    #[test]
+    fn nothing_counts_without_the_terms_or_when_switched_off() {
+        let mut saved = state::LauncherState::default();
+        assert!(!saved.may_count());
+        saved.terms_accepted_version = state::CURRENT_TERMS_VERSION;
+        assert!(saved.may_count());
+        saved.usage_counts = false;
+        assert!(!saved.may_count());
     }
 
     #[test]

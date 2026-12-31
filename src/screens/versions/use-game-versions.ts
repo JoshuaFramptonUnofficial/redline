@@ -1,3 +1,4 @@
+import { countUse, type Feature } from "@/count-use";
 import { useCallback, useEffect, useState } from "react";
 import type {
   PickedPlace,
@@ -59,12 +60,13 @@ export function useGameVersions(bridge: VersionsBridge): GameVersions {
   }, [bridge, refresh]);
 
   /** Runs one call and shows what came of it. */
-  const run = useCallback(async (call: Promise<VersionResult>) => {
+  const run = useCallback(async (call: Promise<VersionResult>, use?: Feature) => {
     setMessage(null);
     try {
       const result = await call;
       setSnapshot(result.snapshot);
       if (result.outcome === "failed") setMessage(result.reason);
+      else if (use && result.outcome === "done") countUse(use);
     } catch (error) {
       setMessage(words(error));
     } finally {
@@ -98,10 +100,10 @@ export function useGameVersions(bridge: VersionsBridge): GameVersions {
     async keep() {
       setPlace(null);
       setJob({ phase: "copying", id: null, doneBytes: 0, totalBytes: 0 });
-      await run(bridge.keep());
+      await run(bridge.keep(), "version_kept");
     },
     cancel: () => void bridge.cancel(),
-    addExisting: () => run(bridge.addExisting()),
+    addExisting: () => run(bridge.addExisting(), "version_added"),
     async check(id) {
       setMessage(null);
       setJob({ phase: "checking", id, doneBytes: 0, totalBytes: 0 });

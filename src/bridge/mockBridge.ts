@@ -788,7 +788,7 @@ function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): S
 
   async function snapshot(): Promise<SetupSnapshot> {
     return {
-      termsVersion: 4,
+      termsVersion: 5,
       termsAcceptedVersion,
       crashReports,
       theme: prefs.theme,
@@ -803,7 +803,7 @@ function createMockSetup(load: () => Promise<unknown>, prefs: MockPrefsState): S
   return {
     state: snapshot,
     async acceptTerms(nextCrashReports: boolean): Promise<SetupSnapshot> {
-      termsAcceptedVersion = 4;
+      termsAcceptedVersion = 5;
       crashReports = nextCrashReports;
       return snapshot();
     },
@@ -900,6 +900,7 @@ function createMockSettings(prefs: MockPrefsState): SettingsBridge {
         autoDownloadLauncherUpdates: nextAutoDownload,
         skippedUpdateVersion: nextSkippedVersion,
         minimizeOnPlay: next.minimizeOnPlay ?? current.minimizeOnPlay ?? false,
+        usageCounts: next.usageCounts ?? current.usageCounts ?? true,
       };
       return { ...current };
     },
@@ -2132,6 +2133,7 @@ export function createMockBridge(
     downloadCounts: async () => ({}),
     metrics: {
       pingLauncherOpen: async () => {},
+      pingFeature: async (feature) => console.debug("counted:", feature),
       pingModView: async () => {},
     },
     account: {

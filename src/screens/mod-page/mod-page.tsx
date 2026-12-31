@@ -1,3 +1,4 @@
+import { countUse } from "@/count-use";
 import { isBrokenOn } from "@/catalogue/broken-builds";
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
@@ -1233,7 +1234,10 @@ export function ModPage({
                   <IconButton
                     icon={linkCopied ? Check : Link}
                     label={linkCopied ? "Copied" : "Copy link"}
-                    onClick={() => void copyTextToClipboard(pageLink).then(setLinkCopied)}
+                    onClick={() => {
+                      countUse("copy_link");
+                      void copyTextToClipboard(pageLink).then(setLinkCopied);
+                    }}
                   />
                 )}
                 {onReportBug && !localOnly && (

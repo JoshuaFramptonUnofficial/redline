@@ -1,3 +1,4 @@
+import { countUse, sendCountsTo, type Feature } from "@/count-use";
 import { isBrokenOn } from "@/catalogue/broken-builds";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compass, Home, LayoutGrid, MessageSquare, SquareTerminal } from "lucide-react";
@@ -160,6 +161,8 @@ const DEFAULT_UPDATE_PREFS: UpdatePreferences = {
   saveVersionWarning: false,
 };
 
+sendCountsTo((feature) => void bridge.metrics.pingFeature(feature).catch(() => {}));
+
 const DEFAULT_SETTINGS: LauncherSettings = {
   startPage: "home",
   glassEnabled: true,
@@ -219,6 +222,14 @@ interface ListPromptState {
   /** A second way to go on, such as installing without what is only recommended. */
   other?: { label: string; onProceed: () => void };
 }
+
+/** The pages whose use is counted. */
+const COUNTED_PAGES: Readonly<Record<string, Feature | undefined>> = {
+  browse: "browse_page",
+  "my-mods": "my_mods_page",
+  reports: "reports_page",
+  openrh: "openrh_page",
+};
 
 /** The id of the notice that a mod runs better with OpenRH; the listing's id follows. */
 const EXTRAS_NOTICE = "better-with-openrh:";
@@ -1247,6 +1258,7 @@ export default function App() {
   );
 
   const executeRemove = useCallback(async (modId: string, isLocalOnly: boolean) => {
+    countUse("remove");
     try {
       const extraKind = extraKindsRef.current.get(modId);
       const result =
@@ -2159,6 +2171,7 @@ export default function App() {
     async (input: Parameters<typeof bridge.reports.submit>[0]) => {
       const res = await bridge.reports.submit(input);
       if (res.outcome === "submitted" || res.outcome === "queued") {
+        countUse("report");
         void Promise.all([
           bridge.reports.myReports().catch(() => null),
           bridge.reports.counts().catch(() => null),
@@ -2568,6 +2581,7 @@ export default function App() {
   const handleRequestInstall = useCallback(
     (modId: string, version: string | null) => {
       const isAlreadyInstalled = installedById.has(modId);
+      countUse(isAlreadyInstalled ? "update" : "install");
       const listing = allListings.find((item) => item.id === modId);
       if (listing?.packOnly) {
         // Its page offers no Install, and Rust refuses it too: this is the last guard.
@@ -2636,6 +2650,7 @@ export default function App() {
         if (extras && (!isAlreadyInstalled || !askedExtras.has(modId))) {
           const start = (withExtras: boolean) => {
             markExtrasAsked(modId);
+            countUse(withExtras ? "with_openrh" : "without_openrh");
             queueOrStartTarget(
               withExtras || listing.kind !== "mod" || planHasWork(plan)
                 ? {
@@ -2699,6 +2714,7 @@ export default function App() {
   const handleRequestInstallPack = useCallback(
     (packId: string, partIds: string[]) => {
       const hasAnyInstalled = partIds.some((id) => installedById.has(id));
+      countUse(hasAnyInstalled ? "update" : "install");
       const pack = allListings.find((item) => item.id === packId && item.kind === "pack");
       if (pack) {
         const plan = planPackRequiredDependencies(
@@ -3106,6 +3122,8 @@ export default function App() {
     setReportFormOpen(false);
     setSupportOpen(false);
     setActivePage(pageId);
+    const page = COUNTED_PAGES[pageId];
+    if (page) countUse(page);
   }, []);
 
   const persistUpdatePrefs = useCallback((next: UpdatePreferences) => {
@@ -3238,6 +3256,7 @@ export default function App() {
         void refreshMods();
         return fail(typeof error === "string" ? error : "Could not apply that loadout.");
       }
+      countUse("loadout");
       return { appliedCount: wanted.size - missingModIds.length, missingModIds };
     },
     [allListings, setEnabledById, refreshMods],
@@ -3295,6 +3314,19 @@ export default function App() {
   );
 
   // A mod that updated itself never went through the question at Install, so it is said here, once.
+  // What this launcher has, once a day: the counterpart to what is pressed.
+  const signedIn = accountId !== null;
+  const hasOpenRh = installedById.get(OPENRH_LISTING_ID)?.enabled ?? false;
+  const hasKeptVersion = gameVersions.snapshot.kept.length > 0;
+  const autoUpdateOn = updatePrefs.autoUpdateEnabled;
+  useEffect(() => {
+    if (!termsAccepted) return;
+    if (signedIn) countUse("signed_in");
+    if (hasOpenRh) countUse("has_openrh");
+    if (hasKeptVersion) countUse("has_kept_version");
+    if (autoUpdateOn) countUse("auto_update_on");
+  }, [termsAccepted, signedIn, hasOpenRh, hasKeptVersion, autoUpdateOn]);
+
   const extrasNotice = useMemo(() => {
     for (const item of installedItems) {
       if (item.listingId === null || !item.enabled) continue;
@@ -3324,6 +3356,7 @@ export default function App() {
   // antivirus program took. Files the player changed are left alone.
   const handleCheckFiles = useCallback(
     async (listing: CatalogueListing) => {
+      countUse("check_files");
       const { id, title } = listing;
       const say = (text: string) => setDefenderNotices((prev) => ({ ...prev, [id]: text }));
       const files = (count: number) => (count === 1 ? "1 file" : `${count} files`);
@@ -3861,6 +3894,7 @@ export default function App() {
     void bridge.mods
       .launchGame()
       .then(() => {
+        countUse(keptGame === null ? "play" : "play_kept");
         if (settingsRef.current.minimizeOnPlay) void bridge.window.minimize();
         setLaunchPolling(true);
         window.setTimeout(() => setLaunchPolling(false), POST_LAUNCH_POLL_MS);
@@ -4122,6 +4156,7 @@ export default function App() {
         onNavigate={(pageId) => leaveGuard(() => handleNavigate(pageId))}
         onCloseWindow={() => leaveGuard(() => void bridge.window.close())}
         onSettings={() => {
+          countUse("settings");
           setSettingsAtVersions(false);
           setSettingsOpen(true);
           void gameVersions.refresh();

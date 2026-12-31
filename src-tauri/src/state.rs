@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 /// The version of the terms text bundled in this launcher.
-pub const CURRENT_TERMS_VERSION: u32 = 4;
+pub const CURRENT_TERMS_VERSION: u32 = 5;
 
 /// Name of the JSON file inside Redline's local config directory.
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -207,6 +207,15 @@ pub struct LauncherState {
     /// Minimise Redline when Play starts the game.
     #[serde(default)]
     pub minimize_on_play: bool,
+    /// The anonymous usage counts (`metrics.rs`). On unless the player switched them off.
+    #[serde(default = "default_true")]
+    pub usage_counts: bool,
+    /// UTC date (`YYYY-MM-DD`) that `metrics_features` belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_features_day: Option<String>,
+    /// The features already counted on that day: each is sent once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics_features: Vec<String>,
     /// UTC date (`YYYY-MM-DD`) that `metrics_daily_token` was generated for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_token_day: Option<String>,
@@ -227,6 +236,14 @@ pub struct LauncherState {
     /// The folder of a copy that is being made. Still there at the next start, it was cut off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished_version_copy: Option<String>,
+}
+
+impl LauncherState {
+    /// Whether the anonymous usage counts may be sent: the terms that describe them are
+    /// accepted and the player did not switch them off.
+    pub fn may_count(&self) -> bool {
+        self.usage_counts && self.terms_accepted_version >= CURRENT_TERMS_VERSION
+    }
 }
 
 impl Default for LauncherState {
@@ -266,6 +283,9 @@ impl Default for LauncherState {
             auto_download_launcher_updates: true,
             skipped_update_version: None,
             minimize_on_play: false,
+            usage_counts: true,
+            metrics_features_day: None,
+            metrics_features: Vec::new(),
             metrics_token_day: None,
             metrics_daily_token: None,
             account_prompt_dismissed: false,
@@ -523,6 +543,9 @@ mod tests {
             auto_download_launcher_updates: false,
             skipped_update_version: Some("0.3.0".to_string()),
             minimize_on_play: true,
+            usage_counts: false,
+            metrics_features_day: Some("2026-12-24".to_string()),
+            metrics_features: vec!["play".to_string()],
             metrics_token_day: Some("2026-12-24".to_string()),
             metrics_daily_token: Some("0123456789abcdef0123456789abcdef".to_string()),
             account_prompt_dismissed: true,

@@ -1,3 +1,4 @@
+import { countUse } from "@/count-use";
 import { useMemo, useState } from "react";
 import { CloudOff, LayoutGrid, LayoutList, RefreshCw, Search } from "lucide-react";
 import type {
@@ -319,7 +320,10 @@ export function BrowsePage({
         <div className="flex flex-wrap items-center gap-3">
           <TextField
             value={filters.search}
-            onChange={(search) => setFilters((prev) => ({ ...prev, search }))}
+            onChange={(search) => {
+              if (search && !filters.search) countUse("search");
+              setFilters((prev) => ({ ...prev, search }));
+            }}
             leadingIcon={Search}
             placeholder="Search mods"
             aria-label="Search mods"

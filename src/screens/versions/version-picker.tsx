@@ -1,7 +1,15 @@
-import { Check, ChevronUp, HardDriveDownload, Settings } from "lucide-react";
+import { countUse } from "@/count-use";
+import { Check, ChevronUp, HardDriveDownload, Plus, Settings } from "lucide-react";
 import type { VersionsSnapshot } from "@/bridge/openrh";
 import { Button, IconButton, Menu } from "@/parts/controls";
-import { buildToKeep, hasVersionChoice, MANAGE, pickedLabel, versionChoices } from "./versions-logic";
+import {
+  buildToKeep,
+  hasVersionChoice,
+  invitesFirstCopy,
+  MANAGE,
+  pickedLabel,
+  versionChoices,
+} from "./versions-logic";
 
 /** Goes to the same place as `MANAGE`, where the copy is made. */
 const KEEP_FIRST = "keep-first";
@@ -15,6 +23,19 @@ export interface VersionPickerProps {
 
 /** The small button beside Play that says which game version it starts, and changes it. */
 export function VersionPicker({ versions, onSelect, onManage }: VersionPickerProps) {
+  if (invitesFirstCopy(versions)) {
+    return (
+      <IconButton
+        icon={Plus}
+        label="Keep this game version"
+        className="border-line bg-raised hover:bg-raised-hover"
+        onClick={() => {
+          countUse("versions_plus");
+          onManage();
+        }}
+      />
+    );
+  }
   if (!hasVersionChoice(versions)) return null;
   const label = pickedLabel(versions);
   const unkept = buildToKeep(versions);

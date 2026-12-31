@@ -295,6 +295,16 @@ export function SettingsSheet({
               label="Crash reports"
             />
           </Row>
+          <Row
+            title="Usage counts"
+            detail="Anonymous: which parts of Redline are used, once a day each. Never who or on which PC."
+          >
+            <Switch
+              checked={settings.usageCounts ?? true}
+              onChange={(usageCounts) => onChangeSettings({ ...settings, usageCounts })}
+              label="Usage counts"
+            />
+          </Row>
         </Group>
 
         <Group title="Updates">
