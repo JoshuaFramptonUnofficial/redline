@@ -2525,6 +2525,21 @@ async fn restart_to_install_update(app: tauri::AppHandle) -> Result<(), String> 
     }
 }
 
+/// The version of an installed tool or overlay, as Redline wrote it down after the install.
+fn installed_extra_version(saved: &state::LauncherState, kind: &str, id: &str) -> Option<String> {
+    match kind {
+        "tool" => saved
+            .installed_tools
+            .get(id)
+            .map(|tool| tool.version.clone()),
+        "overlay" => saved
+            .installed_overlays
+            .get(id)
+            .map(|overlay| overlay.version.clone()),
+        _ => None,
+    }
+}
+
 /// Logs and maps the pipeline outcome of a Tool or Overlay install to the interface's
 /// result. `kind` is `"tool"` or `"overlay"`.
 fn map_extra_install_outcome(
@@ -2543,6 +2558,9 @@ fn map_extra_install_outcome(
             defender_notice,
         } => {
             logging::log_event(dir, action, &[(kind, id), ("outcome", "ok")]);
+            if let Some(version) = installed_extra_version(&state::load_state(dir), kind, id) {
+                spawn_report_verified_download(id.to_string(), version);
+            }
             mods::InstallModResult::Installed {
                 snapshot,
                 scanned,
@@ -3692,6 +3710,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installed_overlay_or_tool_reports_its_own_version() {
+        let mut saved = crate::state::LauncherState::default();
+        saved.installed_overlays.insert(
+            "reshade".to_string(),
+            serde_json::from_str(
+                r#"{"id":"reshade","version":"6.9.0","sha256":"","sizeBytes":1,"installedAt":""}"#,
+            )
+            .expect("overlay record"),
+        );
+        let version = |kind, id| super::installed_extra_version(&saved, kind, id);
+        assert_eq!(version("overlay", "reshade").as_deref(), Some("6.9.0"));
+        assert_eq!(version("tool", "reshade"), None);
+        assert_eq!(version("overlay", "openrh"), None);
+    }
 
     #[test]
     fn catalogue_status_serializes_expired_for_downloads_in_camel_case() {

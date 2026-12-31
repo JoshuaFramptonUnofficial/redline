@@ -5,6 +5,7 @@ import type {
   InstallProgressEvent,
   PausedDownloadInfo,
 } from "@/bridge/types";
+import { creatorLine } from "@/catalogue/creators";
 import type { InstalledItem } from "@/catalogue/installed-match";
 import { listingLabels } from "@/catalogue/labels";
 import { EmptyState, SectionTitle } from "@/parts/blocks";
@@ -390,7 +391,7 @@ export function BrowsePage({
                 <Tile
                   key={listing.id}
                   title={listing.title}
-                  creator={listing.creator}
+                  creator={creatorLine(listing)}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
                   labels={listingLabels(listing)}
@@ -419,7 +420,7 @@ export function BrowsePage({
                 <TileRow
                   key={listing.id}
                   title={listing.title}
-                  creator={listing.creator}
+                  creator={creatorLine(listing)}
                   picture={resolvePictureUrl(listing.screenshots[0])}
                   version={version}
                   labels={listingLabels(listing)}

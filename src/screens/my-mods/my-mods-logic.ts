@@ -1,4 +1,5 @@
 import { isBrokenOn } from "@/catalogue/broken-builds";
+import { creatorLine } from "@/catalogue/creators";
 import type {
   GameFolderDetection,
   InstallProgressEvent,
@@ -745,7 +746,7 @@ export function buildInstalledModEntries({
       listing,
       unknown: false,
       title: listing.title,
-      creator: listing.creator,
+      creator: creatorLine(listing),
       picture: resolvePictureUrl(listing.screenshots[0]),
       version: packState.version,
       kind: "pack",
@@ -842,8 +843,9 @@ export function buildInstalledModEntries({
       unknown: false,
       title: listing?.title ?? (item.displayName.trim() || item.id),
       creator:
-        listing?.creator ??
-        (item.author.trim() || (catalogueUnavailable ? "" : unlistedCreator(kind))),
+        listing
+          ? creatorLine(listing)
+          : item.author.trim() || (catalogueUnavailable ? "" : unlistedCreator(kind)),
       picture: listing ? resolvePictureUrl(listing.screenshots[0]) : "",
       version,
       kind,
@@ -1110,7 +1112,7 @@ export function buildGameFolderFindings(
     matches.push({
       listingId: listing.id,
       title: listing.title,
-      creator: listing.creator,
+      creator: creatorLine(listing),
       fileCount: found.fileCount,
     });
   }

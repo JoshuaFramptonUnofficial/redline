@@ -1,3 +1,4 @@
+import { creatorLine } from "@/catalogue/creators";
 import type { InstalledModsSnapshot } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 
@@ -40,7 +41,7 @@ export function updateRememberedNames(
   const next: Record<string, { title: string; creator: string }> = {};
   for (const { id } of [...(snapshot.tools ?? []), ...(snapshot.overlays ?? [])]) {
     const listing = listings.find((entry) => entry.id === id);
-    const name = listing ? { title: listing.title, creator: listing.creator } : names[id];
+    const name = listing ? { title: listing.title, creator: creatorLine(listing) } : names[id];
     if (name) next[id] = name;
   }
   return JSON.stringify(next) === JSON.stringify(names) ? names : next;

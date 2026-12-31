@@ -1,3 +1,4 @@
+import { creatorLine } from "@/catalogue/creators";
 import type { InstalledModInfo, InstalledModsSnapshot } from "@/bridge/types";
 import type { InstalledPresence, RequiredDependencyPlan } from "@/catalogue/dependencies";
 import {
@@ -181,7 +182,7 @@ export function chainExtraItems(
     items.push({
       id: step.listingId,
       title: listing?.title ?? step.listingId,
-      creator: listing?.creator ?? "an unknown creator",
+      creator: listing ? creatorLine(listing) : "an unknown creator",
       kind: step.kind,
     });
   }

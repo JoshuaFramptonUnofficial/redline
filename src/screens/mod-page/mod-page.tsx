@@ -1,5 +1,5 @@
 import { isBrokenOn } from "@/catalogue/broken-builds";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Calendar,
   Check,
@@ -31,6 +31,7 @@ import type {
   InstalledModInfo,
   PausedDownloadInfo,
 } from "@/bridge/types";
+import { creatorJoint, creatorNames } from "@/catalogue/creators";
 import { listingLabels } from "@/catalogue/labels";
 import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -1083,6 +1084,7 @@ export function ModPage({
       : null;
 
   const pageLink = localOnly ? null : modPageLink(listing);
+  const creators = creatorNames(listing);
   const showPictureGallery = !localOnly || galleryPictures.length > 0 || Boolean(galleryVideo);
 
   return (
@@ -1112,13 +1114,15 @@ export function ModPage({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-second">
-                  <span className="text-body text-text">{listing.creator}</span>
-                  {listing.coOwners.length > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>with {listing.coOwners.join(", ")}</span>
-                    </>
-                  )}
+                  <span>
+                    {localOnly ? "" : creators.length > 1 ? "Creators: " : "Creator: "}
+                    {creators.map((name, index) => (
+                      <Fragment key={name}>
+                        {creatorJoint(index, creators.length)}
+                        <strong className="font-semibold text-text">{name}</strong>
+                      </Fragment>
+                    ))}
+                  </span>
                   {headerVersion && (
                     <>
                       <span aria-hidden="true">·</span>

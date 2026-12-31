@@ -258,6 +258,21 @@ describe("a version pulled as unsafe", () => {
   });
 });
 
+describe("who made it", () => {
+  const text = (html: string) => html.replace(/<[^>]+>/g, "");
+
+  it("names the owner and every co-owner, each in bold", () => {
+    const html = render({ listing: listing({ creator: "Ann", coOwners: ["Ben"] }) });
+    expect(text(html)).toContain("Creators: Ann &amp; Ben");
+    expect(html).toMatch(/<strong[^>]*>Ann<\/strong>/);
+    expect(html).toMatch(/<strong[^>]*>Ben<\/strong>/);
+  });
+
+  it("says Creator for one", () => {
+    expect(text(render({ listing: listing({ creator: "Ann" }) }))).toContain("Creator: Ann");
+  });
+});
+
 describe("a mod Redline does not know", () => {
   it("shows the file's own words and author, never the store's", () => {
     const local = listing({

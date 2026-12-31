@@ -6,7 +6,7 @@ import { updateRememberedNames } from "./remembered-names";
 const snapshot = (...ids: string[]) =>
   ({ tools: [], overlays: ids.map((id) => ({ id })) }) as unknown as InstalledModsSnapshot;
 const listing = (id: string, title: string) =>
-  ({ id, title, creator: "Ann" }) as CatalogueListing;
+  ({ id, title, creator: "Ann", coOwners: [] as string[] }) as unknown as CatalogueListing;
 
 describe("updateRememberedNames", () => {
   it("keeps the name of an add-on that left the list, while it is installed", () => {
