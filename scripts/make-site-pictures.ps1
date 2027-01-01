@@ -7,7 +7,7 @@
 #
 # Nothing is installed for this: it uses the picture components Windows already has.
 param(
-    [string]$Source = 'V:\WotWDev\2005\wotw-mods-site\assets\revive',
+    [string]$Source = 'V:\WotWDev\05\site\assets\revive',
     [string]$Out = (Join-Path $PSScriptRoot '..\src\parts\parts-page\pictures'),
     [int]$Width = 960
 )

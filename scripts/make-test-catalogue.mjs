@@ -432,7 +432,7 @@ const LISTING_SPECS = [
 ];
 
 // Real-only developer window catalogue: Project 05 Revive alone, using its real
-// description, version history and screenshot slots from 2005/wotw-mods-site.
+// description, version history and screenshot slots from 05/site.
 // No made-up mod is shown in the real window (docs/PLAN-04-BROWSE-AND-MOD-PAGE.md, D1).
 const DEV_BROWSE_BUILDS = [
   { build: 26369083, date: "2026-11-03", label: null },
