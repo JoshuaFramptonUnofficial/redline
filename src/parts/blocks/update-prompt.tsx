@@ -2,11 +2,18 @@ import { useEffect } from "react";
 import { Download, RotateCw, ShieldAlert, X } from "lucide-react";
 import { Button, IconButton } from "@/parts/controls";
 
+const PACKAGED_UPDATE_NOTE =
+  "A new version is out. Update it the way you installed Redline.";
+
 export interface UpdatePromptProps {
   open: boolean;
   version: string;
   notes: string;
   required?: boolean;
+  downloaded?: boolean;
+  progress?: number | null;
+  updateByHand?: boolean;
+  onDownload?: () => void;
   onRestartAndInstall: () => void;
   onSkip: () => void;
   onClose: () => void;
@@ -31,7 +38,7 @@ function EscapeKeyListener({ active, onEscape }: { active: boolean; onEscape: ()
 }
 
 /**
- * Discord-style modal announcing a downloaded, verified Redline update ready to install.
+ * Discord-style modal announcing a Redline update when available, downloading, or verified and ready.
  * Optional updates can be skipped permanently or dismissed for this session via X / Escape / backdrop;
  * required security updates hide Skip and X and block dismissal.
  */
@@ -40,6 +47,10 @@ export function UpdatePrompt({
   version,
   notes,
   required = false,
+  downloaded = true,
+  progress = null,
+  updateByHand = false,
+  onDownload,
   onRestartAndInstall,
   onSkip,
   onClose,
@@ -47,10 +58,24 @@ export function UpdatePrompt({
   if (!open) return null;
 
   const trimmedNotes = notes.trim();
-  const title = required ? "Redline update required" : `Redline ${version} is ready`;
-  const subtitle = required
-    ? `Redline ${version} includes a required security update and must be installed before continuing.`
-    : "Downloaded and verified in the background.";
+  const isDownloading = !downloaded && !updateByHand && progress !== null && progress !== undefined;
+  const clampedProgress = isDownloading ? Math.min(100, Math.max(0, Math.round(progress))) : 0;
+
+  const title = required
+    ? "Redline update required"
+    : downloaded
+      ? `Redline ${version} is ready`
+      : `Redline ${version} is available`;
+
+  const subtitle = downloaded
+    ? required
+      ? `Redline ${version} includes a required security update and must be installed before continuing.`
+      : "Downloaded and verified in the background."
+    : updateByHand
+      ? PACKAGED_UPDATE_NOTE
+      : isDownloading
+        ? `Downloading update in the background\u2026 ${clampedProgress}%`
+        : "A new version of Redline is ready to download.";
 
   return (
     <div
@@ -101,6 +126,21 @@ export function UpdatePrompt({
             </div>
           </div>
 
+          {isDownloading ? (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={clampedProgress}
+              className="h-1.5 w-full overflow-hidden rounded-full bg-raised"
+            >
+              <div
+                className="h-full rounded-full bg-red transition-[width] duration-150"
+                style={{ width: `${clampedProgress}%` }}
+              />
+            </div>
+          ) : null}
+
           {trimmedNotes ? (
             <div className="flex flex-col gap-1.5">
               <span className="headline text-label tracking-label text-second">What&apos;s new</span>
@@ -116,9 +156,25 @@ export function UpdatePrompt({
                 Skip
               </Button>
             )}
-            <Button variant="primary" icon={RotateCw} onClick={onRestartAndInstall}>
-              Restart and install
-            </Button>
+            {downloaded ? (
+              <Button variant="primary" icon={RotateCw} onClick={onRestartAndInstall}>
+                Restart and install
+              </Button>
+            ) : updateByHand ? (
+              !required ? (
+                <Button variant="primary" onClick={onClose}>
+                  Close
+                </Button>
+              ) : null
+            ) : isDownloading ? (
+              <Button variant="primary" icon={Download} disabled>
+                Downloading…
+              </Button>
+            ) : (
+              <Button variant="primary" icon={Download} onClick={onDownload}>
+                Download update
+              </Button>
+            )}
           </div>
         </div>
       </div>

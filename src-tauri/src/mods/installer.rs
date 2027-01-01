@@ -2784,7 +2784,7 @@ where
             }
             true
         }
-        DefenderAction::ScanAnyway => false,
+        DefenderAction::ScanAnyway | DefenderAction::WithoutScan => false,
     };
 
     let messages = DownloadMessages::addon(excluded_defender);
@@ -2849,7 +2849,7 @@ where
                 }
             }
         }
-        DefenderAction::AddException => (false, None),
+        DefenderAction::AddException | DefenderAction::WithoutScan => (false, None),
     };
 
     if stop_check.is_cancelled() {
@@ -3070,7 +3070,7 @@ where
                 }
                 true
             }
-            DefenderAction::ScanAnyway => false,
+            DefenderAction::ScanAnyway | DefenderAction::WithoutScan => false,
         }
     };
 
@@ -3138,7 +3138,7 @@ where
                 }
             }
         }
-        DefenderAction::AddException => (false, None),
+        DefenderAction::AddException | DefenderAction::WithoutScan => (false, None),
     };
 
     if stop_check.is_cancelled() {
@@ -4147,6 +4147,85 @@ mod resume_tests {
     #[test]
     fn an_overlay_downloads_and_unpacks_inside_its_excluded_folder() {
         install_addon_with_exception(ListingKind::Overlay, "crow.reshade");
+    }
+
+    #[test]
+    fn installing_addons_without_scan_calls_neither_scanner_nor_excluder() {
+        for (kind, id) in [
+            (ListingKind::Tool, "crow.noscan-tool"),
+            (ListingKind::Overlay, "crow.noscan-overlay"),
+        ] {
+            let dir = TempDir::new(id);
+            let root = dir.path().join("Root");
+            let state_dir = dir.path().join("state");
+            let game_dir = dir.path().join("Game");
+            fs::create_dir_all(&game_dir).unwrap();
+            fs::write(game_dir.join(crate::game::GAME_EXE_NAME), b"game").unwrap();
+
+            let archive = build_archive_with("helper.txt", id, 4 * 1024);
+            let (url, server) = scripted_server(&archive, vec![Reply::Serve]);
+            let mut catalogue = catalogue_for(id, &archive, url);
+            catalogue.listings[0].kind = kind;
+
+            let scanner: DefenderScannerFn =
+                Arc::new(|_| panic!("WithoutScan must not call defender_scanner"));
+            let excluder: DefenderExcluderFn =
+                Arc::new(|_| panic!("WithoutScan must not call defender_excluder"));
+
+            let outcome = if kind == ListingKind::Tool {
+                run_rt(install_tool_into_dirs(
+                    &root,
+                    &state_dir,
+                    &catalogue,
+                    1_798_070_400,
+                    Some(27_174_492),
+                    id,
+                    None,
+                    DefenderAction::WithoutScan,
+                    true,
+                    HostPolicy::LoopbackOnly,
+                    None,
+                    scanner,
+                    excluder,
+                    |_| {},
+                ))
+            } else {
+                run_rt(install_overlay_into_dirs(
+                    &root,
+                    Some(&game_dir),
+                    &state_dir,
+                    &catalogue,
+                    1_798_070_400,
+                    Some(27_174_492),
+                    id,
+                    None,
+                    DefenderAction::WithoutScan,
+                    false,
+                    true,
+                    HostPolicy::LoopbackOnly,
+                    None,
+                    || false,
+                    scanner,
+                    excluder,
+                    false,
+                    &mut OverlayInstallExtras::default(),
+                    |_| {},
+                ))
+            };
+            server.join().unwrap();
+            assert_eq!(outcome, INSTALLED_UNSCANNED);
+
+            let saved = state::load_state(&state_dir);
+            if kind == ListingKind::Tool {
+                let rec = saved.installed_tools.get(id).expect("saved tool");
+                assert!(!rec.scanned);
+                assert!(!rec.excluded_defender);
+            } else {
+                let rec = saved.installed_overlays.get(id).expect("saved overlay");
+                assert!(!rec.scanned);
+                assert!(!rec.excluded_defender);
+            }
+        }
     }
 
     #[test]

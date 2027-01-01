@@ -136,6 +136,71 @@ describe("UpdatePrompt", () => {
     (restartBtn?.props as { onClick?: () => void }).onClick?.();
     expect(onRestartAndInstall).toHaveBeenCalledTimes(1);
   });
+
+  it("renders pre-download, live background progress bar, and packaged-install states when downloaded is false", () => {
+    const onDownload = vi.fn();
+    const onClose = vi.fn();
+
+    const availableProps = {
+      open: true,
+      version: "0.4.2",
+      notes: "Instant update prompt.",
+      downloaded: false,
+      progress: null,
+      onDownload,
+      onRestartAndInstall: () => {},
+      onSkip: () => {},
+      onClose,
+    };
+    const availableHtml = renderToStaticMarkup(createElement(UpdatePrompt, availableProps));
+    expect(availableHtml).toContain("Redline 0.4.2 is available");
+    expect(availableHtml).toContain("A new version of Redline is ready to download.");
+    expect(availableHtml).toContain("Download update");
+    expect(availableHtml).not.toContain('role="progressbar"');
+
+    const availableElements = collectElements(UpdatePrompt(availableProps));
+    const downloadBtn = availableElements.find(
+      (el) => el.type === Button && (el.props as { children?: unknown }).children === "Download update",
+    );
+    expect(downloadBtn).toBeDefined();
+    (downloadBtn?.props as { onClick?: () => void }).onClick?.();
+    expect(onDownload).toHaveBeenCalledTimes(1);
+
+    const downloadingProps = {
+      ...availableProps,
+      progress: 42,
+    };
+    const downloadingHtml = renderToStaticMarkup(createElement(UpdatePrompt, downloadingProps));
+    expect(downloadingHtml).toContain("Redline 0.4.2 is available");
+    expect(downloadingHtml).toContain("Downloading update in the background\u2026 42%");
+    expect(downloadingHtml).toContain('role="progressbar"');
+    expect(downloadingHtml).toContain('aria-valuenow="42"');
+    expect(downloadingHtml).toContain("width:42%");
+    expect(downloadingHtml).toContain("Downloading\u2026");
+
+    const downloadingElements = collectElements(UpdatePrompt(downloadingProps));
+    const downloadingBtn = downloadingElements.find(
+      (el) => el.type === Button && (el.props as { children?: unknown }).children === "Downloading\u2026",
+    );
+    expect((downloadingBtn?.props as { disabled?: boolean }).disabled).toBe(true);
+
+    const packagedProps = {
+      ...availableProps,
+      updateByHand: true,
+    };
+    const packagedHtml = renderToStaticMarkup(createElement(UpdatePrompt, packagedProps));
+    expect(packagedHtml).toContain("Redline 0.4.2 is available");
+    expect(packagedHtml).toContain("A new version is out. Update it the way you installed Redline.");
+    expect(packagedHtml).toContain(">Close<");
+
+    const packagedElements = collectElements(UpdatePrompt(packagedProps));
+    const closePrimaryBtn = packagedElements.find(
+      (el) => el.type === Button && (el.props as { children?: unknown }).children === "Close",
+    );
+    expect(closePrimaryBtn).toBeDefined();
+    (closePrimaryBtn?.props as { onClick?: () => void }).onClick?.();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("UpdateInstallingScreen", () => {

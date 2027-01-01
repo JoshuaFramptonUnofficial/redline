@@ -15,6 +15,7 @@ export {
   type ChainEnable,
   type ChainKind,
   type ChainStep,
+  type DefenderHeadsUpContext,
   type InstallChain,
 } from "./install-chain";
 export {

@@ -366,10 +366,10 @@ export type InstallModResult =
   | { outcome: "failed"; reason: string; snapshot: InstalledModsSnapshot };
 
 /**
- * How the player answered the Tool/Overlay Defender heads-up: scan the download, or add a Windows
- * Defender exclusion first (done by `addDefenderException`, never silently skipped).
+ * How the player answered the Tool/Overlay Defender heads-up: scan the download with Windows
+ * Defender (`"scan"`), install right away without scanning (`"withoutScan"`), or legacy `"exception"`.
  */
-export type DefenderChoice = "scan" | "exception";
+export type DefenderChoice = "scan" | "withoutScan" | "exception";
 
 /** What a Defender exclusion is for; Rust derives the folders itself (F13). */
 export type DefenderExceptionTarget = { kind: "tool" | "overlay"; id: string };
@@ -488,6 +488,8 @@ export interface ModsBridge {
    * never moved, and it is recorded as on with the version "unknown". Needs the game closed.
    */
   adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult>;
+  /** Computes the exact folder paths for manual Windows Defender exclusions (no PowerShell or UAC). */
+  getDefenderExceptionFolders(targets: DefenderExceptionTarget[]): Promise<string[]>;
   /** Asks Windows for administrator rights (UAC, once for all of them); may come back cancelled. */
   addDefenderException(targets: DefenderExceptionTarget[]): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;

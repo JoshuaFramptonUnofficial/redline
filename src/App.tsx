@@ -10,7 +10,6 @@ import type {
   CacheStatus,
   CatalogueStatus,
   DefenderChoice,
-  DefenderExceptionResult,
   DefenderExceptionTarget,
   DefenderPreference,
   DownloadCountsRecord,
@@ -97,7 +96,6 @@ import {
   chainExtraItems,
   chainNeedsDefenderHeadsUp,
   describeClash,
-  describeExceptionFolders,
   describeKeptFiles,
   extrasAsked,
   keptFilesOf,
@@ -185,6 +183,7 @@ const EMPTY_MY_REPORTS: MyReportsSnapshot = {
 };
 
 const AUTO_UPDATE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000;
+const LAUNCHER_UPDATE_POLL_MS = 15 * 60 * 1000;
 const POST_LAUNCH_POLL_MS = 24_000;
 
 type QueuedModAction =
@@ -258,13 +257,9 @@ const LINUX_FIRST_RUN = {
 
 const LINUX_WHERE_THINGS_ARE = () => bridge.linux.whereThingsAre();
 
-/** The every-time Defender heads-up for tools and overlays (F14). */
+/** The Defender heads-up for fresh tool and overlay installs (F14). */
 interface ExtrasPromptState {
   chain: InstallChain;
-  error: string | null;
-  /** The folders to leave out by hand, once Windows did not add the exception. */
-  folders?: string[];
-  busy: boolean;
 }
 
 interface LowSpacePromptState {
@@ -434,6 +429,7 @@ export default function App() {
   const [listPrompt, setListPrompt] = useState<ListPromptState | null>(null);
   const [askedExtras, setAskedExtras] = useState(loadExtrasAsked);
   const [extrasPrompt, setExtrasPrompt] = useState<ExtrasPromptState | null>(null);
+  const [extrasExceptionFolders, setExtrasExceptionFolders] = useState<string[]>([]);
   const [lowSpacePrompt, setLowSpacePrompt] = useState<LowSpacePromptState | null>(null);
 
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
@@ -487,6 +483,35 @@ export default function App() {
   const offerClashRef = useRef<(id: string, otherId: string, retry: () => void) => void>(() => {});
   // What tools and overlays were called while they were listed: one that leaves the list keeps it.
   const [extraNames, setExtraNames] = useState(loadRememberedNames);
+
+  const snapshotRef = useRef<SetupSnapshot | null>(snapshot);
+  snapshotRef.current = snapshot;
+  const steamBuildCheckInFlightRef = useRef(false);
+
+  const refreshSteamGameBuild = useCallback(async () => {
+    const current = snapshotRef.current;
+    if (current?.game.status !== "ready" || current.game.source !== "steam") return;
+    if (steamBuildCheckInFlightRef.current) return;
+    steamBuildCheckInFlightRef.current = true;
+    try {
+      const fresh = await bridge.setup.state();
+      setSnapshot((prev) => {
+        if (prev?.game.status !== "ready" || prev.game.source !== "steam") return prev;
+        if (
+          fresh.game.status !== "ready" ||
+          fresh.game.build !== prev.game.build ||
+          fresh.game.updateWaiting !== prev.game.updateWaiting
+        ) {
+          return fresh;
+        }
+        return prev;
+      });
+    } catch {
+      // Keep the last known setup snapshot.
+    } finally {
+      steamBuildCheckInFlightRef.current = false;
+    }
+  }, []);
 
   const refreshMods = useCallback(async () => {
     try {
@@ -596,6 +621,33 @@ export default function App() {
     void checkLauncherUpdate();
   }, [settingsLoaded, checkLauncherUpdate]);
 
+  const updatePollStateRef = useRef({
+    checkingUpdate,
+    updateProgress,
+    launcherUpdate,
+  });
+  updatePollStateRef.current = {
+    checkingUpdate,
+    updateProgress,
+    launcherUpdate,
+  };
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const intervalId = window.setInterval(() => {
+      const current = updatePollStateRef.current;
+      if (
+        current.checkingUpdate ||
+        current.updateProgress !== null ||
+        (current.launcherUpdate?.state === "available" && current.launcherUpdate.downloaded)
+      ) {
+        return;
+      }
+      void checkLauncherUpdate();
+    }, LAUNCHER_UPDATE_POLL_MS);
+    return () => window.clearInterval(intervalId);
+  }, [settingsLoaded, checkLauncherUpdate]);
+
   useEffect(() => bridge.updater.onProgress((percent) => setUpdateProgress(percent)), []);
   useEffect(() => bridge.updater.onReady((status) => setLauncherUpdate(status)), []);
 
@@ -682,6 +734,7 @@ export default function App() {
           bridge.reports.counts().catch(() => null),
         ]).then(([refreshedCatalogue, refreshedCounts, refreshedReportCounts]) => {
           if (cancelled) return;
+          void refreshSteamGameBuild();
           if (refreshedCatalogue.state === "verified" || nextCatalogue.state === "failed") {
             setCatalogueStatus(refreshedCatalogue);
           }
@@ -708,6 +761,7 @@ export default function App() {
     const silentRefresh = () => {
       if (cancelled || document.hidden) return;
       lastCheckedAt = Date.now();
+      void refreshSteamGameBuild();
       void Promise.all([
         bridge.refreshCatalogue(),
         bridge.downloadCounts().catch(() => null),
@@ -738,7 +792,7 @@ export default function App() {
       window.clearInterval(intervalId);
       window.removeEventListener("focus", handleFocus);
     };
-  }, [activePage]);
+  }, [activePage, refreshSteamGameBuild]);
 
   // The server could not be reached: after the PC wakes up that is often only the network coming
   // back. Look again soon, twice, before the minute's own refresh, and as soon as it is back.
@@ -750,10 +804,12 @@ export default function App() {
       quickTriesRef.current = 0;
       return;
     }
-    const lookAgain = () =>
+    const lookAgain = () => {
+      void refreshSteamGameBuild();
       void bridge.refreshCatalogue().then((next) => {
         if (next.state === "verified") setCatalogueStatus(next);
       });
+    };
     window.addEventListener("online", lookAgain);
     const delay: number | undefined = [5_000, 15_000][quickTriesRef.current];
     const timer =
@@ -767,7 +823,7 @@ export default function App() {
       window.removeEventListener("online", lookAgain);
       window.clearTimeout(timer);
     };
-  }, [serverUnreachable, catalogueStatus]);
+  }, [serverUnreachable, catalogueStatus, refreshSteamGameBuild]);
 
   // Track browser/OS online status for offline notices and queued downloads (F8).
   useEffect(() => {
@@ -785,14 +841,15 @@ export default function App() {
     };
   }, []);
 
-  // Re-read Mods\ and profile.json whenever the window returns to the front (F4, §3.2).
+  // Re-read Mods\, profile.json, and Steam's build manifest whenever the window returns to the front (F4, §3.2).
   useEffect(() => {
     function handleWindowFocus() {
       void refreshMods();
+      void refreshSteamGameBuild();
     }
     window.addEventListener("focus", handleWindowFocus);
     return () => window.removeEventListener("focus", handleWindowFocus);
-  }, [refreshMods]);
+  }, [refreshMods, refreshSteamGameBuild]);
 
   // Rust works out the hash of files it has not seen yet in the background; it says so after
   // each one, and the list is read again so the mod is recognised.
@@ -1146,15 +1203,6 @@ export default function App() {
             });
             return;
           }
-          if (result.outcome === "defenderCancelled" && result.uacCancelled) {
-            // Back to the heads-up: never skip Defender silently.
-            setExtrasPrompt({
-              chain: { ...chain, steps: [...remaining] },
-              busy: false,
-              error: "Administrator permission was cancelled \u2014 no exception was added.",
-            });
-            return;
-          }
           if (result.outcome === "conflict" && result.conflictWith) {
             // A fresh install is on this PC by now, only off; an update changed nothing yet.
             const isHereButOff = result.snapshot.overlays?.some(
@@ -1176,7 +1224,7 @@ export default function App() {
             const reason = result.reason;
             setInstallErrors((prev) => ({
               ...prev,
-              [mainId]: step.listingId === mainId ? reason : `${step.listingId}: ${reason}`,
+              [mainId]: step.listingId === mainId ? reason : `${titleOf(step.listingId)}: ${reason}`,
             }));
             // A dropped connection keeps what arrived, and it shows as a paused download.
             void refreshPausedDownloads();
@@ -1254,7 +1302,7 @@ export default function App() {
         });
       }
     },
-    [refreshCache, refreshPausedDownloads],
+    [refreshCache, refreshPausedDownloads, titleOf],
   );
 
   const executeRemove = useCallback(async (modId: string, isLocalOnly: boolean) => {
@@ -1677,11 +1725,11 @@ export default function App() {
     return null;
   }, [loadedCatalogue, catalogueExpired30d, networkOffline, isServerUnreachable, catalogueStale]);
 
-  // Tools and overlays ask about Defender every time; plain mods keep the one-time question.
+  // Fresh tools and overlays ask about Defender; updates and covered packOnly parts skip the popup.
   const startChain = useCallback(
     (chain: InstallChain) => {
-      if (chainNeedsDefenderHeadsUp(chain)) {
-        setExtrasPrompt({ chain, error: null, busy: false });
+      if (chainNeedsDefenderHeadsUp(chain, { listings: allListings, snapshot: modsSnapshot })) {
+        setExtrasPrompt({ chain });
         return;
       }
       // No scanner on Linux, so there is nothing to ask about.
@@ -1690,9 +1738,9 @@ export default function App() {
         setDefenderPrompt({ kind: "chain", chain });
         return;
       }
-      void runChain(chain, "scan", defenderPref.enabled);
+      void runChain(chain, defenderPref.enabled ? "scan" : "withoutScan", defenderPref.enabled);
     },
-    [defenderPref, isLinux, runChain],
+    [allListings, modsSnapshot, defenderPref, isLinux, runChain],
   );
 
   const startTargetWithDefenderCheck = useCallback(
@@ -1902,6 +1950,7 @@ export default function App() {
 
   useEffect(() => {
     const interval = window.setInterval(() => {
+      void refreshSteamGameBuild();
       void Promise.all([
         bridge.refreshCatalogue(),
         bridge.downloadCounts().catch(() => null),
@@ -1911,7 +1960,7 @@ export default function App() {
       });
     }, AUTO_UPDATE_CHECK_INTERVAL_MS);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [refreshSteamGameBuild]);
 
   const installedModIds = useMemo(() => reportableItems.map((item) => item.id), [reportableItems]);
 
@@ -2932,7 +2981,7 @@ export default function App() {
         } else if (target.kind === "pack") {
           void executeInstallPack(target.packId, target.partIds, saved.enabled);
         } else {
-          void runChain(target.chain, "scan", saved.enabled);
+          void runChain(target.chain, saved.enabled ? "scan" : "withoutScan", saved.enabled);
         }
       })
       .catch(() => {
@@ -2942,59 +2991,52 @@ export default function App() {
         } else if (target.kind === "pack") {
           void executeInstallPack(target.packId, target.partIds, scan);
         } else {
-          void runChain(target.chain, "scan", scan);
+          void runChain(target.chain, scan ? "scan" : "withoutScan", scan);
         }
       });
   }, [defenderPrompt, defenderTick, executeInstall, executeInstallPack, runChain]);
 
-  // The every-time heads-up for tools and overlays: Scan anyway, Add exception, or Cancel.
+  useEffect(() => {
+    if (!extrasPrompt || isLinux) {
+      setExtrasExceptionFolders([]);
+      return;
+    }
+    let cancelled = false;
+    const targets = extrasPrompt.chain.steps.flatMap((step): DefenderExceptionTarget[] =>
+      step.kind === "tool" || step.kind === "overlay"
+        ? [{ kind: step.kind, id: step.listingId }]
+        : [],
+    );
+    if (targets.length === 0) {
+      setExtrasExceptionFolders([]);
+      return;
+    }
+    void bridge.mods
+      .getDefenderExceptionFolders(targets)
+      .then((folders) => {
+        if (!cancelled) setExtrasExceptionFolders(folders);
+      })
+      .catch(() => {
+        if (!cancelled) setExtrasExceptionFolders([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [extrasPrompt, isLinux]);
+
+  // The Defender heads-up for fresh tools and overlays: Scan & install, Install without scan, or Cancel.
   const handleExtrasScan = useCallback(() => {
-    if (!extrasPrompt || extrasPrompt.busy) return;
+    if (!extrasPrompt) return;
     const { chain } = extrasPrompt;
     setExtrasPrompt(null);
     void runChain(chain, "scan", defenderPref.enabled);
   }, [extrasPrompt, runChain, defenderPref.enabled]);
 
-  const handleExtrasException = useCallback(async () => {
-    if (!extrasPrompt || extrasPrompt.busy) return;
+  const handleExtrasWithoutScan = useCallback(() => {
+    if (!extrasPrompt) return;
     const { chain } = extrasPrompt;
-    setExtrasPrompt({ chain, error: null, busy: true });
-
-    const targets = chain.steps.flatMap((step): DefenderExceptionTarget[] =>
-      step.kind === "tool" || step.kind === "overlay"
-        ? [{ kind: step.kind, id: step.listingId }]
-        : [],
-    );
-    let result: DefenderExceptionResult;
-    try {
-      result = await bridge.mods.addDefenderException(targets);
-    } catch (error) {
-      result = {
-        outcome: "failed",
-        reason: typeof error === "string" ? error : "Windows would not add the exception.",
-      };
-    }
-    if (result.outcome === "uacCancelled") {
-      // Back to the dialog: never skip Defender silently.
-      setExtrasPrompt({
-        chain,
-        busy: false,
-        error: "Administrator permission was cancelled \u2014 no exception was added.",
-      });
-      return;
-    }
-    if (result.outcome === "failed") {
-      setExtrasPrompt({
-        chain,
-        busy: false,
-        error: `The exception was not added. ${result.reason}`,
-        folders: result.folders,
-      });
-      return;
-    }
-
     setExtrasPrompt(null);
-    void runChain(chain, "exception", defenderPref.enabled);
+    void runChain(chain, "withoutScan", defenderPref.enabled);
   }, [extrasPrompt, runChain, defenderPref.enabled]);
 
   const handleCloseGameAndApply = useCallback(async () => {
@@ -3097,6 +3139,7 @@ export default function App() {
   const handleRefreshCatalogue = useCallback(async () => {
     setRefreshingCatalogue(true);
     try {
+      void refreshSteamGameBuild();
       const [next, counts, nextReportCounts] = await Promise.all([
         bridge.refreshCatalogue(),
         bridge.downloadCounts().catch(() => null),
@@ -3108,7 +3151,7 @@ export default function App() {
     } finally {
       setRefreshingCatalogue(false);
     }
-  }, []);
+  }, [refreshSteamGameBuild]);
 
   const handleRetryCatalogue = useCallback(() => {
     setCatalogueStatus(null);
@@ -3849,7 +3892,9 @@ export default function App() {
     return update.updateWaiting ? update.recommendedVersion : null;
   })();
 
-  const extrasItems = extrasPrompt ? chainExtraItems(extrasPrompt.chain, allListings) : [];
+  const extrasItems = extrasPrompt
+    ? chainExtraItems(extrasPrompt.chain, allListings, modsSnapshot)
+    : [];
   const requiredUpdate =
     launcherUpdate?.state === "available" && launcherUpdate.required ? launcherUpdate : null;
 
@@ -4524,47 +4569,41 @@ export default function App() {
         {listPrompt?.intro}
       </Confirm>
 
-      {/* Every-time Defender heads-up for tools and overlays (F14). */}
+      {/* Defender heads-up for fresh tools and overlays (F14). */}
       <Confirm
         title={
           extrasItems.length === 1 ? `Install ${extrasItems[0].title}?` : "Install these add-ons?"
         }
         open={extrasPrompt !== null}
-        confirmLabel={isLinux ? "Install" : "Scan anyway"}
+        confirmLabel={isLinux ? "Install" : "Scan & install"}
         cancelLabel="Cancel"
-        confirmDisabled={Boolean(extrasPrompt?.busy)}
         secondaryAction={
           isLinux
             ? undefined
             : {
-                label: extrasPrompt?.busy ? "Waiting for Windows\u2026" : "Add exception",
-                onClick: () => void handleExtrasException(),
-                disabled: Boolean(extrasPrompt?.busy),
+                label: "Install without scan",
+                onClick: handleExtrasWithoutScan,
               }
         }
         onConfirm={handleExtrasScan}
-        onCancel={() => {
-          if (!extrasPrompt?.busy) setExtrasPrompt(null);
-        }}
+        onCancel={() => setExtrasPrompt(null)}
         extra={
           <>
             <p className="text-small text-second">
-              {isLinux ? (
-                "No virus scanner is built in on Linux, so this download isn't scanned."
-              ) : (
-                <>
-                  Scan anyway checks the download with Windows Defender and stops if it finds
-                  something known. Add exception asks Windows for administrator permission to leave{" "}
-                  {describeExceptionFolders(extrasItems)}
-                </>
-              )}
+              {isLinux
+                ? "No virus scanner is built in on Linux, so this download isn't scanned."
+                : "Scan & install checks the download with Windows Defender first and stops if it finds a known threat. Install without scan installs right away without scanning."}
             </p>
-            {extrasPrompt?.error ? (
-              <p role="alert" className="text-small text-amber">
-                {extrasPrompt.error}
-              </p>
+            {!isLinux && extrasExceptionFolders.length > 0 ? (
+              <details className="rounded-xl border border-line bg-raised/60 px-3.5 py-2.5 text-small text-second">
+                <summary className="cursor-pointer select-none font-medium text-text">
+                  How to add a Windows Defender exception yourself
+                </summary>
+                <div className="mt-2.5">
+                  <ExceptionByHand folders={extrasExceptionFolders} />
+                </div>
+              </details>
             ) : null}
-            {extrasPrompt?.folders?.length ? <ExceptionByHand folders={extrasPrompt.folders} /> : null}
           </>
         }
       >
@@ -4615,9 +4654,8 @@ export default function App() {
           : null}
       </Confirm>
 
-      {/* Discord-style popup when a verified update is downloaded and ready to install. */}
+      {/* Discord-style popup when a newer Redline update is available, downloading, or ready. */}
       {launcherUpdate?.state === "available" &&
-        launcherUpdate.downloaded &&
         !launcherUpdate.required &&
         installingUpdate === null && (
           <UpdatePrompt
@@ -4627,6 +4665,10 @@ export default function App() {
             }
             version={launcherUpdate.version}
             notes={launcherUpdate.notes}
+            downloaded={launcherUpdate.downloaded}
+            progress={updateProgress}
+            updateByHand={updateByHand}
+            onDownload={() => void downloadLauncherUpdate(launcherUpdate)}
             onRestartAndInstall={handleRestartToUpdate}
             onSkip={() => handleSkipLauncherUpdate(launcherUpdate.version)}
             onClose={() => setDismissedUpdatePromptVersion(launcherUpdate.version)}

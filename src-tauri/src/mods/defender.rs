@@ -20,8 +20,8 @@ pub const DEFENDER_THREAT_MESSAGE: &str =
 pub const DEFENDER_BLOCKED_MESSAGE: &str =
     "Windows Defender blocked this file. It hasn't been installed.";
 
-/// The same for a Tool or overlay, which can be installed with an exception.
-pub const DEFENDER_BLOCKED_ADDON_MESSAGE: &str = "Windows Defender blocked this file. It hasn't been installed. If you trust it, install it again and choose \"Add exception\".";
+/// The same for a Tool or overlay, which can be installed once its folder is excluded in Windows Security.
+pub const DEFENDER_BLOCKED_ADDON_MESSAGE: &str = "Windows Defender blocked this file. It hasn't been installed. If you trust it, add an exclusion for its folder in Windows Security and try again.";
 
 /// `ERROR_VIRUS_INFECTED` and `ERROR_VIRUS_DELETED`.
 const ANTIVIRUS_OS_ERRORS: [i32; 2] = [225, 226];
@@ -139,14 +139,17 @@ pub fn scan_file_with_defender(file_path: &Path) -> DefenderOutcome {
     }
 }
 
-/// Player's explicit choice in the every-time Tool / Overlay Defender dialog (F14).
+/// Player's explicit choice in the Tool / Overlay Defender dialog (F14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DefenderAction {
-    /// "Scan anyway": download, verify, then scan the archive with `MpCmdRun.exe`.
+    /// "Scan & install": download, verify, then scan the archive with `MpCmdRun.exe`.
     #[serde(rename = "scan", alias = "scanAnyway")]
     ScanAnyway,
-    /// "Add exception": elevated Defender exclusion, no `MpCmdRun.exe` scan.
+    /// "Install without scan": download and verify without running `MpCmdRun.exe` or PowerShell.
+    #[serde(rename = "withoutScan", alias = "skipScan")]
+    WithoutScan,
+    /// Legacy "Add exception": elevated Defender exclusion, no `MpCmdRun.exe` scan.
     #[serde(rename = "exception", alias = "addException")]
     AddException,
 }
@@ -459,10 +462,22 @@ mod tests {
         assert!(exclusion_failure_reason(EXIT_DEFENDER_OFF).contains("another antivirus"));
         assert!(exclusion_failure_reason(10).contains("code 10"));
 
-        // The interface sends "scan" / "exception"; the older names still parse.
+        // The interface sends "scan" / "withoutScan"; older names still parse.
         assert_eq!(
             serde_json::from_str::<DefenderAction>("\"scan\"").expect("scan"),
             DefenderAction::ScanAnyway
+        );
+        assert_eq!(
+            serde_json::from_str::<DefenderAction>("\"withoutScan\"").expect("withoutScan"),
+            DefenderAction::WithoutScan
+        );
+        assert_eq!(
+            serde_json::from_str::<DefenderAction>("\"skipScan\"").expect("skipScan"),
+            DefenderAction::WithoutScan
+        );
+        assert_eq!(
+            serde_json::to_value(DefenderAction::WithoutScan).expect("serialize withoutScan"),
+            "withoutScan"
         );
         assert_eq!(
             serde_json::from_str::<DefenderAction>("\"exception\"").expect("exception"),
@@ -472,6 +487,8 @@ mod tests {
             serde_json::to_value(DefenderAction::AddException).expect("serialize action"),
             "exception"
         );
+        assert!(!DEFENDER_BLOCKED_ADDON_MESSAGE.contains("Add exception"));
+        assert!(DEFENDER_BLOCKED_ADDON_MESSAGE.contains("Windows Security"));
     }
 
     #[test]

@@ -3219,6 +3219,27 @@ async fn adopt_detected_overlay(
     Ok(res)
 }
 
+/// Computes the exact folder paths a Windows Defender exclusion for `targets` covers, for the
+/// by-hand instructions in the add-on heads-up dialog. Pure computation: never spawns PowerShell
+/// or requests UAC, and accepts only kinds and catalogue ids from the interface (F13).
+#[tauri::command]
+fn get_defender_exception_folders(
+    targets: Vec<mods::defender::DefenderExceptionTarget>,
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    let dir = state_dir(&app)?;
+    let tools_root = mods::tools::resolve_tools_root_dir()?;
+    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
+    let game_folder = state::load_state(&dir).game_folder.map(PathBuf::from);
+    let folders = mods::defender::exclusion_folders(
+        &targets,
+        &tools_root,
+        &overlays_root,
+        game_folder.as_deref(),
+    )?;
+    Ok(folders.iter().map(|folder| display_path(folder)).collect())
+}
+
 /// Asks Windows (UAC, once) to add a Defender exclusion for the folders of every Tool and
 /// overlay in `targets` (F14). The interface names only the kind and an id; Rust derives the
 /// folders. A declined prompt is `uacCancelled`, never success.
@@ -3498,6 +3519,7 @@ pub fn run() {
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
+        get_defender_exception_folders,
         add_defender_exception,
         openrh::commands::openrh_status,
         openrh::commands::openrh_set_enabled,
@@ -3644,6 +3666,7 @@ pub fn run() {
         open_overlay_folder,
         detect_game_folder_overlays,
         adopt_detected_overlay,
+        get_defender_exception_folders,
         add_defender_exception,
         openrh::commands::openrh_status,
         openrh::commands::openrh_set_enabled,

@@ -165,28 +165,75 @@ export function describeClash(title: string, otherTitle: string): string {
   return `${title} and ${otherTitle} can't both be on.`;
 }
 
-/** Tools and overlays can use injection and trip antivirus, so any of them asks first, every time. */
-export function chainNeedsDefenderHeadsUp(chain: InstallChain): boolean {
-  return chain.steps.some((step) => step.kind === "tool" || step.kind === "overlay");
+export interface DefenderHeadsUpContext {
+  listings?: readonly CatalogueListing[];
+  snapshot?: InstalledModsSnapshot | null;
 }
 
-/** What the heads-up names: every tool or overlay in the chain, with its creator. */
+function stepNeedsDefenderHeadsUp(
+  step: ChainStep,
+  listings: readonly CatalogueListing[],
+  snapshot: InstalledModsSnapshot | null | undefined,
+): boolean {
+  if (step.kind !== "tool" && step.kind !== "overlay") return false;
+  if (step.kind === "tool") {
+    if (snapshot?.tools?.some((tool) => tool.id === step.listingId)) return false;
+  } else {
+    if (snapshot?.overlays?.some((overlay) => overlay.id === step.listingId)) return false;
+  }
+  const listing = listings.find((entry) => entry.id === step.listingId);
+  if (
+    listing?.packOnly === true &&
+    snapshot?.overlays?.some((overlay) => overlay.id === "openrh")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Tools and overlays can use injection and trip antivirus, so fresh installs ask first.
+ * Updates to an already-installed or excluded add-on, and hidden `packOnly` parts when `openrh`
+ * is already installed on disk, skip the popup.
+ */
+export function chainNeedsDefenderHeadsUp(
+  chain: InstallChain,
+  context: DefenderHeadsUpContext = {},
+): boolean {
+  const listings = context.listings ?? [];
+  return chain.steps.some((step) =>
+    stepNeedsDefenderHeadsUp(step, listings, context.snapshot),
+  );
+}
+
+/** What the heads-up names: every new tool or overlay in the chain that needs confirmation, with its creator. */
 export function chainExtraItems(
   chain: InstallChain,
   listings: readonly CatalogueListing[],
+  snapshot?: InstalledModsSnapshot | null,
 ): { id: string; title: string; creator: string; kind: "tool" | "overlay" }[] {
-  const items: { id: string; title: string; creator: string; kind: "tool" | "overlay" }[] = [];
+  const raw: {
+    packOnly: boolean;
+    item: { id: string; title: string; creator: string; kind: "tool" | "overlay" };
+  }[] = [];
   for (const step of chain.steps) {
     if (step.kind !== "tool" && step.kind !== "overlay") continue;
+    if (!stepNeedsDefenderHeadsUp(step, listings, snapshot)) continue;
     const listing = listings.find((entry) => entry.id === step.listingId);
-    items.push({
-      id: step.listingId,
-      title: listing?.title ?? step.listingId,
-      creator: listing ? creatorLine(listing) : "an unknown creator",
-      kind: step.kind,
+    raw.push({
+      packOnly: listing?.packOnly === true,
+      item: {
+        id: step.listingId,
+        title: listing?.title ?? step.listingId,
+        creator: listing ? creatorLine(listing) : "an unknown creator",
+        kind: step.kind,
+      },
     });
   }
-  return items;
+  const visible = raw.some((entry) => !entry.packOnly)
+    ? raw.filter((entry) => !entry.packOnly)
+    : raw;
+  return visible.map((entry) => entry.item);
 }
 
 /** What "Add exception" covers for these add-ons, in the words of the heads-up. */

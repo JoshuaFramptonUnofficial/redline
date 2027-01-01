@@ -262,6 +262,8 @@ export const tauriBridge: Bridge = {
       ),
     adoptDetectedOverlay: (listingId) =>
       invoke<OverlayActionResult>("adopt_detected_overlay", { listingId }),
+    getDefenderExceptionFolders: (targets) =>
+      invoke<string[]>("get_defender_exception_folders", { targets }),
     addDefenderException: (targets) =>
       invoke<DefenderExceptionResult>("add_defender_exception", { targets }),
     onModsHashed(listener) {

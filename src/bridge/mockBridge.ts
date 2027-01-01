@@ -280,6 +280,7 @@ function createMockMods(
       emitProgress({ modId: listingId, stage: "downloading", percent: 30 });
       emitProgress({ modId: listingId, stage: "verifying", percent: 80 });
       const scanned = choice === "scan";
+      const excludedDefender = choice === "exception";
       if (scanned) emitProgress({ modId: listingId, stage: "scanning", percent: 92 });
       emitProgress({ modId: listingId, stage: "installing", percent: 100 });
       const installedAt = new Date().toISOString();
@@ -290,7 +291,7 @@ function createMockMods(
           sizeBytes: chosen.sizeBytes,
           startFile: chosen.startFile ?? null,
           scanned,
-          excludedDefender: !scanned,
+          excludedDefender,
           installedAt,
         });
       } else {
@@ -302,7 +303,7 @@ function createMockMods(
           sizeBytes: chosen.sizeBytes,
           enabled: previous ? previous.enabled : enableAfter,
           scanned,
-          excludedDefender: !scanned,
+          excludedDefender,
           installedAt,
           fileCount: 12,
         });
@@ -696,6 +697,19 @@ function createMockMods(
         fileCount: found.fileCount,
       });
       return { outcome: "ok", snapshot: snapshot() };
+    },
+
+    async getDefenderExceptionFolders(targets) {
+      const folders: string[] = [];
+      for (const { kind, id } of targets) {
+        if (kind === "overlay") {
+          const gameFolder = "C:\\Games\\The War of the Worlds Red Horizon";
+          if (!folders.includes(gameFolder)) folders.push(gameFolder);
+        }
+        const own = `C:\\Users\\Player\\AppData\\Local\\Redline\\${kind === "tool" ? "Tools" : "Overlays"}\\${id}`;
+        if (!folders.includes(own)) folders.push(own);
+      }
+      return folders;
     },
 
     async addDefenderException(targets) {

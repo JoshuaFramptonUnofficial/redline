@@ -535,6 +535,26 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     await bridge.mods.removeTool("a-tool");
     const empty = await bridge.mods.list();
     expect([empty.tools, empty.overlays]).toEqual([[], []]);
+
+    // Installing without scan leaves both scanned and excludedDefender false, and folder computation is pure.
+    const unscannedTool = await bridge.mods.installTool("a-tool", null, "withoutScan");
+    expect(unscannedTool.outcome).toBe("installed");
+    const afterWithoutScan = await bridge.mods.list();
+    expect(afterWithoutScan.tools[0]).toMatchObject({
+      id: "a-tool",
+      scanned: false,
+      excludedDefender: false,
+    });
+    expect(
+      await bridge.mods.getDefenderExceptionFolders([
+        { kind: "overlay", id: "an-overlay" },
+        { kind: "tool", id: "a-tool" },
+      ]),
+    ).toEqual([
+      "C:\\Games\\The War of the Worlds Red Horizon",
+      "C:\\Users\\Player\\AppData\\Local\\Redline\\Overlays\\an-overlay",
+      "C:\\Users\\Player\\AppData\\Local\\Redline\\Tools\\a-tool",
+    ]);
   });
 
   it("records the ZIP hash of an installed overlay and a fingerprint, not a ZIP hash, for a linked one", async () => {

@@ -382,9 +382,14 @@ struct UpdaterState {
 #[derive(Default)]
 pub struct UpdaterRuntime {
     inner: Mutex<UpdaterState>,
+    download_mutex: tokio::sync::Mutex<()>,
 }
 
 impl UpdaterRuntime {
+    async fn lock_download(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.download_mutex.lock().await
+    }
+
     fn set_latest_manifest(&self, manifest: Option<UpdateManifest>) -> Result<(), String> {
         let mut guard = self
             .inner
@@ -957,6 +962,8 @@ where
     let (final_name, temp_name) = update_file_names(target, &manifest.version);
     let final_path = updates_dir.join(final_name);
     let temp_path = updates_dir.join(temp_name);
+
+    let _guard = runtime.lock_download().await;
 
     // Fast path: already downloaded and verified on disk.
     if final_path.is_file()
@@ -1927,5 +1934,138 @@ mod tests {
     #[test]
     fn windows_silent_update_args_include_silent_update_and_relaunch_flags() {
         assert_eq!(WINDOWS_SILENT_UPDATE_ARGS, &["/S", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn concurrent_downloads_serialize_cleanly_and_reuse_verified_installer() {
+        let dir = TempDir::new("concurrent-download");
+        let installer_bytes = b"concurrent-redline-installer-binary-payload-0.4.2".to_vec();
+        let installer_sha = sha256_hex(&installer_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}");
+
+        let manifest = UpdateManifest {
+            version: "0.4.2".to_string(),
+            notes: "Fixes concurrent startup update downloads.".to_string(),
+            pub_date: "2027-01-01T00:00:00Z".to_string(),
+            url: format!("{base_url}/setup.exe"),
+            sha256: installer_sha.clone(),
+            size_bytes: installer_bytes.len() as u64,
+            required: false,
+            platforms: BTreeMap::new(),
+        };
+        let mut manifest_for_host = manifest;
+        manifest_for_host.platforms.insert(
+            PLATFORM_LINUX_APPIMAGE_X64.to_string(),
+            PlatformDownload {
+                url: format!("{base_url}/setup.exe"),
+                sha256: installer_sha.clone(),
+                size_bytes: installer_bytes.len() as u64,
+            },
+        );
+
+        let served_count = std::sync::Arc::new(AtomicU64::new(0));
+        let served_clone = std::sync::Arc::clone(&served_count);
+        let installer_clone = installer_bytes.clone();
+
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            served_clone.fetch_add(1, Ordering::SeqCst);
+
+            let mid = installer_clone.len() / 2;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                installer_clone.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&installer_clone[..mid]);
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(60));
+            let _ = stream.write_all(&installer_clone[mid..]);
+            let _ = stream.flush();
+        });
+
+        let runtime = std::sync::Arc::new(UpdaterRuntime::default());
+        runtime
+            .set_latest_manifest(Some(manifest_for_host))
+            .expect("set manifest");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        let (first, second) = rt.block_on(async {
+            let use_into_dir = matches!(
+                current_update_target(),
+                UpdateTarget::WindowsInstaller | UpdateTarget::LinuxAppImage(_)
+            );
+            let rt1 = std::sync::Arc::clone(&runtime);
+            let dir1 = dir.path().to_path_buf();
+            let t1 = tokio::spawn(async move {
+                if use_into_dir {
+                    download_launcher_update_into_dir(&rt1, &dir1, UpdaterHostPolicy::LoopbackOnly)
+                        .await
+                } else {
+                    download_launcher_update_for_target(
+                        &rt1,
+                        &dir1,
+                        UpdaterHostPolicy::LoopbackOnly,
+                        &UpdateTarget::WindowsInstaller,
+                        |_| {},
+                    )
+                    .await
+                }
+            });
+            let rt2 = std::sync::Arc::clone(&runtime);
+            let dir2 = dir.path().to_path_buf();
+            let t2 = tokio::spawn(async move {
+                if use_into_dir {
+                    download_launcher_update_into_dir(&rt2, &dir2, UpdaterHostPolicy::LoopbackOnly)
+                        .await
+                } else {
+                    download_launcher_update_for_target(
+                        &rt2,
+                        &dir2,
+                        UpdaterHostPolicy::LoopbackOnly,
+                        &UpdateTarget::WindowsInstaller,
+                        |_| {},
+                    )
+                    .await
+                }
+            });
+            (t1.await.expect("task 1"), t2.await.expect("task 2"))
+        });
+
+        server.join().expect("server thread");
+
+        let expected = DownloadUpdateResult::Ready {
+            version: "0.4.2".to_string(),
+            required: false,
+        };
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+        assert_eq!(
+            served_count.load(Ordering::SeqCst),
+            1,
+            "second concurrent caller must wait on lock and hit verified fast-path without re-downloading"
+        );
+        let saved_installer = dir.path().join("redline-setup-0.4.2.exe");
+        if matches!(current_update_target(), UpdateTarget::WindowsInstaller)
+            || !matches!(current_update_target(), UpdateTarget::LinuxAppImage(_))
+        {
+            assert!(saved_installer.is_file());
+            assert!(!dir.path().join(".redline-setup-0.4.2.tmp").exists());
+            assert_eq!(
+                sha256_file_lower(&saved_installer).expect("hash saved"),
+                installer_sha
+            );
+        }
     }
 }

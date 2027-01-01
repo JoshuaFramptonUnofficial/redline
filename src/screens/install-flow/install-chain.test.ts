@@ -175,6 +175,111 @@ describe("chain helpers", () => {
     expect(planHasWork({ toInstall: [], toEnable: [], missingFromCatalogue: [], onlyInPacks: [] })).toBe(false);
     expect(planHasWork({ toInstall: [], toEnable: [helper], missingFromCatalogue: [], onlyInPacks: [] })).toBe(true);
   });
+
+  it("skips the Defender heads-up for already-installed add-ons and hidden packOnly OpenRH parts when OpenRH is installed", () => {
+    const openrh = listing("openrh", "overlay", "OpenRH");
+    const revivePart: CatalogueListing = {
+      ...listing("revive.openrh", "overlay", "05 Revive: Reborn (OpenRH part)"),
+      packOnly: true,
+    };
+    const tool = listing("crow.tool", "tool", "Crow Tool");
+    const all = [openrh, revivePart, reshade, tool, helper];
+
+    const emptySnap: InstalledModsSnapshot = {
+      mods: [],
+      tools: [],
+      overlays: [],
+      gameRunning: false,
+      profileError: null,
+      duplicateIds: [],
+      installedPacks: [],
+    };
+
+    // Fresh OpenRH install (with hidden packOnly part riding along): shows one popup naming OpenRH.
+    const firstOpenRhChain = buildInstallChain(
+      helper,
+      null,
+      { toInstall: [], toEnable: [], missingFromCatalogue: [], onlyInPacks: [] },
+      { toInstall: [openrh, revivePart], toEnable: [], missingFromCatalogue: [], onlyInPacks: [] },
+    );
+    expect(chainNeedsDefenderHeadsUp(firstOpenRhChain, { listings: all, snapshot: emptySnap })).toBe(
+      true,
+    );
+    expect(chainExtraItems(firstOpenRhChain, all, emptySnap).map((item) => item.id)).toEqual([
+      "openrh",
+    ]);
+
+    // Once OpenRH is installed on disk, updating OpenRH OR installing/updating a packOnly part skips the popup.
+    const withOpenRhInstalled: InstalledModsSnapshot = {
+      ...emptySnap,
+      overlays: [
+        {
+          id: "openrh",
+          version: "0.4.0",
+          sha256: "a".repeat(64),
+          sizeBytes: 100,
+          enabled: true,
+          scanned: true,
+          excludedDefender: false,
+          installedAt: "2026-12-30T00:00:00Z",
+          fileCount: 10,
+        },
+      ],
+    };
+    const openRhUpdateChain = buildInstallChain(openrh, "0.4.1", {
+      toInstall: [],
+      toEnable: [],
+      missingFromCatalogue: [],
+      onlyInPacks: [],
+    });
+    expect(
+      chainNeedsDefenderHeadsUp(openRhUpdateChain, {
+        listings: all,
+        snapshot: withOpenRhInstalled,
+      }),
+    ).toBe(false);
+
+    const hiddenPartChain = buildExtrasChain(helper, {
+      toInstall: [revivePart],
+      toEnable: [],
+      missingFromCatalogue: [],
+      onlyInPacks: [],
+    });
+    expect(
+      chainNeedsDefenderHeadsUp(hiddenPartChain, {
+        listings: all,
+        snapshot: withOpenRhInstalled,
+      }),
+    ).toBe(false);
+
+    // Updating an already-installed tool also skips the popup, while a brand-new tool still asks.
+    const freshToolChain = buildInstallChain(tool, "1.0.0", {
+      toInstall: [],
+      toEnable: [],
+      missingFromCatalogue: [],
+      onlyInPacks: [],
+    });
+    expect(
+      chainNeedsDefenderHeadsUp(freshToolChain, { listings: all, snapshot: withOpenRhInstalled }),
+    ).toBe(true);
+    const withToolInstalled: InstalledModsSnapshot = {
+      ...withOpenRhInstalled,
+      tools: [
+        {
+          id: "crow.tool",
+          version: "1.0.0",
+          sizeBytes: 50,
+          startFile: "tool.exe",
+          scanned: false,
+          excludedDefender: false,
+          installedAt: "2026-12-30T00:00:00Z",
+        },
+      ],
+    };
+    expect(
+      chainNeedsDefenderHeadsUp(freshToolChain, { listings: all, snapshot: withToolInstalled }),
+    ).toBe(false);
+  });
 });
 
 describe("mergeInstalledItems", () => {
