@@ -108,10 +108,6 @@ impl InstallStopControl {
 #[derive(Default)]
 pub struct ModsRuntime {
     installing: Mutex<HashMap<String, Arc<InstallStopControl>>>,
-    /// Folders the player already added a Defender exclusion for in this session, so the
-    /// install that follows "Add exception" does not ask Windows for administrator
-    /// permission a second time.
-    granted_exclusions: Arc<Mutex<HashSet<PathBuf>>>,
     /// True while a background thread is hashing the files in `Mods\`, so only one runs.
     hashing: Arc<AtomicBool>,
 }
@@ -153,41 +149,6 @@ impl ModsRuntime {
             .lock()
             .map(|active| active.keys().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// Builds the elevated Defender-exclusion step used by Tool and Overlay installs and by
-    /// `add_defender_exception`. A folder that was already excluded this session is not
-    /// excluded again; a declined UAC prompt is never treated as success.
-    pub fn defender_excluder(&self) -> installer::DefenderExcluderFn {
-        self.excluder_with(defender::add_defender_exclusion)
-    }
-
-    /// [`Self::defender_excluder`] with the step that asks Windows passed in.
-    fn excluder_with<F>(&self, add: F) -> installer::DefenderExcluderFn
-    where
-        F: Fn(&[PathBuf]) -> defender::DefenderExclusionResult + Send + Sync + 'static,
-    {
-        let granted = Arc::clone(&self.granted_exclusions);
-        Arc::new(move |targets: &[PathBuf]| {
-            let missing: Vec<PathBuf> = match granted.lock() {
-                Ok(set) => targets
-                    .iter()
-                    .filter(|target| !set.contains(*target))
-                    .cloned()
-                    .collect(),
-                Err(_) => targets.to_vec(),
-            };
-            if missing.is_empty() {
-                return defender::DefenderExclusionResult::Added;
-            }
-            let outcome = add(&missing);
-            if outcome == defender::DefenderExclusionResult::Added
-                && let Ok(mut set) = granted.lock()
-            {
-                set.extend(missing);
-            }
-            outcome
-        })
     }
 
     /// Starts hashing, on its own thread, every `.wotwmod` in `Mods\` that has no remembered
@@ -422,11 +383,10 @@ pub enum InstallModResult {
         required_bytes: u64,
         snapshot: InstalledModsSnapshot,
     },
-    /// The "Add exception" step did not finish (nothing was downloaded). `uac_cancelled` is
-    /// `true` when the player declined Windows's administrator prompt.
-    DefenderCancelled {
+    /// Windows Defender could not check the download. Nothing was installed; install again
+    /// without a scan to go ahead anyway.
+    ScanFailed {
         reason: String,
-        uac_cancelled: bool,
         snapshot: InstalledModsSnapshot,
     },
     /// Overlays only: another enabled overlay already manages one of the same files.
@@ -470,6 +430,12 @@ pub enum OverlayActionResult {
         snapshot: InstalledModsSnapshot,
     },
     Error {
+        reason: String,
+        snapshot: InstalledModsSnapshot,
+    },
+    /// Redline's own copy of the overlay is gone, so it can't be switched. Installing the same
+    /// version again brings the copy back.
+    CopyMissing {
         reason: String,
         snapshot: InstalledModsSnapshot,
     },
@@ -1225,6 +1191,9 @@ pub fn set_overlay_enabled_in_dirs(
                 reason,
                 snapshot,
             })
+        }
+        Err(reason) if reason == overlays::LOST_FOLDER_MESSAGE => {
+            Ok(OverlayActionResult::CopyMissing { reason, snapshot })
         }
         Err(reason) => Ok(OverlayActionResult::Error { reason, snapshot }),
     }

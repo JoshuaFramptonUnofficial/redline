@@ -149,15 +149,25 @@ export interface MockAddonOptions {
   clash?: boolean;
   /** Installed overlays lost two of their files. */
   missing?: boolean;
-  /** Windows does not add a Defender exception. */
-  exceptionFails?: boolean;
+  /** Windows Defender can't check any download. */
+  scanFails?: boolean;
+  /** Windows Defender finds something in every download. */
+  flagged?: boolean;
+  /** Redline's own copy of installed overlays is gone until they are installed again. */
+  lost?: boolean;
 }
+
+const FLAGGED_REASON = "Windows Defender flagged this file. It hasn't been installed.";
+const SCAN_FAILED_REASON =
+  "Windows Defender couldn't check this file. It hasn't been installed.";
 
 function createMockMods(
   load: () => Promise<unknown>,
   addons: MockAddonOptions = {},
 ): ModsBridge {
   const installed = new Map<string, InstalledModInfo>();
+  /** Overlays installed in this run: with `lost`, only the ones that were here before lost their copy. */
+  const restored = new Set<string>();
   const tools = new Map<string, InstalledToolInfo>();
   const overlays = new Map<string, InstalledOverlayInfo>(
     (addons.unlisted ? ["example.first", "example.second"] : []).map((id, index) => [
@@ -280,8 +290,10 @@ function createMockMods(
       emitProgress({ modId: listingId, stage: "downloading", percent: 30 });
       emitProgress({ modId: listingId, stage: "verifying", percent: 80 });
       const scanned = choice === "scan";
-      const excludedDefender = choice === "exception";
       if (scanned) emitProgress({ modId: listingId, stage: "scanning", percent: 92 });
+      if (scanned && addons.scanFails) {
+        return { outcome: "scanFailed", reason: SCAN_FAILED_REASON, snapshot: snapshot() };
+      }
       emitProgress({ modId: listingId, stage: "installing", percent: 100 });
       const installedAt = new Date().toISOString();
       if (kind === "tool") {
@@ -291,10 +303,11 @@ function createMockMods(
           sizeBytes: chosen.sizeBytes,
           startFile: chosen.startFile ?? null,
           scanned,
-          excludedDefender,
+          excludedDefender: false,
           installedAt,
         });
       } else {
+        restored.add(listingId);
         const previous = overlays.get(listingId);
         overlays.set(listingId, {
           id: listingId,
@@ -303,7 +316,7 @@ function createMockMods(
           sizeBytes: chosen.sizeBytes,
           enabled: previous ? previous.enabled : enableAfter,
           scanned,
-          excludedDefender,
+          excludedDefender: false,
           installedAt,
           fileCount: 12,
         });
@@ -393,6 +406,12 @@ function createMockMods(
     const scan = scanWithDefender ?? defenderPref.enabled;
     if (scan) {
       emitProgress({ modId, stage: "scanning", percent: 92 });
+      if (addons.flagged) {
+        return { outcome: "failed", reason: FLAGGED_REASON, snapshot: snapshot() };
+      }
+      if (addons.scanFails) {
+        return { outcome: "scanFailed", reason: SCAN_FAILED_REASON, snapshot: snapshot() };
+      }
     }
     emitProgress({ modId, stage: "installing", percent: 100 });
 
@@ -627,6 +646,13 @@ function createMockMods(
       if (!existing) {
         return { outcome: "error", reason: "That overlay is not installed.", snapshot: snapshot() };
       }
+      if (addons.lost && !restored.has(overlayId)) {
+        return {
+          outcome: "copyMissing",
+          reason: "Redline's own copy of this is gone, maybe taken by an antivirus program.",
+          snapshot: snapshot(),
+        };
+      }
       const other = [...overlays.values()].find((entry) => entry.enabled && entry.id !== overlayId);
       if (enabled && addons.clash && other) {
         return {
@@ -701,7 +727,13 @@ function createMockMods(
 
     async getDefenderExceptionFolders(targets) {
       const folders: string[] = [];
-      for (const { kind, id } of targets) {
+      for (const target of targets) {
+        if (target.kind === "mod") {
+          const data = "C:\\Users\\Player\\AppData\\LocalLow\\FlipSwitch Games\\War of the Worlds";
+          folders.push(`${data}\\Mods`, `${data}\\WotWMods\\Downloads`);
+          continue;
+        }
+        const { kind, id } = target;
         if (kind === "overlay") {
           const gameFolder = "C:\\Games\\The War of the Worlds Red Horizon";
           if (!folders.includes(gameFolder)) folders.push(gameFolder);
@@ -710,26 +742,6 @@ function createMockMods(
         if (!folders.includes(own)) folders.push(own);
       }
       return folders;
-    },
-
-    async addDefenderException(targets) {
-      if (addons.exceptionFails) {
-        return {
-          outcome: "failed" as const,
-          reason:
-            "Windows Defender is off, usually because another antivirus program runs. Add the exception in that program.",
-          folders: [
-            ...(targets.some((target) => target.kind === "overlay")
-              ? ["C:\\Games\\The War of the Worlds Red Horizon"]
-              : []),
-            ...targets.map(
-              ({ kind, id }) =>
-                `C:\\Users\\Player\\AppData\\Local\\Redline\\${kind === "tool" ? "Tools" : "Overlays"}\\${id}`,
-            ),
-          ],
-        };
-      }
-      return { outcome: "added" as const };
     },
 
     // The stand-in never has a hash pending, so there is nothing to announce.
@@ -2227,7 +2239,11 @@ async function loadPreview(): Promise<unknown> {
     kind: "overlay",
     title: "OpenRH",
     screenshots: [],
-    versions: listing.versions.slice(0, 1).map((version) => ({ ...version, version: "0.3.1" })),
+    // With ?addons=lost the installed version is still in the list, so its copy can come back.
+    versions: listing.versions.slice(0, 1).map((version) => ({
+      ...version,
+      version: previewParams.get("addons")?.includes("lost") ? "0.3.0" : "0.3.1",
+    })),
   };
   const first = file.payload.listings.find((item) => item.kind === "mod" && !item.packOnly);
   const listings = file.payload.listings.map((item) =>

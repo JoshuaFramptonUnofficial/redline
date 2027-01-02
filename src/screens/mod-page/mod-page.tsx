@@ -39,7 +39,9 @@ import type { CatalogueListing, CatalogueVersion } from "@/catalogue/types";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
+  DefenderHelp,
   EmptyState,
+  isDefenderBlock,
   NoticeBar,
   PictureGallery,
   StatCell,
@@ -153,6 +155,10 @@ export interface ModPageProps {
   installing?: InstallProgressEvent | null;
   pausedDownload?: PausedDownloadInfo | null;
   installError?: string | null;
+  /** The folders for the exception steps, when Windows Defender stopped the install. */
+  defenderFolders?: readonly string[];
+  /** Set when OpenRH is here but this mod's own part for it is not. */
+  onAddOpenRhPart?: () => void;
   defenderNotice?: string | null;
   onPauseInstall?: () => void;
   onResumeInstall?: () => void;
@@ -336,6 +342,8 @@ export function ModPage({
   installing = null,
   pausedDownload = null,
   installError = null,
+  defenderFolders = [],
+  onAddOpenRhPart,
   defenderNotice = null,
   onPauseInstall,
   onResumeInstall,
@@ -1308,10 +1316,16 @@ export function ModPage({
         {(installError ||
           defenderNotice ||
           missingRequiredParts.length > 0 ||
+          onAddOpenRhPart ||
           installed?.pulledUnsafe) && (
           <div className="mt-4 flex flex-col gap-2">
             {installError && (
               <NoticeBar
+                detail={
+                  isDefenderBlock(installError) ? (
+                    <DefenderHelp folders={defenderFolders} />
+                  ) : undefined
+                }
                 action={
                   onRetryInstall
                     ? {
@@ -1343,6 +1357,12 @@ export function ModPage({
                 }
               >
                 Missing parts of this mod
+              </NoticeBar>
+            )}
+
+            {onAddOpenRhPart && !installing && !queuedReason && (
+              <NoticeBar action={{ label: "Add", onClick: onAddOpenRhPart }}>
+                This mod&rsquo;s OpenRH features aren&rsquo;t installed.
               </NoticeBar>
             )}
 

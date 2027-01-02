@@ -516,7 +516,7 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
     const bridge = bridgeWithExtras();
     const tool = await bridge.mods.installTool("a-tool", null, "scan");
     expect(tool.outcome).toBe("installed");
-    const overlay = await bridge.mods.installOverlay("an-overlay", null, "exception", false);
+    const overlay = await bridge.mods.installOverlay("an-overlay", null, "scan", false);
     expect(overlay.outcome).toBe("installed");
 
     const snapshot = await bridge.mods.list();
@@ -524,7 +524,7 @@ describe("createMockBridge tools, overlays, settings and cache", () => {
       ["a-tool", "run.exe", true],
     ]);
     expect(snapshot.overlays.map((item) => [item.id, item.enabled, item.excludedDefender])).toEqual([
-      ["an-overlay", false, true],
+      ["an-overlay", false, false],
     ]);
 
     const switched = await bridge.mods.setOverlayEnabled("an-overlay", true);

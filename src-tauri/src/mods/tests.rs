@@ -43,7 +43,7 @@ use super::build_installed_snapshot;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
 use super::defender::DefenderOutcome;
-use super::defender::interpret_exit_code;
+use super::defender::interpret_scan;
 use super::installer::BLOCKED_HASH_MESSAGE;
 use super::installer::DefenderScannerFn;
 use super::installer::HostPolicy;
@@ -572,19 +572,14 @@ fn scanner_refuses_ntfs_junction() {
 
 #[test]
 fn defender_exit_code_interpretation() {
-    assert_eq!(interpret_exit_code(Some(0)), DefenderOutcome::Clean);
-    assert_eq!(
-        interpret_exit_code(Some(2)),
-        DefenderOutcome::ThreatDetected
-    );
-    assert!(matches!(
-        interpret_exit_code(Some(1)),
-        DefenderOutcome::Unavailable(_)
-    ));
-    assert!(matches!(
-        interpret_exit_code(None),
-        DefenderOutcome::Unavailable(_)
-    ));
+    assert_eq!(interpret_scan(Some(0), ""), DefenderOutcome::Clean);
+    assert_eq!(interpret_scan(Some(2), ""), DefenderOutcome::ThreatDetected);
+    for code in [Some(1), None] {
+        assert!(matches!(
+            interpret_scan(code, ""),
+            DefenderOutcome::ScanFailed(_)
+        ));
+    }
 }
 
 #[test]
@@ -2661,7 +2656,7 @@ fn snapshot_lists_installed_tools_and_overlays_from_state() {
 }
 
 #[test]
-fn install_results_for_low_space_defender_cancel_and_conflict_serialize_for_the_bridge() {
+fn install_results_for_low_space_broken_scan_and_conflict_serialize_for_the_bridge() {
     let low = serde_json::to_value(InstallModResult::LowDiskSpace {
         available_bytes: 5,
         required_bytes: 10,
@@ -2673,14 +2668,20 @@ fn install_results_for_low_space_defender_cancel_and_conflict_serialize_for_the_
     assert_eq!(low["requiredBytes"], 10);
     assert!(low["snapshot"]["tools"].is_array());
 
-    let cancelled = serde_json::to_value(InstallModResult::DefenderCancelled {
-        reason: "Administrator permission was cancelled".to_string(),
-        uac_cancelled: true,
+    let broken = serde_json::to_value(InstallModResult::ScanFailed {
+        reason: "not checked".to_string(),
         snapshot: empty_snapshot(),
     })
-    .expect("serialize defender cancelled");
-    assert_eq!(cancelled["outcome"], "defenderCancelled");
-    assert_eq!(cancelled["uacCancelled"], true);
+    .expect("serialize scan failed");
+    assert_eq!(broken["outcome"], "scanFailed");
+    assert_eq!(broken["reason"], "not checked");
+
+    let gone = serde_json::to_value(super::OverlayActionResult::CopyMissing {
+        reason: "gone".to_string(),
+        snapshot: empty_snapshot(),
+    })
+    .expect("serialize copy missing");
+    assert_eq!(gone["outcome"], "copyMissing");
 
     let conflict = serde_json::to_value(InstallModResult::Conflict {
         conflict_with: Some("crow.reshade".to_string()),
@@ -3610,34 +3611,4 @@ fn links_above_the_wine_prefix_are_allowed_but_links_in_mods_are_refused() {
     fs::remove_dir_all(&mods_dir).expect("remove Mods folder");
     std::os::unix::fs::symlink(&outside, &mods_dir).expect("link as Mods");
     assert!(super::ensure_not_reparse_point(&mods_dir).is_err());
-}
-
-#[test]
-fn an_exception_granted_this_session_is_not_asked_for_again() {
-    let asked = Arc::new(std::sync::Mutex::new(Vec::<Vec<PathBuf>>::new()));
-    let asked_by = Arc::clone(&asked);
-    let runtime = crate::mods::ModsRuntime::default();
-    let excluder = runtime.excluder_with(move |folders| {
-        asked_by.lock().expect("lock").push(folders.to_vec());
-        crate::mods::defender::DefenderExclusionResult::Added
-    });
-    let folder = |name: &str| PathBuf::from(name);
-
-    excluder(&[folder("game")]);
-    // The game folder alone does not cover an overlay: only the missing folder is asked for.
-    excluder(&[folder("game"), folder("overlay")]);
-    excluder(&[folder("game"), folder("overlay")]);
-    assert_eq!(
-        *asked.lock().expect("lock"),
-        [vec![folder("game")], vec![folder("overlay")]]
-    );
-
-    let declined =
-        runtime.excluder_with(|_| crate::mods::defender::DefenderExclusionResult::Cancelled);
-    for _ in 0..2 {
-        assert_eq!(
-            declined(&[folder("tool")]),
-            crate::mods::defender::DefenderExclusionResult::Cancelled
-        );
-    }
 }

@@ -3,6 +3,7 @@ import {
   findDependentsOf,
   planRecommendedWith,
   planRequiredDependencies,
+  switchOffWithDependents,
   type InstalledLookup,
 } from "./dependencies";
 import type { CatalogueListing, ListingKind } from "./types";
@@ -143,5 +144,33 @@ describe("findDependentsOf", () => {
     const enabledOnly = findDependentsOf("reshade", catalogue, lookupFrom(state), { onlyEnabled: true });
     expect(all).toHaveLength(2);
     expect(enabledOnly.map((item) => item.id)).toEqual(["bev-extras"]);
+  });
+});
+
+describe("switchOffWithDependents", () => {
+  const dependents = findDependentsOf(
+    "reshade",
+    catalogue,
+    lookupFrom({ reshade: true, bev: true, "bev-extras": true }),
+  );
+
+  it("switches off what needs it first, the farthest one first", async () => {
+    const asked: string[] = [];
+    const stuck = await switchOffWithDependents("reshade", dependents, async (id) => {
+      asked.push(id);
+      return true;
+    });
+    expect(stuck).toBeNull();
+    expect(asked).toEqual(["bev-extras", "bev", "reshade"]);
+  });
+
+  it("leaves a dependency on when something that needs it can't be switched off", async () => {
+    const asked: string[] = [];
+    const stuck = await switchOffWithDependents("reshade", dependents, async (id) => {
+      asked.push(id);
+      return id !== "bev";
+    });
+    expect(stuck).toBe("bev");
+    expect(asked).toEqual(["bev-extras", "bev"]);
   });
 });

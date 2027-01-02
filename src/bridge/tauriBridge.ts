@@ -14,7 +14,6 @@ import type {
   CloseGameResult,
   CloudSyncData,
   CloudSyncPushPayload,
-  DefenderExceptionResult,
   DefenderPreference,
   DownloadCountsRecord,
   DraftAttachment,
@@ -264,8 +263,6 @@ export const tauriBridge: Bridge = {
       invoke<OverlayActionResult>("adopt_detected_overlay", { listingId }),
     getDefenderExceptionFolders: (targets) =>
       invoke<string[]>("get_defender_exception_folders", { targets }),
-    addDefenderException: (targets) =>
-      invoke<DefenderExceptionResult>("add_defender_exception", { targets }),
     onModsHashed(listener) {
       let disposed = false;
       const pending = listen<null>("redline://mods-hashed", () => {

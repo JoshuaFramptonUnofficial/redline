@@ -41,8 +41,6 @@ use super::defender;
 use super::defender::DEFENDER_THREAT_MESSAGE;
 use super::defender::DEFENDER_UNAVAILABLE_NOTICE;
 use super::defender::DefenderAction;
-use super::defender::DefenderExceptionTarget;
-use super::defender::DefenderExclusionResult;
 use super::defender::DefenderOutcome;
 use super::hashing;
 use super::is_scanned_clean;
@@ -96,10 +94,6 @@ pub const PULLED_VERSION_MESSAGE: &str = "This version has been pulled and can't
 pub const BLOCKED_HASH_MESSAGE: &str = "This file is blocked and can't be installed.";
 pub const PACK_ONLY_MESSAGE: &str = "This is part of a pack. Install the pack to get it.";
 pub const NO_GAME_BUILD_MESSAGE: &str = "Set up your game folder before installing mods.";
-/// Shown when the player declines Windows's UAC prompt for "Add exception" (PLAN-11 Q2).
-pub const UAC_CANCELLED_MESSAGE: &str =
-    "Administrator permission was cancelled — no exception was added.";
-
 pub const MOD_CONNECTION_MESSAGE: &str =
     "Could not download this mod right now. Check your connection and try again.";
 pub const FILE_CONNECTION_MESSAGE: &str =
@@ -165,11 +159,11 @@ pub enum InstallPipelineOutcome {
         available_bytes: u64,
         required_bytes: u64,
     },
-    /// The player's "Add exception" step did not complete, so nothing was downloaded.
-    /// `uac_cancelled` is `true` when the player declined Windows's UAC prompt.
-    DefenderCancelled {
-        reason: String,
-        uac_cancelled: bool,
+    /// Defender could not check the download, so the player decides. Nothing was installed; the
+    /// verified download is kept, so installing without a scan does not fetch it again.
+    ScanFailed {
+        /// Why, for the log.
+        detail: String,
     },
     Failed(String),
 }
@@ -187,10 +181,6 @@ pub struct OverlayInstallExtras {
 /// Type alias for an injectable Defender scanner function.
 pub type DefenderScannerFn = Arc<dyn Fn(&Path) -> DefenderOutcome + Send + Sync>;
 
-/// Type alias for an injectable elevated Defender exclusion helper. It gets every folder of one
-/// request, so Windows asks for administrator permission once.
-pub type DefenderExcluderFn = Arc<dyn Fn(&[PathBuf]) -> DefenderExclusionResult + Send + Sync>;
-
 /// Maximum size of a `.part.json` sidecar file (8 KiB).
 const MAX_SIDECAR_BYTES: u64 = 8 * 1024;
 const PART_HASH_PREFIX_LEN: usize = 16;
@@ -205,7 +195,7 @@ pub fn partial_downloads_dir(data_dir: &Path) -> PathBuf {
 const ADDON_DOWNLOADS_DIR: &str = ".downloads";
 
 /// Returns `<root>\<id>\.downloads`: a Tool or overlay downloads inside its own folder, which is
-/// the folder "Add exception" covers, so the exception holds from the first byte.
+/// the folder an exception by hand covers, so the exception holds from the first byte.
 pub fn addon_downloads_dir(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(ADDON_DOWNLOADS_DIR)
 }
@@ -840,17 +830,10 @@ impl DownloadMessages {
         blocked: defender::DEFENDER_BLOCKED_MESSAGE,
     };
 
-    /// `exception_added`: the player chose "Add exception" just now, so it is not offered again.
-    fn addon(exception_added: bool) -> Self {
-        Self {
-            connection: FILE_CONNECTION_MESSAGE,
-            blocked: if exception_added {
-                defender::DEFENDER_BLOCKED_MESSAGE
-            } else {
-                defender::DEFENDER_BLOCKED_ADDON_MESSAGE
-            },
-        }
-    }
+    const ADDON: Self = Self {
+        connection: FILE_CONNECTION_MESSAGE,
+        blocked: defender::DEFENDER_BLOCKED_ADDON_MESSAGE,
+    };
 }
 
 /// The downloaded file was there a moment ago: on Windows that is Defender's doing.
@@ -1547,6 +1530,42 @@ where
     Ok((downloaded_bytes, actual_sha256))
 }
 
+/// Has Defender check the verified download on a blocking thread. `Ok` is whether it was scanned
+/// and a notice for the player; `Err` is the outcome of the install that stops here.
+async fn scan_part(
+    scanner: &DefenderScannerFn,
+    part_guard: &mut PartFileGuard,
+    keep_for_later: bool,
+) -> Result<(bool, Option<String>), InstallPipelineOutcome> {
+    let scan_path = part_guard.part_path().to_path_buf();
+    let scanner = Arc::clone(scanner);
+    let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            DefenderOutcome::ScanFailed("Windows Defender scan task did not complete.".to_string())
+        }
+    };
+    match outcome {
+        DefenderOutcome::Clean => Ok((true, None)),
+        DefenderOutcome::ThreatDetected => Err(InstallPipelineOutcome::Failed(
+            DEFENDER_THREAT_MESSAGE.to_string(),
+        )),
+        // Live protection took the file while it was being checked.
+        DefenderOutcome::ScanFailed(_) if part_was_taken(part_guard.part_path()) => Err(
+            InstallPipelineOutcome::Failed(defender::DEFENDER_BLOCKED_MESSAGE.to_string()),
+        ),
+        DefenderOutcome::ScanFailed(detail) => {
+            if keep_for_later {
+                part_guard.keep();
+            }
+            Err(InstallPipelineOutcome::ScanFailed { detail })
+        }
+        DefenderOutcome::Unavailable(_) => {
+            Ok((false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string())))
+        }
+    }
+}
+
 /// Runs the complete Plan 5 mod install pipeline against explicit directories
 /// and injectable game-running / Defender / progress hooks.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1891,22 +1910,9 @@ where
             bytes_done: Some(downloaded_bytes),
             bytes_total: Some(version.size_bytes),
         });
-        let scan_path = part_guard.part_path().to_path_buf();
-        let scanner = Arc::clone(&defender_scanner);
-        let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
-            Ok(outcome) => outcome,
-            Err(_) => DefenderOutcome::Unavailable(
-                "Windows Defender scan task did not complete.".to_string(),
-            ),
-        };
-        match outcome {
-            DefenderOutcome::Clean => (true, None),
-            DefenderOutcome::ThreatDetected => {
-                return InstallPipelineOutcome::Failed(DEFENDER_THREAT_MESSAGE.to_string());
-            }
-            DefenderOutcome::Unavailable(_) => {
-                (false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()))
-            }
+        match scan_part(&defender_scanner, &mut part_guard, true).await {
+            Ok(result) => result,
+            Err(outcome) => return outcome,
         }
     } else {
         (false, None)
@@ -2488,14 +2494,8 @@ where
                     required_bytes,
                 };
             }
-            InstallPipelineOutcome::DefenderCancelled {
-                reason,
-                uac_cancelled,
-            } => {
-                return InstallPipelineOutcome::DefenderCancelled {
-                    reason,
-                    uac_cancelled,
-                };
+            InstallPipelineOutcome::ScanFailed { detail } => {
+                return InstallPipelineOutcome::ScanFailed { detail };
             }
             InstallPipelineOutcome::Failed(reason) => {
                 return InstallPipelineOutcome::Failed(reason);
@@ -2640,28 +2640,6 @@ fn select_version_for_tool_or_overlay<'a>(
     Err("No compatible version is available right now.".to_string())
 }
 
-/// Asks for the exception on `folders`. An `Err` is the outcome of the install that stops here.
-async fn request_exclusion(
-    excluder: &DefenderExcluderFn,
-    folders: Vec<PathBuf>,
-) -> Result<(), InstallPipelineOutcome> {
-    let excluder = Arc::clone(excluder);
-    let (reason, uac_cancelled) =
-        match tokio::task::spawn_blocking(move || excluder(&folders)).await {
-            Ok(DefenderExclusionResult::Added) => return Ok(()),
-            Ok(DefenderExclusionResult::Cancelled) => (UAC_CANCELLED_MESSAGE.to_string(), true),
-            Ok(DefenderExclusionResult::Failed { reason, .. }) => (reason, false),
-            Err(_) => (
-                "Could not start the Windows Defender exclusion step.".to_string(),
-                false,
-            ),
-        };
-    Err(InstallPipelineOutcome::DefenderCancelled {
-        reason,
-        uac_cancelled,
-    })
-}
-
 /// Creates `<root>\<id>\.downloads` and moves an older version's paused download into it.
 fn prepare_addon_downloads(root: &Path, id: &str) -> Result<PathBuf, String> {
     let downloads = addon_downloads_dir(root, id);
@@ -2678,8 +2656,7 @@ fn prepare_addon_downloads(root: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(downloads)
 }
 
-/// Downloads, verifies, applies the player's Defender choice (Scan anyway or
-/// elevated Add exception), and safely unpacks a standalone Tool into
+/// Downloads, verifies, applies the player's Defender choice (with or without a scan), and safely unpacks a standalone Tool into
 /// `%LOCALAPPDATA%\Redline\Tools\<tool_id>\` (F14).
 #[allow(clippy::too_many_arguments)]
 pub async fn install_tool_into_dirs<F>(
@@ -2695,7 +2672,6 @@ pub async fn install_tool_into_dirs<F>(
     host_policy: HostPolicy,
     stop_control: Option<&InstallStopControl>,
     defender_scanner: DefenderScannerFn,
-    defender_excluder: DefenderExcluderFn,
     mut on_progress: F,
 ) -> InstallPipelineOutcome
 where
@@ -2769,25 +2745,7 @@ where
         };
     }
 
-    let excluded_defender = match defender_action {
-        DefenderAction::AddException => {
-            let target = DefenderExceptionTarget::Tool {
-                id: tool_id.to_string(),
-            };
-            let folders =
-                match defender::exclusion_folders(&[target], tools_root, Path::new(""), None) {
-                    Ok(folders) => folders,
-                    Err(reason) => return InstallPipelineOutcome::Failed(reason),
-                };
-            if let Err(outcome) = request_exclusion(&defender_excluder, folders).await {
-                return outcome;
-            }
-            true
-        }
-        DefenderAction::ScanAnyway | DefenderAction::WithoutScan => false,
-    };
-
-    let messages = DownloadMessages::addon(excluded_defender);
+    let messages = DownloadMessages::ADDON;
     let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
     let (part_path, sidecar_path) = match part_paths(&partials_dir, tool_id, &expected_sha256_lower)
     {
@@ -2831,25 +2789,12 @@ where
                 bytes_done: Some(downloaded_bytes),
                 bytes_total: Some(version.size_bytes),
             });
-            let scan_path = part_guard.part_path().to_path_buf();
-            let scanner = Arc::clone(&defender_scanner);
-            let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
-                Ok(outcome) => outcome,
-                Err(_) => DefenderOutcome::Unavailable(
-                    "Windows Defender scan task did not complete.".to_string(),
-                ),
-            };
-            match outcome {
-                DefenderOutcome::Clean => (true, None),
-                DefenderOutcome::ThreatDetected => {
-                    return InstallPipelineOutcome::Failed(DEFENDER_THREAT_MESSAGE.to_string());
-                }
-                DefenderOutcome::Unavailable(_) => {
-                    (false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()))
-                }
+            match scan_part(&defender_scanner, &mut part_guard, true).await {
+                Ok(result) => result,
+                Err(outcome) => return outcome,
             }
         }
-        DefenderAction::AddException | DefenderAction::WithoutScan => (false, None),
+        DefenderAction::WithoutScan => (false, None),
     };
 
     if stop_check.is_cancelled() {
@@ -2886,7 +2831,7 @@ where
             &zip_path_owned,
             start_file_owned.as_deref(),
             scanned,
-            excluded_defender,
+            false,
         )
     })
     .await;
@@ -2907,12 +2852,11 @@ where
     }
 }
 
-/// Downloads, verifies, applies the player's Defender choice (Scan anyway or
-/// elevated Add exception on `<GameFolder>` and the overlay's own folder), and unpacks a manifest-tracked
+/// Downloads, verifies, applies the player's Defender choice (with or without a scan), and unpacks a manifest-tracked
 /// game-folder overlay into `%LOCALAPPDATA%\Redline\Overlays\<id>\` (PLAN-11 D6).
 ///
 /// `automatic` is the background update: it never asks (a scan, or no scan when the overlay
-/// was installed with an exception, and never the administrator prompt), never runs while the
+/// was installed with an exception by an older Redline), never runs while the
 /// game runs, and leaves the update for the player when a file they changed would be moved
 /// aside (`extras.waiting_for_player`). `extras` also carries the player's files that were kept.
 #[allow(clippy::too_many_arguments)]
@@ -2932,7 +2876,6 @@ pub async fn install_overlay_into_dirs<F, G>(
     stop_control: Option<&InstallStopControl>,
     is_game_running: G,
     defender_scanner: DefenderScannerFn,
-    defender_excluder: DefenderExcluderFn,
     automatic: bool,
     extras: &mut OverlayInstallExtras,
     mut on_progress: F,
@@ -3048,34 +2991,7 @@ where
         }
     }
 
-    let excluded_defender = if already_excluded {
-        true
-    } else {
-        match defender_action {
-            DefenderAction::AddException => {
-                let target = DefenderExceptionTarget::Overlay {
-                    id: overlay_id.to_string(),
-                };
-                let folders = match defender::exclusion_folders(
-                    &[target],
-                    Path::new(""),
-                    overlays_root,
-                    Some(game_folder),
-                ) {
-                    Ok(folders) => folders,
-                    Err(reason) => return InstallPipelineOutcome::Failed(reason),
-                };
-                if let Err(outcome) = request_exclusion(&defender_excluder, folders).await {
-                    return outcome;
-                }
-                true
-            }
-            DefenderAction::ScanAnyway | DefenderAction::WithoutScan => false,
-        }
-    };
-
-    // A background update adds no exception, and one from before 0.4.0 left out this folder.
-    let messages = DownloadMessages::addon(excluded_defender && !already_excluded);
+    let messages = DownloadMessages::ADDON;
     let expected_sha256_lower = version.bundle_sha256.to_ascii_lowercase();
     let (part_path, sidecar_path) =
         match part_paths(&partials_dir, overlay_id, &expected_sha256_lower) {
@@ -3120,25 +3036,12 @@ where
                 bytes_done: Some(downloaded_bytes),
                 bytes_total: Some(version.size_bytes),
             });
-            let scan_path = part_guard.part_path().to_path_buf();
-            let scanner = Arc::clone(&defender_scanner);
-            let outcome = match tokio::task::spawn_blocking(move || scanner(&scan_path)).await {
-                Ok(outcome) => outcome,
-                Err(_) => DefenderOutcome::Unavailable(
-                    "Windows Defender scan task did not complete.".to_string(),
-                ),
-            };
-            match outcome {
-                DefenderOutcome::Clean => (true, None),
-                DefenderOutcome::ThreatDetected => {
-                    return InstallPipelineOutcome::Failed(DEFENDER_THREAT_MESSAGE.to_string());
-                }
-                DefenderOutcome::Unavailable(_) => {
-                    (false, Some(DEFENDER_UNAVAILABLE_NOTICE.to_string()))
-                }
+            match scan_part(&defender_scanner, &mut part_guard, !automatic).await {
+                Ok(result) => result,
+                Err(outcome) => return outcome,
             }
         }
-        DefenderAction::AddException | DefenderAction::WithoutScan => (false, None),
+        DefenderAction::WithoutScan => (false, None),
     };
 
     if stop_check.is_cancelled() {
@@ -3181,7 +3084,7 @@ where
             &zip_path_owned,
             start_file_owned.as_deref(),
             scanned,
-            excluded_defender,
+            already_excluded,
             enable_after,
             running_now,
             automatic,
@@ -3973,12 +3876,8 @@ mod resume_tests {
                 defender::DEFENDER_BLOCKED_MESSAGE
             );
             assert_eq!(
-                sentence(code, DownloadMessages::addon(false)),
+                sentence(code, DownloadMessages::ADDON),
                 defender::DEFENDER_BLOCKED_ADDON_MESSAGE
-            );
-            assert_eq!(
-                sentence(code, DownloadMessages::addon(true)),
-                defender::DEFENDER_BLOCKED_MESSAGE
             );
         }
         assert!(!defender::DEFENDER_BLOCKED_MESSAGE.contains("exception"));
@@ -4011,9 +3910,9 @@ mod resume_tests {
         }
     }
 
-    /// Installs a Tool or an overlay with "Add exception", with a paused download of an older
-    /// Redline in place, and checks that every file stays inside the excluded folders.
-    fn install_addon_with_exception(kind: ListingKind, id: &str) {
+    /// Installs a Tool or an overlay, with a paused download of an older Redline in place, and
+    /// checks that every file stays inside the folders the by-hand exception steps name.
+    fn install_addon_inside_its_folders(kind: ListingKind, id: &str) {
         let dir = TempDir::new(id);
         let root = dir.path().join("Root");
         let state_dir = dir.path().join("state");
@@ -4041,21 +3940,22 @@ mod resume_tests {
         let mut catalogue = catalogue_for(id, &archive, url);
         catalogue.listings[0].kind = kind;
 
-        let asked = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
-        let asked_by = Arc::clone(&asked);
-        let excluder: DefenderExcluderFn = Arc::new(move |folders| {
-            asked_by.lock().unwrap().push(folders.to_vec());
-            DefenderExclusionResult::Added
-        });
-        let scanner: DefenderScannerFn = Arc::new(|_| panic!("no scan with an exception"));
+        let target = if kind == ListingKind::Tool {
+            defender::DefenderExceptionTarget::Tool { id: id.to_string() }
+        } else {
+            defender::DefenderExceptionTarget::Overlay { id: id.to_string() }
+        };
+        let covered =
+            defender::exclusion_folders(&[target], dir.path(), &root, &root, Some(&game_dir))
+                .unwrap();
+        let scanner: DefenderScannerFn = Arc::new(|_| panic!("no scan was asked for"));
         let seen_files = std::cell::Cell::new(0usize);
         let on_progress = |_: InstallProgressEvent| {
             let mut files = Vec::new();
             files_under(&root, &mut files);
-            let asked = asked.lock().unwrap();
             for file in &files {
                 assert!(
-                    asked[0].iter().any(|folder| file.starts_with(folder)),
+                    covered.iter().any(|folder| file.starts_with(folder)),
                     "outside the exception: {file:?}"
                 );
             }
@@ -4071,12 +3971,11 @@ mod resume_tests {
                 Some(27_174_492),
                 id,
                 None,
-                DefenderAction::AddException,
+                DefenderAction::WithoutScan,
                 true,
                 HostPolicy::LoopbackOnly,
                 None,
                 scanner,
-                excluder,
                 on_progress,
             ))
         } else {
@@ -4089,14 +3988,13 @@ mod resume_tests {
                 Some(27_174_492),
                 id,
                 None,
-                DefenderAction::AddException,
+                DefenderAction::WithoutScan,
                 false,
                 true,
                 HostPolicy::LoopbackOnly,
                 None,
                 || false,
                 scanner,
-                excluder,
                 false,
                 &mut OverlayInstallExtras::default(),
                 on_progress,
@@ -4113,13 +4011,6 @@ mod resume_tests {
         );
 
         let own = root.join(id);
-        let expected = if kind == ListingKind::Tool {
-            vec![own.clone()]
-        } else {
-            vec![game_dir, own.clone()]
-        };
-        assert_eq!(*asked.lock().unwrap(), [expected]);
-
         // Only the installed files are left: no download, no staging, no shared folder.
         let names = |dir: &Path| {
             let mut names: Vec<String> = fs::read_dir(dir)
@@ -4141,16 +4032,16 @@ mod resume_tests {
 
     #[test]
     fn a_tool_downloads_and_unpacks_inside_its_excluded_folder() {
-        install_addon_with_exception(ListingKind::Tool, "crow.helper");
+        install_addon_inside_its_folders(ListingKind::Tool, "crow.helper");
     }
 
     #[test]
     fn an_overlay_downloads_and_unpacks_inside_its_excluded_folder() {
-        install_addon_with_exception(ListingKind::Overlay, "crow.reshade");
+        install_addon_inside_its_folders(ListingKind::Overlay, "crow.reshade");
     }
 
     #[test]
-    fn installing_addons_without_scan_calls_neither_scanner_nor_excluder() {
+    fn installing_addons_without_scan_never_calls_the_scanner() {
         for (kind, id) in [
             (ListingKind::Tool, "crow.noscan-tool"),
             (ListingKind::Overlay, "crow.noscan-overlay"),
@@ -4169,8 +4060,6 @@ mod resume_tests {
 
             let scanner: DefenderScannerFn =
                 Arc::new(|_| panic!("WithoutScan must not call defender_scanner"));
-            let excluder: DefenderExcluderFn =
-                Arc::new(|_| panic!("WithoutScan must not call defender_excluder"));
 
             let outcome = if kind == ListingKind::Tool {
                 run_rt(install_tool_into_dirs(
@@ -4186,7 +4075,6 @@ mod resume_tests {
                     HostPolicy::LoopbackOnly,
                     None,
                     scanner,
-                    excluder,
                     |_| {},
                 ))
             } else {
@@ -4206,7 +4094,6 @@ mod resume_tests {
                     None,
                     || false,
                     scanner,
-                    excluder,
                     false,
                     &mut OverlayInstallExtras::default(),
                     |_| {},
@@ -4226,6 +4113,49 @@ mod resume_tests {
                 assert!(!rec.excluded_defender);
             }
         }
+    }
+
+    #[test]
+    fn a_broken_scan_installs_nothing_and_keeps_the_download_for_the_players_answer() {
+        let id = "crow.broken-scan";
+        let dir = TempDir::new(id);
+        let root = dir.path().join("Root");
+        let state_dir = dir.path().join("state");
+        let archive = build_archive_with("helper.txt", id, 4 * 1024);
+        // The server answers once: the second install must use the kept download.
+        let (url, server) = scripted_server(&archive, vec![Reply::Serve]);
+        let mut catalogue = catalogue_for(id, &archive, url);
+        catalogue.listings[0].kind = ListingKind::Tool;
+        let install = |action: DefenderAction| {
+            run_rt(install_tool_into_dirs(
+                &root,
+                &state_dir,
+                &catalogue,
+                1_798_070_400,
+                Some(27_174_492),
+                id,
+                None,
+                action,
+                true,
+                HostPolicy::LoopbackOnly,
+                None,
+                Arc::new(|_| DefenderOutcome::ScanFailed("broken".to_string())),
+                |_| {},
+            ))
+        };
+        assert_eq!(
+            install(DefenderAction::ScanAnyway),
+            InstallPipelineOutcome::ScanFailed {
+                detail: "broken".to_string()
+            }
+        );
+        server.join().unwrap();
+        assert!(
+            !state::load_state(&state_dir)
+                .installed_tools
+                .contains_key(id)
+        );
+        assert_eq!(install(DefenderAction::WithoutScan), INSTALLED_UNSCANNED);
     }
 
     #[test]

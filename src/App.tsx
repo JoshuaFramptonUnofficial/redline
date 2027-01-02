@@ -22,6 +22,7 @@ import type {
   LinuxLayout,
   ModActionResult,
   MyReportsSnapshot,
+  OverlayActionResult,
   PausedDownloadInfo,
   QueuedSupportRequest,
   ReportCountsRecord,
@@ -36,6 +37,7 @@ import {
   planPackRequiredDependencies,
   planRecommendedWith,
   planRequiredDependencies,
+  switchOffWithDependents,
   type RequiredDependencyPlan,
 } from "@/catalogue/dependencies";
 import {
@@ -46,7 +48,12 @@ import {
 import type { InstalledItem } from "@/catalogue/installed-match";
 import type { CreatorReport } from "@/bridge/creator";
 import type { CatalogueListing } from "@/catalogue/types";
-import { ExceptionByHand, UpdateInstallingScreen, UpdatePrompt } from "@/parts/blocks";
+import {
+  ExceptionByHand,
+  isDefenderBlock,
+  UpdateInstallingScreen,
+  UpdatePrompt,
+} from "@/parts/blocks";
 import { Confirm, TickBox } from "@/parts/controls";
 import { needsNewerRedline } from "@/catalogue/redline-version";
 import { activeNotices, Frame, SetupFrame } from "@/parts/frame";
@@ -262,6 +269,15 @@ interface ExtrasPromptState {
   chain: InstallChain;
 }
 
+/** Windows Defender could not check a download: the player decides. */
+interface ScanFailedPromptState {
+  listingId: string;
+  /** Whose kept download goes when the player says no. */
+  downloadIds: string[];
+  /** Installs without a scan. */
+  retry: () => void;
+}
+
 interface LowSpacePromptState {
   listingId: string;
   freeBytes: number;
@@ -431,6 +447,15 @@ export default function App() {
   const [extrasPrompt, setExtrasPrompt] = useState<ExtrasPromptState | null>(null);
   const [extrasExceptionFolders, setExtrasExceptionFolders] = useState<string[]>([]);
   const [lowSpacePrompt, setLowSpacePrompt] = useState<LowSpacePromptState | null>(null);
+  const [scanFailedPrompt, setScanFailedPrompt] = useState<ScanFailedPromptState | null>(null);
+  // The last switch that did not go through, shown on every page: a tile has no room for a reason.
+  const [switchNotice, setSwitchNotice] = useState<{
+    id: string;
+    listingId: string;
+    message: string;
+  } | null>(null);
+  const switchNoticeSeqRef = useRef(0);
+  const [blockedFolders, setBlockedFolders] = useState<string[]>([]);
 
   const [installingMap, setInstallingMap] = useState<Record<string, InstallProgressEvent>>({});
   const [pausedDownloads, setPausedDownloads] = useState<Record<string, PausedDownloadInfo>>({});
@@ -440,7 +465,7 @@ export default function App() {
   const [switchErrors, setSwitchErrors] = useState<Record<string, string>>({});
   const [defenderNotices, setDefenderNotices] = useState<Record<string, string>>({});
   const [lastInstallAttempt, setLastInstallAttempt] = useState<
-    Record<string, { target: PendingInstallTarget; scanWithDefender: boolean }>
+    Record<string, { target: PendingInstallTarget }>
   >({});
 
   const [defenderPrompt, setDefenderPrompt] = useState<PendingInstallTarget | null>(null);
@@ -887,7 +912,7 @@ export default function App() {
     ): Promise<void> => {
       setLastInstallAttempt((prev) => ({
         ...prev,
-        [modId]: { target: { kind: "mod", modId, version }, scanWithDefender },
+        [modId]: { target: { kind: "mod", modId, version } },
       }));
       setPausedDownloads((prev) => withoutKey(prev, modId));
       setInstallErrors((prev) => {
@@ -926,11 +951,18 @@ export default function App() {
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
-          result.outcome === "waitingForPlayer" ||
-          result.outcome === "defenderCancelled"
+          result.outcome === "waitingForPlayer"
         ) {
           setInstallErrors((prev) => ({ ...prev, [modId]: result.reason }));
           void refreshPausedDownloads();
+        } else if (result.outcome === "scanFailed") {
+          const reason = result.reason;
+          setInstallErrors((prev) => ({ ...prev, [modId]: reason }));
+          setScanFailedPrompt({
+            listingId: modId,
+            downloadIds: [modId],
+            retry: () => void executeInstall(modId, version, false, ignoreLowSpace),
+          });
         } else if (result.outcome === "lowDiskSpace") {
           setLowSpacePrompt({
             listingId: modId,
@@ -981,7 +1013,7 @@ export default function App() {
     ): Promise<void> => {
       setLastInstallAttempt((prev) => ({
         ...prev,
-        [packId]: { target: { kind: "pack", packId, partIds }, scanWithDefender },
+        [packId]: { target: { kind: "pack", packId, partIds } },
       }));
       setInstallErrors((prev) => {
         if (!(packId in prev)) return prev;
@@ -1019,11 +1051,18 @@ export default function App() {
         } else if (
           result.outcome === "failed" ||
           result.outcome === "conflict" ||
-          result.outcome === "waitingForPlayer" ||
-          result.outcome === "defenderCancelled"
+          result.outcome === "waitingForPlayer"
         ) {
           setInstallErrors((prev) => ({ ...prev, [packId]: result.reason }));
           void refreshPausedDownloads();
+        } else if (result.outcome === "scanFailed") {
+          const reason = result.reason;
+          setInstallErrors((prev) => ({ ...prev, [packId]: reason }));
+          setScanFailedPrompt({
+            listingId: packId,
+            downloadIds: [packId, ...partIds],
+            retry: () => void executeInstallPack(packId, partIds, false, ignoreLowSpace),
+          });
         } else if (result.outcome === "lowDiskSpace") {
           setLowSpacePrompt({
             listingId: packId,
@@ -1101,7 +1140,11 @@ export default function App() {
             withNotice(prev, overlayId, describeKeptFiles(keptFilesOf(result))),
           );
           void refreshCache();
-        } else if (result.outcome === "failed" || result.outcome === "conflict") {
+        } else if (
+          result.outcome === "failed" ||
+          result.outcome === "scanFailed" ||
+          result.outcome === "conflict"
+        ) {
           const reason =
             result.outcome === "conflict" && result.conflictWith
               ? `Not updated. ${describeClash(titleOf(overlayId), titleOf(result.conflictWith))}`
@@ -1135,7 +1178,7 @@ export default function App() {
       );
       setLastInstallAttempt((prev) => ({
         ...prev,
-        [mainId]: { target: { kind: "chain", chain }, scanWithDefender: choice === "scan" },
+        [mainId]: { target: { kind: "chain", chain } },
       }));
       setInstallErrors((prev) => withoutKey(prev, mainId));
       setDefenderNotices((prev) => withoutKey(prev, mainId));
@@ -1220,6 +1263,19 @@ export default function App() {
             );
             return;
           }
+          if (result.outcome === "scanFailed") {
+            setScanFailedPrompt({
+              listingId: step.listingId,
+              downloadIds: [step.listingId, ...(step.partIds ?? [])],
+              retry: () =>
+                void runChain(
+                  { ...chain, steps: [...remaining] },
+                  "withoutScan",
+                  false,
+                  ignoreLowSpace,
+                ),
+            });
+          }
           if (result.outcome !== "installed") {
             const reason = result.reason;
             setInstallErrors((prev) => ({
@@ -1270,7 +1326,11 @@ export default function App() {
             );
             return;
           }
-          if (enabled.outcome === "conflict" || enabled.outcome === "error") {
+          if (
+            enabled.outcome === "conflict" ||
+            enabled.outcome === "error" ||
+            enabled.outcome === "copyMissing"
+          ) {
             const reason = enabled.reason;
             setInstallErrors((prev) => ({ ...prev, [mainId]: reason }));
             return;
@@ -2420,6 +2480,42 @@ export default function App() {
 
   // Mods switch through the profile, overlays through their manifest; both answer the same way.
   // With `askOnClash` an overlay in the way is asked about; without it the refusal names it.
+  // Redline's own copy of an overlay is gone (an antivirus program, most likely) and without its
+  // list of files nothing can be switched. The same version brings the copy back.
+  const restoreCopyAndSwitch = useCallback(
+    async (id: string, enabled: boolean, gone: OverlayActionResult): Promise<OverlayActionResult> => {
+      const version = gone.snapshot.overlays.find((entry) => entry.id === id)?.version;
+      const failed = (why: string, snapshot: InstalledModsSnapshot): OverlayActionResult => ({
+        outcome: "error",
+        reason: `Redline's own copy is gone, maybe taken by an antivirus program, and couldn't be downloaded again. ${why} Update or install it from its page, then try again.`,
+        snapshot,
+      });
+      if (!version || version === "unknown") {
+        return failed("Redline doesn't know which version this is.", gone.snapshot);
+      }
+      setInstallingMap((prev) => ({
+        ...prev,
+        [id]: { modId: id, stage: "downloading", percent: 0 },
+      }));
+      try {
+        const restored = await bridge.mods.installOverlay(
+          id,
+          version,
+          defenderPref.enabled ? "scan" : "withoutScan",
+          false,
+        );
+        if (restored.outcome === "installed") return await bridge.mods.setOverlayEnabled(id, enabled);
+        if (restored.outcome === "gameRunning") {
+          return { outcome: "gameRunning", snapshot: restored.snapshot };
+        }
+        return failed("reason" in restored ? restored.reason : "", restored.snapshot);
+      } finally {
+        setInstallingMap((prev) => withoutKey(prev, id));
+      }
+    },
+    [defenderPref.enabled],
+  );
+
   const setEnabledById = useCallback(
     async (id: string, enabled: boolean, askOnClash = false) => {
       const before = displacementRef.current.items;
@@ -2427,6 +2523,9 @@ export default function App() {
       let result = isOverlay
         ? await bridge.mods.setOverlayEnabled(id, enabled)
         : await bridge.mods.setEnabled(id, enabled);
+      if (result.outcome === "copyMissing") {
+        result = await restoreCopyAndSwitch(id, enabled, result);
+      }
       setModsSnapshot(result.snapshot);
       if (result.outcome === "conflict" && result.conflictWith) {
         const otherId = result.conflictWith;
@@ -2440,10 +2539,21 @@ export default function App() {
           reason: `${describeClash(titleOf(id), other)} Turn off ${other} first.`,
         };
       }
-      if (result.outcome === "conflict" || result.outcome === "error") {
+      if (
+        result.outcome === "conflict" ||
+        result.outcome === "error" ||
+        result.outcome === "copyMissing"
+      ) {
         const reason = result.reason;
         setSwitchErrors((prev) => ({ ...prev, [id]: reason }));
+        switchNoticeSeqRef.current += 1;
+        setSwitchNotice({
+          id: `switch-${switchNoticeSeqRef.current}`,
+          listingId: id,
+          message: `${titleOf(id)} couldn't be turned ${enabled ? "on" : "off"}. ${reason}`,
+        });
       } else {
+        setSwitchNotice((prev) => (prev?.listingId === id ? null : prev));
         setSwitchErrors((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
@@ -2459,7 +2569,7 @@ export default function App() {
       }
       return result;
     },
-    [switchOffDisplacedParts, titleOf],
+    [restoreCopyAndSwitch, switchOffDisplacedParts, titleOf],
   );
 
   // Two overlays need the same file: name both and offer to switch the other one off, with
@@ -2554,10 +2664,12 @@ export default function App() {
             confirmLabel: "Turn off all",
             onProceed: () => {
               void (async () => {
-                for (const dependent of [...dependents].reverse()) {
-                  await setEnabledById(dependent.id, false);
-                }
-                await setEnabledById(id, false);
+                // What stays on still needs this, so this stays on with it.
+                await switchOffWithDependents(
+                  id,
+                  dependents,
+                  async (target) => (await setEnabledById(target, false)).outcome === "ok",
+                );
               })().catch(() => void refreshMods());
             },
           });
@@ -3024,6 +3136,33 @@ export default function App() {
     };
   }, [extrasPrompt, isLinux]);
 
+  // The folders for the exception steps on the page of a mod Windows Defender stopped.
+  const blockedError = openListingId ? (installErrors[openListingId] ?? null) : null;
+  const blockedTarget = openListingId ? lastInstallAttempt[openListingId]?.target : undefined;
+  useEffect(() => {
+    setBlockedFolders([]);
+    if (!openListingId || isLinux || !isDefenderBlock(blockedError)) return;
+    let cancelled = false;
+    const steps =
+      blockedTarget?.kind === "chain"
+        ? blockedTarget.chain.steps.map((step) => ({ id: step.listingId, kind: step.kind }))
+        : [{ id: openListingId, kind: extraKindsRef.current.get(openListingId) ?? "mod" }];
+    void bridge.mods
+      .getDefenderExceptionFolders(
+        steps.map(
+          ({ id, kind }): DefenderExceptionTarget =>
+            kind === "tool" || kind === "overlay" ? { kind, id } : { kind: "mod" },
+        ),
+      )
+      .then((folders) => {
+        if (!cancelled) setBlockedFolders(folders);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [openListingId, blockedError, blockedTarget, isLinux]);
+
   // The Defender heads-up for fresh tools and overlays: Scan & install, Install without scan, or Cancel.
   const handleExtrasScan = useCallback(() => {
     if (!extrasPrompt) return;
@@ -3389,11 +3528,20 @@ export default function App() {
 
   const handleAddExtras = useCallback(() => {
     if (!extrasNotice) return;
-    const { listing, extras, key } = extrasNotice;
-    markExtrasAsked(key);
+    // Not marked as asked: when this download fails or is cancelled, the offer stays.
+    const { listing, extras } = extrasNotice;
     setOpenListingId(listing.id);
     queueOrStartTarget({ kind: "chain", chain: buildExtrasChain(listing, extras) }, false);
-  }, [extrasNotice, markExtrasAsked, queueOrStartTarget]);
+  }, [extrasNotice, queueOrStartTarget]);
+
+  // The offer above can be dismissed for good. The mod's own page keeps saying it: a hidden part
+  // is shown nowhere else, so nobody could find out why the mod has no page in OpenRH.
+  const missingOpenRhPart = useMemo(() => {
+    const listing = allListings.find((entry) => entry.id === openListingId);
+    if (!listing || listing.kind !== "mod" || !installedById.has(listing.id)) return null;
+    const extras = planOpenRhExtras(listing.id);
+    return extras && onlyHiddenParts(extras) ? { listing, extras } : null;
+  }, [allListings, installedById, openListingId, planOpenRhExtras]);
 
   // "Check files" on an overlay's page: says that all is there, or offers to bring back what an
   // antivirus program took. Files the player changed are left alone.
@@ -3546,6 +3694,7 @@ export default function App() {
         listPrompt !== null ||
         extrasPrompt !== null ||
         lowSpacePrompt !== null ||
+        scanFailedPrompt !== null ||
         gameOpenPrompt !== null ||
         confirmAutoUpdateOpen,
     });
@@ -3573,6 +3722,7 @@ export default function App() {
     listPrompt,
     extrasPrompt,
     lowSpacePrompt,
+    scanFailedPrompt,
     gameOpenPrompt,
     confirmAutoUpdateOpen,
     handleNavigate,
@@ -3581,6 +3731,15 @@ export default function App() {
   // Signed catalogue notices and local launcher ones, most severe first, in one list (F12).
   const frameNotices = useMemo<FrameNotice[]>(() => {
     const list: FrameNotice[] = [];
+    // First, as the answer to what was just pressed. The mod's own page says it already.
+    if (switchNotice && switchNotice.listingId !== openListingId) {
+      list.push({
+        id: switchNotice.id,
+        level: "warning",
+        message: switchNotice.message,
+        dismissible: true,
+      });
+    }
     (loadedCatalogue?.status ?? []).forEach((item, index) => {
       list.push({
         id: `status-${index}-${item.level}-${item.message}`,
@@ -3659,6 +3818,8 @@ export default function App() {
     dismissedUpdatePromptVersion,
     updateByHand,
     linkNotice,
+    switchNotice,
+    openListingId,
     slotSwitchNotice,
     dismissedNoticeIds,
     handleCleanCache,
@@ -4086,6 +4247,19 @@ export default function App() {
         installing={installingMap[openListing.id] ?? null}
         pausedDownload={pausedDownloads[openListing.id] ?? null}
         installError={installErrors[openListing.id] ?? switchErrors[openListing.id] ?? null}
+        defenderFolders={blockedFolders}
+        onAddOpenRhPart={
+          missingOpenRhPart
+            ? () =>
+                queueOrStartTarget(
+                  {
+                    kind: "chain",
+                    chain: buildExtrasChain(missingOpenRhPart.listing, missingOpenRhPart.extras),
+                  },
+                  false,
+                )
+            : undefined
+        }
         defenderNotice={
           defenderNotices[openListing.id]
             ? defenderNoticeText(defenderNotices[openListing.id], isLinux)
@@ -4130,13 +4304,13 @@ export default function App() {
                   void executeInstallPack(
                     previous.target.packId,
                     previous.target.partIds,
-                    previous.scanWithDefender,
+                    defenderPref.enabled,
                   );
                 } else {
                   void executeInstall(
                     openListing.id,
                     previous?.target.kind === "mod" ? previous.target.version : null,
-                    previous?.scanWithDefender ?? defenderPref.enabled,
+                    defenderPref.enabled,
                   );
                 }
               }
@@ -4623,6 +4797,27 @@ export default function App() {
         onCancel={() => setPlayError(null)}
       >
         {playError}
+      </Confirm>
+
+      {/* Defender started but did not finish the check. A detection never comes here. */}
+      <Confirm
+        title="Install without a scan?"
+        open={scanFailedPrompt !== null}
+        confirmLabel="Install anyway"
+        cancelLabel="Don't install"
+        onConfirm={() => {
+          const retry = scanFailedPrompt?.retry;
+          setScanFailedPrompt(null);
+          retry?.();
+        }}
+        onCancel={() => {
+          scanFailedPrompt?.downloadIds.forEach(handleCancelInstall);
+          setScanFailedPrompt(null);
+        }}
+      >
+        {scanFailedPrompt
+          ? `Windows Defender couldn't check ${titleOf(scanFailedPrompt.listingId)}. It didn't find anything, but it didn't finish either. This can happen when Defender is turned off or another antivirus program is used. The download is complete and matches the mods list.`
+          : null}
       </Confirm>
 
       <Confirm

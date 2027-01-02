@@ -56,7 +56,7 @@ export function NoticeBar({
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span>{children}</span>
-          {detail && <span className="text-small text-second">{detail}</span>}
+          {detail && <div className="text-small text-second">{detail}</div>}
         </div>
       </div>
       {(action || trailing) && (

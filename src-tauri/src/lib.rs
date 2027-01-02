@@ -1223,18 +1223,10 @@ async fn install_mod(
                 snapshot,
             })
         }
-        mods::installer::InstallPipelineOutcome::DefenderCancelled {
-            reason,
-            uac_cancelled,
-        } => {
-            logging::log_event(
-                &dir,
-                action_name,
-                &[("mod", &mod_id), ("outcome", "defender_cancelled")],
-            );
-            Ok(mods::InstallModResult::DefenderCancelled {
-                reason,
-                uac_cancelled,
+        mods::installer::InstallPipelineOutcome::ScanFailed { detail } => {
+            logging::log_error(&dir, "defender_scan", &[("mod", &mod_id)], &detail);
+            Ok(mods::InstallModResult::ScanFailed {
+                reason: mods::defender::DEFENDER_SCAN_FAILED_MESSAGE.to_string(),
                 snapshot,
             })
         }
@@ -1396,18 +1388,10 @@ async fn install_pack(
                 snapshot,
             })
         }
-        mods::installer::InstallPipelineOutcome::DefenderCancelled {
-            reason,
-            uac_cancelled,
-        } => {
-            logging::log_event(
-                &dir,
-                "install_pack",
-                &[("pack", &pack_id), ("outcome", "defender_cancelled")],
-            );
-            Ok(mods::InstallModResult::DefenderCancelled {
-                reason,
-                uac_cancelled,
+        mods::installer::InstallPipelineOutcome::ScanFailed { detail } => {
+            logging::log_error(&dir, "defender_scan", &[("pack", &pack_id)], &detail);
+            Ok(mods::InstallModResult::ScanFailed {
+                reason: mods::defender::DEFENDER_SCAN_FAILED_MESSAGE.to_string(),
                 snapshot,
             })
         }
@@ -2612,19 +2596,10 @@ fn map_extra_install_outcome(
                 snapshot,
             }
         }
-        Outcome::DefenderCancelled {
-            reason,
-            uac_cancelled,
-        } => {
-            let outcome_name = if uac_cancelled {
-                "uac_cancelled"
-            } else {
-                "defender_exception_failed"
-            };
-            logging::log_event(dir, action, &[(kind, id), ("outcome", outcome_name)]);
-            mods::InstallModResult::DefenderCancelled {
-                reason,
-                uac_cancelled,
+        Outcome::ScanFailed { detail } => {
+            logging::log_error(dir, "defender_scan", &[(kind, id)], &detail);
+            mods::InstallModResult::ScanFailed {
+                reason: mods::defender::DEFENDER_SCAN_FAILED_MESSAGE.to_string(),
                 snapshot,
             }
         }
@@ -2660,7 +2635,7 @@ fn early_install_failure(
 }
 
 /// Downloads, verifies and unpacks a standalone Tool into `%LOCALAPPDATA%\Redline\Tools\<id>`
-/// after the player's explicit Defender choice (`"scan"` or `"exception"`, F14). Nothing is
+/// after the player's explicit Defender choice (`"scan"` or `"withoutScan"`, F14). Nothing is
 /// ever run during the install.
 #[tauri::command]
 async fn install_tool(
@@ -2703,7 +2678,6 @@ async fn install_tool(
     let current_build = mods::resolve_current_game_build(&saved);
     let scanner: mods::installer::DefenderScannerFn =
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
-    let excluder = mods_runtime.defender_excluder();
     let emit_app = app.clone();
 
     let outcome = mods::installer::install_tool_into_dirs(
@@ -2719,7 +2693,6 @@ async fn install_tool(
         mods::installer::HostPolicy::Strict,
         Some(cancel_flag.as_ref()),
         scanner,
-        excluder,
         move |event| {
             let _ = emit_app.emit(mods::INSTALL_PROGRESS_EVENT, event);
         },
@@ -2824,7 +2797,7 @@ fn restore_openrh_name(overlay_id: &str, saved: &state::LauncherState) -> Result
 
 /// Downloads, verifies and stores a game-folder overlay, optionally switching it on
 /// (`enable_after`, used for required dependencies), after the player's explicit
-/// Defender choice (`"scan"` or `"exception"`, F14). A clash with another enabled overlay
+/// Defender choice (`"scan"` or `"withoutScan"`, F14). A clash with another enabled overlay
 /// answers `conflict`; the overlay stays installed but off.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -2871,7 +2844,6 @@ async fn install_overlay(
     let game_folder = saved.game_folder.as_ref().map(PathBuf::from);
     let scanner: mods::installer::DefenderScannerFn =
         std::sync::Arc::new(mods::defender::scan_file_with_defender);
-    let excluder = mods_runtime.defender_excluder();
     let emit_app = app.clone();
 
     let was_switched_off = restore_openrh_name(&overlay_id, &saved)?;
@@ -2892,7 +2864,6 @@ async fn install_overlay(
         Some(cancel_flag.as_ref()),
         mods::process::is_game_running,
         scanner,
-        excluder,
         automatic,
         &mut extras,
         move |event| {
@@ -3076,7 +3047,8 @@ async fn set_overlay_enabled(
                 &[fields[0], fields[1], ("outcome", "conflict")],
             );
         }
-        mods::OverlayActionResult::Error { reason, .. } => {
+        mods::OverlayActionResult::Error { reason, .. }
+        | mods::OverlayActionResult::CopyMissing { reason, .. } => {
             logging::log_error(&dir, "switch_overlay", &fields, reason);
         }
     }
@@ -3123,7 +3095,8 @@ async fn remove_overlay(
             &[("overlay", &overlay_id), ("outcome", "game_running")],
         ),
         mods::OverlayActionResult::Conflict { reason, .. }
-        | mods::OverlayActionResult::Error { reason, .. } => {
+        | mods::OverlayActionResult::Error { reason, .. }
+        | mods::OverlayActionResult::CopyMissing { reason, .. } => {
             logging::log_error(&dir, "remove_overlay", &[("overlay", &overlay_id)], reason);
         }
     }
@@ -3212,7 +3185,8 @@ async fn adopt_detected_overlay(
         mods::OverlayActionResult::Conflict { .. } => {
             logging::log_event(&dir, "adopt_overlay", &[fields[0], ("outcome", "conflict")])
         }
-        mods::OverlayActionResult::Error { reason, .. } => {
+        mods::OverlayActionResult::Error { reason, .. }
+        | mods::OverlayActionResult::CopyMissing { reason, .. } => {
             logging::log_error(&dir, "adopt_overlay", &fields, reason);
         }
     }
@@ -3220,72 +3194,25 @@ async fn adopt_detected_overlay(
 }
 
 /// Computes the exact folder paths a Windows Defender exclusion for `targets` covers, for the
-/// by-hand instructions in the add-on heads-up dialog. Pure computation: never spawns PowerShell
-/// or requests UAC, and accepts only kinds and catalogue ids from the interface (F13).
+/// by-hand instructions. Pure computation: changes nothing in Windows, and accepts only kinds and catalogue ids from the interface (F13).
 #[tauri::command]
 fn get_defender_exception_folders(
     targets: Vec<mods::defender::DefenderExceptionTarget>,
     app: tauri::AppHandle,
 ) -> Result<Vec<String>, String> {
     let dir = state_dir(&app)?;
+    let data_dir = mods::resolve_default_data_dir()?;
     let tools_root = mods::tools::resolve_tools_root_dir()?;
     let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
     let game_folder = state::load_state(&dir).game_folder.map(PathBuf::from);
     let folders = mods::defender::exclusion_folders(
         &targets,
+        &data_dir,
         &tools_root,
         &overlays_root,
         game_folder.as_deref(),
     )?;
     Ok(folders.iter().map(|folder| display_path(folder)).collect())
-}
-
-/// Asks Windows (UAC, once) to add a Defender exclusion for the folders of every Tool and
-/// overlay in `targets` (F14). The interface names only the kind and an id; Rust derives the
-/// folders. A declined prompt is `uacCancelled`, never success.
-#[tauri::command]
-async fn add_defender_exception(
-    targets: Vec<mods::defender::DefenderExceptionTarget>,
-    app: tauri::AppHandle,
-    mods_runtime: tauri::State<'_, mods::ModsRuntime>,
-) -> Result<mods::defender::DefenderExclusionResult, String> {
-    let dir = state_dir(&app)?;
-    let tools_root = mods::tools::resolve_tools_root_dir()?;
-    let overlays_root = mods::overlays::resolve_overlays_root_dir()?;
-    let game_folder = state::load_state(&dir).game_folder.map(PathBuf::from);
-    let folders = mods::defender::exclusion_folders(
-        &targets,
-        &tools_root,
-        &overlays_root,
-        game_folder.as_deref(),
-    )?;
-    for folder in &folders {
-        if Some(folder) == game_folder.as_ref() {
-            let _ = game::inspect_game_folder(folder)?;
-        } else {
-            // It must exist to be picked by hand, should Windows not add it.
-            mods::scanner::ensure_not_reparse_point(folder)?;
-            std::fs::create_dir_all(folder)
-                .map_err(|error| format!("Could not create the install folder: {error}"))?;
-        }
-    }
-
-    let folder_count = folders.len().to_string();
-    let excluder = mods_runtime.defender_excluder();
-    let outcome = tokio::task::spawn_blocking(move || excluder(&folders))
-        .await
-        .map_err(|error| format!("Could not ask Windows for permission: {error}"))?;
-    let outcome_name = match &outcome {
-        mods::defender::DefenderExclusionResult::Added => "added",
-        mods::defender::DefenderExclusionResult::Cancelled => "uac_cancelled",
-        mods::defender::DefenderExclusionResult::Failed { .. } => "failed",
-    };
-    logging::log_event(
-        &dir,
-        "defender_exception",
-        &[("folders", &folder_count), ("outcome", outcome_name)],
-    );
-    Ok(outcome)
 }
 
 /// Quiet work at startup that never blocks the window: the optional PackageCache
@@ -3520,7 +3447,6 @@ pub fn run() {
         detect_game_folder_overlays,
         adopt_detected_overlay,
         get_defender_exception_folders,
-        add_defender_exception,
         openrh::commands::openrh_status,
         openrh::commands::openrh_set_enabled,
         openrh::commands::openrh_read_log,
@@ -3667,7 +3593,6 @@ pub fn run() {
         detect_game_folder_overlays,
         adopt_detected_overlay,
         get_defender_exception_folders,
-        add_defender_exception,
         openrh::commands::openrh_status,
         openrh::commands::openrh_set_enabled,
         openrh::commands::openrh_read_log,

@@ -22,6 +22,7 @@ export {
   findDependentsOf,
   planRecommendedWith,
   planRequiredDependencies,
+  switchOffWithDependents,
   type InstalledLookup,
   type InstalledPresence,
   type RequiredDependencyPlan,

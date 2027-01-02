@@ -208,7 +208,7 @@ pub fn load_overlay_manifest(overlay_dir: &Path) -> Result<OverlayManifest, Stri
 }
 
 /// Said when an overlay should be switched but Redline's own folder of it is gone.
-const LOST_FOLDER_MESSAGE: &str = "Redline's own copy of this is gone, maybe taken by an antivirus \
+pub(super) const LOST_FOLDER_MESSAGE: &str = "Redline's own copy of this is gone, maybe taken by an antivirus \
      program. \"Check files\" can download it again.";
 
 /// `true` when Redline's list of an overlay's files is gone. Nobody can say then which files in
@@ -869,7 +869,7 @@ pub fn install_overlay_update(
 
     // 1. Unpack and verify the new ZIP. Nothing of the old overlay is touched before this works.
     let nonce = next_temp_nonce();
-    // Inside the overlay's own folder, which "Add exception" covers.
+    // Inside the overlay's own folder, which an exception by hand covers.
     let staging_payload = overlay_dir.join(format!(".payload-staging-{nonce}"));
     let _own_dir = EmptyDirGuard::new(overlay_dir.clone());
     let mut staging_guard = TempDirGuard::new(staging_payload);

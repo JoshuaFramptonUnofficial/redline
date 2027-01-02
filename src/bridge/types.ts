@@ -307,6 +307,8 @@ export type OverlayActionResult =
   | { outcome: "ok"; snapshot: InstalledModsSnapshot; keptFiles?: OverlayKeptFile[] }
   | { outcome: "gameRunning"; snapshot: InstalledModsSnapshot }
   | { outcome: "error"; reason: string; snapshot: InstalledModsSnapshot }
+  /** Redline's own copy is gone; installing the same version again brings it back. */
+  | { outcome: "copyMissing"; reason: string; snapshot: InstalledModsSnapshot }
   /** `conflictWith`: the id of the overlay that is on and holds one of the files. */
   | {
       outcome: "conflict";
@@ -354,32 +356,20 @@ export type InstallModResult =
    */
   | { outcome: "waitingForPlayer"; reason: string; snapshot: InstalledModsSnapshot }
   /**
-   * The elevated Defender exclusion did not complete, so nothing was downloaded.
-   * `uacCancelled` is true when the player declined Windows's administrator prompt.
+   * Windows Defender could not check the download (a broken scan, not a detection). Nothing was
+   * installed and the download is kept; installing without a scan goes ahead.
    */
-  | {
-      outcome: "defenderCancelled";
-      reason: string;
-      uacCancelled: boolean;
-      snapshot: InstalledModsSnapshot;
-    }
+  | { outcome: "scanFailed"; reason: string; snapshot: InstalledModsSnapshot }
   | { outcome: "failed"; reason: string; snapshot: InstalledModsSnapshot };
 
 /**
  * How the player answered the Tool/Overlay Defender heads-up: scan the download with Windows
- * Defender (`"scan"`), install right away without scanning (`"withoutScan"`), or legacy `"exception"`.
+ * Defender (`"scan"`) or install right away without scanning (`"withoutScan"`).
  */
-export type DefenderChoice = "scan" | "withoutScan" | "exception";
+export type DefenderChoice = "scan" | "withoutScan";
 
-/** What a Defender exclusion is for; Rust derives the folders itself (F13). */
-export type DefenderExceptionTarget = { kind: "tool" | "overlay"; id: string };
-
-export type DefenderExceptionResult =
-  | { outcome: "added" }
-  /** The player cancelled Windows's own administrator prompt: no exception was added. */
-  | { outcome: "uacCancelled" }
-  /** `folders` is only shown, in the by-hand steps. */
-  | { outcome: "failed"; reason: string; folders?: string[] };
+/** What a Defender exclusion by hand is for; Rust derives the folders itself (F13). */
+export type DefenderExceptionTarget = { kind: "mod" } | { kind: "tool" | "overlay"; id: string };
 
 export interface DefenderPreference {
   /** True once the player has answered the first-download Defender prompt. */
@@ -490,8 +480,6 @@ export interface ModsBridge {
   adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult>;
   /** Computes the exact folder paths for manual Windows Defender exclusions (no PowerShell or UAC). */
   getDefenderExceptionFolders(targets: DefenderExceptionTarget[]): Promise<string[]>;
-  /** Asks Windows for administrator rights (UAC, once for all of them); may come back cancelled. */
-  addDefenderException(targets: DefenderExceptionTarget[]): Promise<DefenderExceptionResult>;
   onInstallProgress(listener: (event: InstallProgressEvent) => void): () => void;
   /**
    * Fires when Rust has finished hashing some files that were pending in the last `list()`, so

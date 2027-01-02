@@ -7,7 +7,6 @@ export {
   chainKindOf,
   chainNeedsDefenderHeadsUp,
   describeClash,
-  describeExceptionFolders,
   linkedItemsById,
   mergeInstalledItems,
   planHasWork,

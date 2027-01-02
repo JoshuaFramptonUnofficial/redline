@@ -209,3 +209,19 @@ export function findDependentsOf(
 
   return [...found.values()];
 }
+
+/**
+ * Switches off `dependents` (as `findDependentsOf` gives them: nearest first) and then `listingId`
+ * itself, and stops at the first one that stays on: what it needs must then stay on too. Returns
+ * the id that stayed on, or null when all are off.
+ */
+export async function switchOffWithDependents(
+  listingId: string,
+  dependents: readonly CatalogueListing[],
+  switchOff: (id: string) => Promise<boolean>,
+): Promise<string | null> {
+  for (const id of [...dependents.map((item) => item.id).reverse(), listingId]) {
+    if (!(await switchOff(id))) return id;
+  }
+  return null;
+}
