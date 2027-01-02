@@ -1193,7 +1193,7 @@ describe("buildGameFolderFindings", () => {
         { listingId: "b.overlay", fileCount: 3 },
       ],
       others: [
-        { id: "mods", label: "Other files in the Mods folder" },
+        { id: "mods", label: "Mods folder: Unknown.dll" },
         { id: "dxgi-dll", label: "dxgi.dll" },
       ],
     };

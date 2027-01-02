@@ -340,7 +340,7 @@ const MARKERS: &[Marker] = &[
     },
     Marker {
         id: "mods",
-        label: "Other files in the Mods folder",
+        label: "Mods folder",
         name: "mods",
         kind: MarkerKind::LooseMods,
         family: Family::None,
@@ -412,6 +412,39 @@ fn marker_covers(marker: &Marker, lower_path: &str) -> bool {
     }
 }
 
+/// How many loose files are named before the rest is only counted.
+const NAMED_LOOSE_MODS: usize = 6;
+
+/// "Mods folder: A.dll, B.dll and 3 more". Code files come first: they are the mods, the rest
+/// belongs to them.
+fn loose_mods_label(
+    folder: &str,
+    lower_paths: &[&String],
+    index: &GameFolderIndex,
+    claimed: &HashSet<String>,
+) -> String {
+    let mut names: Vec<&str> = lower_paths
+        .iter()
+        .filter(|path| !claimed.contains(**path))
+        .filter_map(|path| index.files.get(*path))
+        .map(|rel| rel.rsplit('/').next().unwrap_or(rel))
+        .collect();
+    let is_code = |name: &str| name.to_ascii_lowercase().ends_with(".dll");
+    if names.iter().any(|name| is_code(name)) {
+        names.retain(|name| is_code(name));
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    let more = names.len().saturating_sub(NAMED_LOOSE_MODS);
+    names.truncate(NAMED_LOOSE_MODS);
+    let listed = names.join(", ");
+    if more > 0 {
+        format!("{folder}: {listed} and {more} more")
+    } else {
+        format!("{folder}: {listed}")
+    }
+}
+
 /// Well-known overlay folders and files that are present and that nothing explains: nothing
 /// Redline manages and no matched overlay owns them. A family (MelonLoader, ReShade) counts
 /// as explained once any file in it is claimed, because a loader's own folders and
@@ -446,9 +479,14 @@ pub fn leftover_items(
             }
         };
         if unexplained {
+            // The Mods folder is named with what lies in it, or nobody knows what is meant.
+            let label = match marker.kind {
+                MarkerKind::LooseMods => loose_mods_label(marker.label, &present, index, claimed),
+                MarkerKind::File | MarkerKind::Folder => marker.label.to_string(),
+            };
             items.push(OtherGameFolderItem {
                 id: marker.id.to_string(),
-                label: marker.label.to_string(),
+                label,
             });
         }
     }
@@ -1182,6 +1220,27 @@ mod tests {
             .map(|item| item.id.as_str())
             .collect();
         assert_eq!(ids, vec!["mods"]);
+        assert_eq!(detection.others[0].label, "Mods folder: Unknown.dll");
+    }
+
+    #[test]
+    fn loose_mods_are_named_a_few_of_them_and_their_code_only() {
+        let dir = TestDir::new("loose-names");
+        let game_dir = make_game_dir(dir.path());
+        for letter in ["H", "g", "F", "E", "D", "C", "B", "A"] {
+            put(&game_dir, &format!("Mods/OpenRH/{letter}.dll"), b"x");
+        }
+        put(&game_dir, "Mods/OpenRH/Assets/picture.png", b"p");
+        let index = scan_game_folder(&game_dir);
+        let claimed = HashSet::from(["mods/openrh/a.dll".to_string()]);
+        let items = leftover_items(&index, &claimed);
+        assert_eq!(
+            items[0].label,
+            "Mods folder: B.dll, C.dll, D.dll, E.dll, F.dll, g.dll and 1 more"
+        );
+
+        let none = HashSet::from_iter(index.files.keys().cloned());
+        assert!(leftover_items(&index, &none).is_empty());
     }
 
     #[test]

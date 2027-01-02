@@ -370,6 +370,9 @@ pub struct CreatorReport {
     pub has_private_log: bool,
     pub has_creator_reply: bool,
     pub creator_reply: Option<String>,
+    /// Only in the answers to an admin.
+    pub admin_reply: Option<String>,
+    pub admin_reply_at: Option<String>,
     pub created_at: String,
 }
 

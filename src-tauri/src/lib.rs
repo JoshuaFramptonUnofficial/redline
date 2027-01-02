@@ -3507,6 +3507,9 @@ pub fn run() {
         creator::commands::creator_set_report_resolution,
         creator::commands::creator_set_report_game_bug,
         creator::commands::creator_set_report_suggestion,
+        creator::commands::admin_open_report,
+        creator::commands::admin_change_report,
+        creator::commands::admin_reply_report,
         creator::commands::creator_open_portal
     ]);
 
@@ -3653,6 +3656,9 @@ pub fn run() {
         creator::commands::creator_set_report_resolution,
         creator::commands::creator_set_report_game_bug,
         creator::commands::creator_set_report_suggestion,
+        creator::commands::admin_open_report,
+        creator::commands::admin_change_report,
+        creator::commands::admin_reply_report,
         creator::commands::creator_open_portal
     ]);
 

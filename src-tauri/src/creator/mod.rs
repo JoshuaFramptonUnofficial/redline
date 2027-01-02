@@ -8,6 +8,7 @@
 //! The interface asks for named actions with checked plain fields. It never gives an address, a
 //! token or a path.
 
+pub mod admin_reports;
 pub mod api;
 pub mod commands;
 pub mod files;

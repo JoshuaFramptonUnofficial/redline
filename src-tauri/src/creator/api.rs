@@ -18,6 +18,7 @@ use crate::catalogue::fetch::ApiHostPolicy;
 use crate::catalogue::fetch::build_api_endpoint;
 
 const BASE_PATH: &str = "/api/launcher-creator/";
+const ADMIN_PATH: &str = "/api/launcher-admin/";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const LOCKED: &str = "CREATOR_LOCKED";
@@ -127,7 +128,14 @@ impl CreatorServer {
             ));
         };
         let answer = self
-            .send(method, path, &[], &token, body, REQUEST_TIMEOUT)
+            .send(
+                method,
+                &format!("{BASE_PATH}{path}"),
+                &[],
+                &token,
+                body,
+                REQUEST_TIMEOUT,
+            )
             .await;
         if answer
             .as_ref()
@@ -136,6 +144,26 @@ impl CreatorServer {
             account::clear_session(&self.config_dir);
         }
         parse(&answer?)
+    }
+
+    /// A request of an admin, with the player's own token. The server decides who is one.
+    pub async fn as_admin<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> Result<T, CreatorError> {
+        let Some(token) = account::load_bearer_token(&self.config_dir) else {
+            return Err(CreatorError::new(
+                SIGNIN_REQUIRED,
+                "Sign in with Discord first.",
+            ));
+        };
+        let path = format!("{ADMIN_PATH}{path}");
+        let answer = self
+            .send(method, &path, &[], &token, body, REQUEST_TIMEOUT)
+            .await?;
+        parse(&answer)
     }
 
     /// A request with the creator session. The answers that mean the session is over lock the
@@ -153,7 +181,7 @@ impl CreatorServer {
         let answer = self
             .send(
                 method,
-                path,
+                &format!("{BASE_PATH}{path}"),
                 query,
                 token.reveal(),
                 body,
@@ -173,7 +201,7 @@ impl CreatorServer {
         let answer = self
             .send(
                 Method::DELETE,
-                "session",
+                &format!("{BASE_PATH}session"),
                 &[],
                 token.reveal(),
                 Body::Empty,
@@ -192,9 +220,8 @@ impl CreatorServer {
         body: Body,
         timeout: Duration,
     ) -> Result<Vec<u8>, CreatorError> {
-        let mut endpoint =
-            build_api_endpoint(&self.api_base, &format!("{BASE_PATH}{path}"), self.policy)
-                .map_err(|_| CreatorError::unexpected())?;
+        let mut endpoint = build_api_endpoint(&self.api_base, path, self.policy)
+            .map_err(|_| CreatorError::unexpected())?;
         if !query.is_empty() {
             endpoint.query_pairs_mut().extend_pairs(query);
         }

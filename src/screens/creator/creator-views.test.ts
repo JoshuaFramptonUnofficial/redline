@@ -2,6 +2,7 @@ import { type ComponentProps, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { CreatorError, type CreatorReport } from "@/bridge/creator";
+import type { BugReport } from "@/bridge/types";
 import type { CatalogueListing } from "@/catalogue/types";
 import { ModPage, type ModPageProps } from "@/screens/mod-page";
 import { ConflictValues } from "./conflict-dialog";
@@ -9,6 +10,7 @@ import { EditBar } from "./edit-bar";
 import { creatorPageParts } from "./mod-page-parts";
 import { NewVersionForm, SentVersionCard } from "./new-version-panel";
 import { ReportControls, ReportReply } from "./report-tools";
+import { mergeReport } from "./report-tools-logic";
 import { ClosedView } from "./closed-dialog";
 import type { CreatorTools } from "./use-creator-tools";
 import { modFacts } from "./your-mods";
@@ -261,4 +263,55 @@ it("sums a mod up in one line", () => {
   } as Parameters<typeof modFacts>[0];
   expect(modFacts(mod, true)).toMatch(/· 1\.0 · Co-owner · 2 open reports · 1 waiting$/);
   expect(modFacts(mod, false)).toContain("Not in Redline yet");
+});
+
+describe("an admin's report tools", () => {
+  const nothing = () => {};
+  const render = (audience: "creator" | "admin" | "redline") =>
+    renderToStaticMarkup(
+      createElement(ReportControls, {
+        report: {
+          status: "open",
+          knownKind: null,
+          resolution: null,
+          resolutionReason: null,
+          fixedInVersion: null,
+          isSuggestion: false,
+          isGameBug: false,
+        } as CreatorReport,
+        versions: [],
+        busy: false,
+        audience,
+        onSteps: nothing,
+        onGameBug: nothing,
+        onSuggestion: nothing,
+      }),
+    );
+
+  it("speak of the mod, not of the admin's own, and have no mod labels on Redline's reports", () => {
+    expect(render("creator")).toContain("An idea for your mod");
+    expect(render("admin")).toContain("An idea for the mod");
+    expect(render("redline")).not.toContain("Suggestion");
+    expect(render("redline")).toContain("State");
+  });
+
+  it("show a reply that is there, to be changed", () => {
+    const html = renderToStaticMarkup(
+      createElement(ReportReply, {
+        replied: false,
+        sent: "Fixed in 0.4.3.",
+        busy: false,
+        onReply: () => Promise.resolve(true),
+      }),
+    );
+    expect(html).toContain("Fixed in 0.4.3.");
+    expect(html).toContain("Save reply");
+  });
+
+  it("put the admin's reply on the page, and a creator's answer leaves it alone", () => {
+    const shown = { id: "r1", adminReply: "Old", adminReplyAt: "then" } as BugReport;
+    const changed = { id: "r1", creatorReply: null } as CreatorReport;
+    expect(mergeReport(shown, changed).adminReply).toBe("Old");
+    expect(mergeReport(shown, { ...changed, adminReply: "New" }).adminReply).toBe("New");
+  });
 });

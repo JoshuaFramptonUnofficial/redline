@@ -81,6 +81,7 @@ import {
 } from "@/screens/first-run";
 import {
   CreatorDialogs,
+  AdminReportTools,
   ReportTools,
   YourMods,
   creatorPageParts,
@@ -4167,6 +4168,20 @@ export default function App() {
               reportId={openReport.id}
               versions={sortVersionsNewestFirst(openReportListing.versions).map((item) => item.version)}
               access={creatorTools.access}
+              onChanged={handleCreatorReportChanged}
+            />
+          ) : account.account?.roles.admin ? (
+            <AdminReportTools
+              key={openReport.id}
+              reportId={openReport.id}
+              aboutMod={openReport.subject === "mod"}
+              versions={
+                openReportListing
+                  ? sortVersionsNewestFirst(openReportListing.versions).map((item) => item.version)
+                  : openReport.subject !== "mod" && launcherVersion
+                    ? [launcherVersion]
+                    : []
+              }
               onChanged={handleCreatorReportChanged}
             />
           ) : undefined

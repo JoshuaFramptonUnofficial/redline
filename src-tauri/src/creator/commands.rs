@@ -6,6 +6,8 @@ use tauri::State;
 
 use super::CreatorRuntime;
 use super::UPLOAD_PROGRESS_EVENT;
+use super::admin_reports;
+use super::admin_reports::AdminReportChange;
 use super::api::CreatorError;
 use super::api::CreatorServer;
 use super::files;
@@ -347,6 +349,35 @@ pub async fn creator_set_report_suggestion(
     let server = server(&app)?;
     let result = reports::set_suggestion(&server, &runtime, &report_id, is_suggestion).await;
     log(&server, "creator_set_report_suggestion", &result);
+    result
+}
+
+#[tauri::command]
+pub async fn admin_open_report(report_id: String, app: tauri::AppHandle) -> Answer<CreatorReport> {
+    admin_reports::open(&server(&app)?, &report_id).await
+}
+
+#[tauri::command]
+pub async fn admin_change_report(
+    report_id: String,
+    change: AdminReportChange,
+    app: tauri::AppHandle,
+) -> Answer<CreatorReport> {
+    let server = server(&app)?;
+    let result = admin_reports::change(&server, &report_id, &change).await;
+    log(&server, "admin_change_report", &result);
+    result
+}
+
+#[tauri::command]
+pub async fn admin_reply_report(
+    report_id: String,
+    reply: String,
+    app: tauri::AppHandle,
+) -> Answer<CreatorReport> {
+    let server = server(&app)?;
+    let result = admin_reports::reply(&server, &report_id, &reply).await;
+    log(&server, "admin_reply_report", &result);
     result
 }
 

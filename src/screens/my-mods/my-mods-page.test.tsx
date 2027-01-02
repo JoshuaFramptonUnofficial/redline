@@ -57,7 +57,7 @@ function render(overrides: Partial<MyModsPageProps> = {}): string {
 const found: GameFolderDetection = {
   matches: [{ listingId: "slythixx.melonloader", fileCount: 12 }],
   others: [
-    { id: "mods", label: "Other files in the Mods folder" },
+    { id: "mods", label: "Mods folder: Unknown.dll" },
     { id: "dxgi-dll", label: "dxgi.dll" },
   ],
 };
@@ -66,7 +66,7 @@ describe("My Mods: found in your game folder", () => {
   it("shows nothing extra before anything was found", () => {
     const html = render();
     expect(html).not.toContain("Found in your game folder");
-    expect(html).not.toContain("Other files");
+    expect(html).not.toContain("didn’t install");
     expect(render({ findings: { matches: [], others: [] } })).not.toContain("Link to Redline");
   });
 
@@ -82,8 +82,11 @@ describe("My Mods: found in your game folder", () => {
 
   it("lists the other files quietly, with no button of their own", () => {
     const html = render({ findings: found, onLinkDetected: () => {} });
-    expect(html).toContain("Other files in your game folder");
-    expect(html).toContain("Other files in the Mods folder");
+    expect(html).toContain("files that Redline didn’t install");
+    expect(html).toContain("Mods folder: Unknown.dll");
+    // Below the mods and closed: nobody has to do anything about them.
+    expect(html.indexOf("<details")).toBeGreaterThan(html.indexOf("No mods yet"));
+    expect(html).not.toContain("<details open");
     expect(html).toContain("dxgi.dll");
 
     const onlyOthers = render({ findings: { matches: [], others: found.others } });

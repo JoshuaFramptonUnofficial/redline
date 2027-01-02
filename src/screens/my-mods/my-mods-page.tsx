@@ -317,19 +317,6 @@ export function MyModsPage({
         </section>
       )}
 
-      {folderFindings.others.length > 0 && (
-        <section aria-label="Other files" className="flex flex-col gap-1.5">
-          <h3 className="text-small text-second">Other files in your game folder</h3>
-          <ul className="flex flex-wrap gap-x-4 gap-y-1">
-            {folderFindings.others.map((item) => (
-              <li key={item.id} className="text-small text-second">
-                {item.label}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
       {entries.length === 0 ? (
         <EmptyState
           title="No mods yet"
@@ -412,6 +399,25 @@ export function MyModsPage({
             );
           })}
         </TileList>
+      )}
+
+      {folderFindings.others.length > 0 && (
+        <details className="mt-auto border-t border-line pt-4 text-small text-second">
+          <summary className="cursor-pointer select-none">
+            Your game folder has files that Redline didn&rsquo;t install
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <p>
+              For example a mod you added by hand. They work as before; Redline just can&rsquo;t
+              turn them off, update or remove them.
+            </p>
+            <ul className="flex list-disc flex-col gap-1 pl-5">
+              {folderFindings.others.map((item) => (
+                <li key={item.id}>{item.label}</li>
+              ))}
+            </ul>
+          </div>
+        </details>
       )}
     </div>
   );

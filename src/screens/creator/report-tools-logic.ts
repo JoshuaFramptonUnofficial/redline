@@ -92,5 +92,9 @@ export function mergeReport(shown: BugReport, changed: CreatorReport): BugReport
     creatorReplyAt: changed.creatorReply
       ? (shown.creatorReplyAt ?? new Date().toISOString())
       : null,
+    // A creator's answers don't carry the admin's reply; what is shown stays then.
+    ...(changed.adminReply === undefined
+      ? {}
+      : { adminReply: changed.adminReply, adminReplyAt: changed.adminReplyAt ?? null }),
   };
 }

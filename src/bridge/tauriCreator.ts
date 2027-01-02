@@ -36,6 +36,10 @@ function subscribe<T>(event: string, listener: (payload: T) => void): () => void
   };
 }
 
+function changeAsAdmin(reportId: string, change: Record<string, unknown>): Promise<CreatorReport> {
+  return call<CreatorReport>("admin_change_report", { reportId, change });
+}
+
 export const tauriCreator: CreatorBridge = {
   status: () => call<CreatorStatus>("creator_status"),
   open: () => call<UnlockedSession>("creator_open"),
@@ -84,6 +88,19 @@ export const tauriCreator: CreatorBridge = {
     call<CreatorReport>("creator_set_report_game_bug", { reportId, isGameBug }),
   setReportSuggestion: (reportId, isSuggestion) =>
     call<CreatorReport>("creator_set_report_suggestion", { reportId, isSuggestion }),
+
+  admin: {
+    openReport: (reportId) => call<CreatorReport>("admin_open_report", { reportId }),
+    replyReport: (reportId, reply) =>
+      call<CreatorReport>("admin_reply_report", { reportId, reply }),
+    setReportStatus: (reportId, change) =>
+      changeAsAdmin(reportId, { kind: "status", ...change }),
+    setReportResolution: (reportId, resolution, reason) =>
+      changeAsAdmin(reportId, { kind: "resolution", resolution, reason: reason ?? null }),
+    setReportGameBug: (reportId, value) => changeAsAdmin(reportId, { kind: "gameBug", value }),
+    setReportSuggestion: (reportId, value) =>
+      changeAsAdmin(reportId, { kind: "suggestion", value }),
+  },
 
   openPortal: () => call<void>("creator_open_portal"),
 };

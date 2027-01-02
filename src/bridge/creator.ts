@@ -244,6 +244,9 @@ export interface CreatorReport {
   hasPrivateLog: boolean;
   hasCreatorReply: boolean;
   creatorReply: string | null;
+  /** The public reply on a report about Redline itself; only an admin's answers carry it. */
+  adminReply?: string | null;
+  adminReplyAt?: string | null;
   createdAt: string;
 }
 
@@ -287,8 +290,25 @@ export function toCreatorError(cause: unknown): CreatorError {
   return new CreatorError("UNEXPECTED", "Something went wrong. Try again.");
 }
 
+/** What one person can do with one report. */
+export interface ReportDesk {
+  openReport(reportId: string): Promise<CreatorReport>;
+  replyReport(reportId: string, reply: string): Promise<CreatorReport>;
+  setReportStatus(reportId: string, change: ReportStatusChange): Promise<CreatorReport>;
+  setReportResolution(
+    reportId: string,
+    resolution: CreatorReportResolution | null,
+    reason?: string,
+  ): Promise<CreatorReport>;
+  setReportGameBug(reportId: string, isGameBug: boolean): Promise<CreatorReport>;
+  setReportSuggestion(reportId: string, isSuggestion: boolean): Promise<CreatorReport>;
+}
+
 /** Every call that fails throws a `CreatorError`. */
-export interface CreatorBridge {
+export interface CreatorBridge extends ReportDesk {
+  /** The same for an admin, on any report. The server refuses everybody else. */
+  readonly admin: ReportDesk;
+
   status(): Promise<CreatorStatus>;
   /** Opens the tools. The Discord sign-in is all it takes. */
   open(): Promise<UnlockedSession>;
@@ -318,16 +338,6 @@ export interface CreatorBridge {
   listBuilds(): Promise<CreatorBuild[]>;
 
   listReports(modId: string): Promise<CreatorReport[]>;
-  openReport(reportId: string): Promise<CreatorReport>;
-  replyReport(reportId: string, reply: string): Promise<CreatorReport>;
-  setReportStatus(reportId: string, change: ReportStatusChange): Promise<CreatorReport>;
-  setReportResolution(
-    reportId: string,
-    resolution: CreatorReportResolution | null,
-    reason?: string,
-  ): Promise<CreatorReport>;
-  setReportGameBug(reportId: string, isGameBug: boolean): Promise<CreatorReport>;
-  setReportSuggestion(reportId: string, isSuggestion: boolean): Promise<CreatorReport>;
 
   /** Opens the Creator Portal in the browser. */
   openPortal(): Promise<void>;

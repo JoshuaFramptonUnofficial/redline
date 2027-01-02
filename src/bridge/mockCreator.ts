@@ -20,6 +20,8 @@ export interface MockCreatorOptions {
   displayName: string | null;
   trusted?: boolean;
   twoFactor?: boolean;
+  /** The player is an admin. */
+  admin?: boolean;
   /** The Admin off switch. */
   off?: boolean;
   termsMissing?: boolean;
@@ -297,6 +299,31 @@ export function createMockCreator(
     return { ...report };
   }
 
+  const anyReports = new Map<string, CreatorReport>();
+
+  async function findAnyReport(reportId: string): Promise<CreatorReport> {
+    await wait();
+    if (!options.admin) throw new CreatorError("NOT_AN_ADMIN", "Only an admin can do that.");
+    const known = anyReports.get(reportId);
+    if (known) return known;
+    const seed = seedReports.find((report) => report.id === reportId);
+    if (!seed) throw new CreatorError("NOT_FOUND", "Bug report not found.");
+    const made = {
+      ...toCreatorReport(seed, seed.modId ?? "Redline"),
+      adminReply: seed.adminReply ?? null,
+      adminReplyAt: seed.adminReplyAt ?? null,
+    };
+    anyReports.set(reportId, made);
+    return made;
+  }
+
+  async function changeAnyReport(
+    reportId: string,
+    change: Partial<CreatorReport>,
+  ): Promise<CreatorReport> {
+    return { ...Object.assign(await findAnyReport(reportId), change) };
+  }
+
   return {
     async status() {
       await wait();
@@ -570,6 +597,27 @@ export function createMockCreator(
       changeReport(reportId, () =>
         isSuggestion ? { isSuggestion, isGameBug: false } : { isSuggestion },
       ),
+
+    admin: {
+      openReport: async (reportId) => ({ ...(await findAnyReport(reportId)) }),
+      replyReport: (reportId, reply) =>
+        changeAnyReport(reportId, { adminReply: reply.trim(), adminReplyAt: "2026-12-20T12:00:00Z" }),
+      setReportStatus: (reportId, change) =>
+        changeAnyReport(reportId, {
+          status: change.status,
+          knownKind: change.status === "known" ? (change.knownKind ?? "accepted") : null,
+          fixedInVersion: change.status === "fixed" ? (change.fixedInVersion ?? null) : null,
+        }),
+      setReportResolution: (reportId, resolution, reason) =>
+        changeAnyReport(reportId, { resolution, resolutionReason: reason?.trim() || null }),
+      setReportGameBug: (reportId, isGameBug) =>
+        changeAnyReport(reportId, isGameBug ? { isGameBug, isSuggestion: false } : { isGameBug }),
+      setReportSuggestion: (reportId, isSuggestion) =>
+        changeAnyReport(
+          reportId,
+          isSuggestion ? { isSuggestion, isGameBug: false } : { isSuggestion },
+        ),
+    },
 
     async openPortal() {},
   };

@@ -149,6 +149,8 @@ export interface MockAddonOptions {
   clash?: boolean;
   /** Installed overlays lost two of their files. */
   missing?: boolean;
+  /** Files in the game folder that Redline did not install. */
+  leftovers?: boolean;
   /** Windows Defender can't check any download. */
   scanFails?: boolean;
   /** Windows Defender finds something in every download. */
@@ -697,7 +699,12 @@ function createMockMods(
     // The stand-in "finds" every overlay listing that carries a signature and is not installed,
     // so the section can be seen in a browser; nothing is found in the test catalogue.
     async detectGameFolderOverlays(): Promise<GameFolderDetection> {
-      return { matches: await detectableOverlays(), others: [] };
+      return {
+        matches: await detectableOverlays(),
+        others: addons.leftovers
+          ? [{ id: "mods", label: "Mods folder: OpenRH.Bench.dll, WorldWatch.dll" }]
+          : [],
+      };
     },
 
     async adoptDetectedOverlay(listingId: string): Promise<OverlayActionResult> {
@@ -2190,7 +2197,7 @@ const previewStatus = previewParams.get("linux");
  * ?creator shows creator tools for the maker of the first mod. Its value is a list of states:
  * trusted, donation, off, terms, conflict, lock (the session ends at the first
  * save), badfile (a new version fails its checks), waiting (an edit waits already). For example
- * ?creator=trusted,conflict. The code for a new version is 123456.
+ * ?creator=trusted,conflict. ?creator=admin is an admin who made no mod. The code for a new version is 123456.
  */
 /**
  * ?openrh=on, off, conflict, twoLoaders, unchecked, running or fresh shows the page with OpenRH in
@@ -2206,7 +2213,8 @@ function previewCreator(value: string | null): MockCreatorOptions | undefined {
   if (value === null) return undefined;
   const states = new Set(value.split(","));
   return {
-    displayName: "first",
+    displayName: states.has("admin") ? null : "first",
+    admin: states.has("admin"),
     trusted: states.has("trusted"),
     canSetDonationLink: states.has("donation"),
     off: states.has("off"),
@@ -2277,7 +2285,7 @@ export const mockBridge: Bridge = createMockBridge(loadPreview, {
         discordId: "100000000000000001",
         displayName: "RedlinePilot",
         avatarUrl: null,
-        roles: { creator: true, admin: false },
+        roles: { creator: !previewCreatorOptions.admin, admin: previewCreatorOptions.admin === true },
         createdAt: "2026-12-01T00:00:00Z",
       }
     : null,
